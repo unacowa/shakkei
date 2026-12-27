@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::stats;
 use anyhow::{bail, Context, Result};
+use oriel_proto::smart_tile::packet_codec;
 use oriel_proto::{
     is_valid_accent_color, is_valid_button_layout, read_audio_packet, read_control_message,
     read_stream_header, read_video_frame, write_audio_packet, write_control_message,
@@ -642,6 +644,7 @@ fn spawn_uni_stream_acceptor(
             while streams.try_join_next().is_some() {}
             streams.spawn(serve_uni_stream(
                 recv_uni,
+                conn.clone(),
                 ui_tx.clone(),
                 frame_ack_tx.clone(),
                 Arc::clone(&traffic),
@@ -655,7 +658,10 @@ fn spawn_uni_stream_acceptor(
 /// streams without adding latency to interactive frames or stalling `FrameAck`.
 #[derive(Default)]
 struct VideoFramePacer {
-    anchor: Option<(std::time::Instant, u64)>,
+    start: Option<std::time::Instant>,
+    /// How long after its timestamp, on an arbitrary scale, each recent frame of the stream was
+    /// ready.
+    delays_ns: std::collections::VecDeque<i64>,
     last_pts_ns: Option<u64>,
 }
 
@@ -664,31 +670,31 @@ impl VideoFramePacer {
         const MIN_STREAM_DT_NS: u64 = 8_000_000; // 8 ms (<= 125 fps)
         const MAX_STREAM_DT_NS: u64 = 55_000_000; // 55 ms (>= ~18 fps)
         const MAX_WAIT: Duration = Duration::from_millis(24);
-        const LATE_RESET: Duration = Duration::from_millis(16);
+        /// Frames that set the pace. The delay most of them keep is enough: following the
+        /// slowest one would hold back all the others.
+        const RECENT: usize = 30;
 
-        let prev_pts = self.last_pts_ns.replace(pts_ns);
-        let Some(prev) = prev_pts else {
-            self.anchor = Some((now, pts_ns));
-            return Duration::ZERO;
-        };
-        let dt_ns = pts_ns.saturating_sub(prev);
-        if is_keyframe || !(MIN_STREAM_DT_NS..=MAX_STREAM_DT_NS).contains(&dt_ns) {
-            self.anchor = Some((now, pts_ns));
+        // The server sends what a scroll move left out one nanosecond after the move: show it at
+        // once, and keep pacing the next frame against the move.
+        if !is_keyframe && self.last_pts_ns.is_some_and(|prev| pts_ns == prev + 1) {
             return Duration::ZERO;
         }
-        let Some((anchor_time, anchor_pts)) = self.anchor else {
-            self.anchor = Some((now, pts_ns));
-            return Duration::ZERO;
-        };
-        let target = anchor_time + Duration::from_nanos(pts_ns.saturating_sub(anchor_pts));
-        if now >= target {
-            if now.saturating_duration_since(target) > LATE_RESET {
-                self.anchor = Some((now, pts_ns));
-            }
-            Duration::ZERO
-        } else {
-            target.saturating_duration_since(now).min(MAX_WAIT)
+        let start = *self.start.get_or_insert(now);
+        let delay_ns = now.saturating_duration_since(start).as_nanos() as i64 - pts_ns as i64;
+        let streaming = self.last_pts_ns.replace(pts_ns).is_some_and(|prev| {
+            (MIN_STREAM_DT_NS..=MAX_STREAM_DT_NS).contains(&pts_ns.saturating_sub(prev))
+        });
+        if is_keyframe || !streaming {
+            self.delays_ns.clear();
         }
+        if self.delays_ns.len() == RECENT {
+            self.delays_ns.pop_front();
+        }
+        self.delays_ns.push_back(delay_ns);
+        let mut sorted: Vec<i64> = self.delays_ns.iter().copied().collect();
+        sorted.sort_unstable();
+        let target_ns = sorted[sorted.len() * 3 / 4];
+        Duration::from_nanos((target_ns - delay_ns).max(0) as u64).min(MAX_WAIT)
     }
 }
 
@@ -696,6 +702,7 @@ impl VideoFramePacer {
 /// window's video, or play an audio stream.
 async fn serve_uni_stream(
     mut recv_uni: quinn::RecvStream,
+    conn: quinn::Connection,
     tx: UiSender,
     ack_tx: mpsc::UnboundedSender<(WindowId, u64)>,
     traffic: Arc<crate::traffic::TrafficMeter>,
@@ -711,6 +718,7 @@ async fn serve_uni_stream(
                 logical_height: u32,
                 geometry: oriel_proto::FrameRect,
                 input_bounds: oriel_proto::FrameRect,
+                opaque: oriel_proto::FrameRect,
                 bgra: Arc<Vec<u8>>,
                 damage: Vec<(i32, i32, i32, i32)>,
             }
@@ -740,6 +748,7 @@ async fn serve_uni_stream(
                                         f.logical_height,
                                         f.geometry,
                                         f.input_bounds,
+                                        f.opaque,
                                         f.bgra,
                                         f.damage,
                                     );
@@ -775,12 +784,28 @@ async fn serve_uni_stream(
                     }
                 };
                 traffic.add_window(window_id, payload.len());
+                if stats::visible() {
+                    let codec = match codec {
+                        VideoCodec::SmartTile => packet_codec(hdr.width, hdr.height, &payload),
+                        _ => "LZ4",
+                    };
+                    stats::received(window_id, &hdr, codec, conn.stats().path.rtt);
+                }
                 let mut dec = decoder.take().unwrap();
+                let received = std::time::Instant::now();
+                let payload_len = payload.len();
                 let decode_res = tokio::task::spawn_blocking(move || {
                     let res = dec.decode(hdr.width, hdr.height, hdr.is_keyframe, &payload);
                     (dec, res)
                 })
                 .await;
+                tracing::debug!(
+                    window_id,
+                    pts_ns = hdr.pts_ns,
+                    bytes = payload_len,
+                    decode_us = received.elapsed().as_micros() as u64,
+                    "decoded video frame"
+                );
                 let (dec, frame_res) = match decode_res {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -791,6 +816,7 @@ async fn serve_uni_stream(
                 decoder = Some(dec);
                 match frame_res {
                     Ok(frame) => {
+                        stats::decoded(window_id, hdr.stats.follow_up, received.elapsed());
                         // Ack immediately after decode so presentation pacing never stalls
                         // the server's in-flight pipeline, and hand off to the presenter task
                         // so sleeping never delays reading/decoding the next frame.
@@ -805,6 +831,7 @@ async fn serve_uni_stream(
                             logical_height: hdr.logical_height,
                             geometry: hdr.geometry,
                             input_bounds: hdr.input_bounds,
+                            opaque: hdr.opaque,
                             bgra: frame.bgra,
                             damage: frame.damage,
                         };
@@ -812,6 +839,7 @@ async fn serve_uni_stream(
                             let mut q = queue.lock().unwrap();
                             if q.len() >= MAX_QUEUED_PRESENT_FRAMES {
                                 if let Some(dropped) = q.pop_front() {
+                                    stats::dropped(window_id);
                                     // Preserve unpresented damage on the next queued frame so
                                     // dropping an overdue frame never leaves stale pixels.
                                     let next = q.front_mut().unwrap_or(&mut paced);
@@ -1204,6 +1232,7 @@ pub async fn run_client(
                     logical_height,
                     geometry,
                     input_bounds,
+                    opaque,
                     is_keyframe,
                     bgra,
                 } => {
@@ -1221,6 +1250,7 @@ pub async fn run_client(
                                 logical_height,
                                 geometry,
                                 input_bounds,
+                                opaque,
                                 frame.bgra,
                                 frame.damage,
                             );
@@ -2248,5 +2278,20 @@ mod tests {
             pacer.pace_delay(300_000_000, false, t0 + Duration::from_millis(320)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn video_frame_pacer_does_not_wait_for_ever_after_one_slow_frame() {
+        let mut pacer = VideoFramePacer::default();
+        let t0 = std::time::Instant::now();
+        // The first frame of a scroll takes 14 ms longer than the ones after it.
+        let mut waits = Vec::new();
+        for i in 0..20u64 {
+            let ready = i * 16_667_000 + if i == 0 { 14_000_000 } else { 0 };
+            let at = t0 + Duration::from_nanos(ready);
+            waits.push(pacer.pace_delay(i * 16_667_000, false, at));
+        }
+        assert_eq!(waits[1], Duration::from_millis(14));
+        assert!(waits[4..].iter().all(|w| w.is_zero()), "{waits:?}");
     }
 }

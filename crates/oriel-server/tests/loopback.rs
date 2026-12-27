@@ -56,6 +56,7 @@ fn window_events() -> Vec<CompositorEvent> {
             logical_height: HEIGHT,
             geometry: rect,
             input_bounds: rect,
+            opaque: FrameRect::NONE,
             pixels: FramePixels::Cpu(Arc::new(pattern())),
             damage: FrameDamage::Full,
         },

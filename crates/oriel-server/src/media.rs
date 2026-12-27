@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use oriel_proto::smart_tile::{
-    xor_encode_row, RefreshStage, SmartTileEncoder, DEFAULT_REFRESH_CHUNK_TILES,
+    xor_encode_row, PendingPicture, RefreshStage, SmartTileEncoder, DEFAULT_REFRESH_CHUNK_TILES,
     DEFAULT_REFRESH_MAX_BYTES,
 };
 use oriel_proto::VideoCodec;
@@ -24,6 +24,18 @@ pub struct EncodedFrame {
     pub had_copy_rect: bool,
     pub dirty_tiles: usize,
     pub data: Vec<u8>,
+    /// Set if `data` is still being encoded and will come from here.
+    pub picture: Option<PendingPicture>,
+}
+
+/// Experimental: send scrolls as a move packet, then a detail packet.
+fn two_stage_scroll_enabled() -> bool {
+    std::env::var_os("ORIEL_SCROLL_TWO_STAGE").is_some_and(|v| v == "1")
+}
+
+/// Experimental: send changes of a large part of a window as H.264 pictures.
+fn h264_enabled() -> bool {
+    std::env::var_os("ORIEL_H264").is_some_and(|v| v == "1")
 }
 
 /// Codec-polymorphic per-window video encoder.
@@ -35,7 +47,13 @@ pub enum WindowVideoEncoder {
 impl WindowVideoEncoder {
     pub fn new(codec: VideoCodec) -> Self {
         match codec {
-            VideoCodec::SmartTile => Self::SmartTile(Box::new(SmartTileEncoder::new())),
+            VideoCodec::SmartTile => {
+                let mut enc = SmartTileEncoder::new();
+                enc.set_two_stage_scroll(two_stage_scroll_enabled());
+                enc.set_h264(h264_enabled());
+                enc.set_background_pictures(true);
+                Self::SmartTile(Box::new(enc))
+            }
             _ => Self::Lz4Delta(VideoEncoder::new()),
         }
     }
@@ -68,6 +86,7 @@ impl WindowVideoEncoder {
                     had_copy_rect: pkt.had_copy_rect,
                     dirty_tiles: pkt.dirty_tiles,
                     data: pkt.payload,
+                    picture: enc.take_pending_picture(),
                 })
             }
             (Self::SmartTile(enc), FramePixels::Cpu(bgra)) => {
@@ -82,6 +101,7 @@ impl WindowVideoEncoder {
                     had_copy_rect: pkt.had_copy_rect,
                     dirty_tiles: pkt.dirty_tiles,
                     data: pkt.payload,
+                    picture: None,
                 })
             }
             (Self::Lz4Delta(enc), pixels) => {
@@ -112,7 +132,46 @@ impl WindowVideoEncoder {
                     had_copy_rect: pkt.had_copy_rect,
                     dirty_tiles: pkt.dirty_tiles,
                     data: pkt.payload,
+                    picture: None,
                 }
+            }
+        }
+    }
+
+    /// Whether the last frame only moved a scroll and [`Self::encode_scroll_detail`] must follow.
+    pub fn scroll_detail_pending(&self) -> bool {
+        match self {
+            Self::Lz4Delta(_) => false,
+            Self::SmartTile(enc) => enc.scroll_detail_pending(),
+        }
+    }
+
+    /// Encode the rest of a scroll frame from the same `pixels`.
+    pub fn encode_scroll_detail(
+        &mut self,
+        width: u32,
+        height: u32,
+        pts_ns: u64,
+        pixels: &FramePixels,
+        quality: u8,
+    ) -> Result<EncodedFrame> {
+        match (self, pixels) {
+            (Self::SmartTile(enc), FramePixels::Gpu(gpu_handle)) => {
+                let pkt = enc.encode_scroll_detail(&gpu_handle.as_texture_frame(), quality)?;
+                Ok(EncodedFrame {
+                    pts_ns,
+                    width,
+                    height,
+                    is_keyframe: pkt.is_keyframe,
+                    used_lossy: pkt.used_lossy,
+                    had_copy_rect: pkt.had_copy_rect,
+                    dirty_tiles: pkt.dirty_tiles,
+                    data: pkt.payload,
+                    picture: None,
+                })
+            }
+            (enc, pixels) => {
+                enc.encode_frame(width, height, pts_ns, pixels, &FrameDamage::Full, quality)
             }
         }
     }
@@ -157,6 +216,7 @@ impl WindowVideoEncoder {
                     had_copy_rect: false,
                     dirty_tiles: pkt.dirty_tiles,
                     data: pkt.payload,
+                    picture: None,
                 }),
         }
     }
@@ -208,6 +268,7 @@ impl VideoEncoder {
             had_copy_rect: false,
             dirty_tiles: 0,
             data,
+            picture: None,
         }
     }
 }

@@ -56,6 +56,11 @@ struct Cli {
     /// from the Oriel client UI).
     #[arg(long)]
     allow_trace: bool,
+
+    /// Show streaming statistics in the top left corner of each window. Ctrl+Alt+Shift+S
+    /// turns them on and off at any time.
+    #[arg(long, global = true)]
+    stats: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -172,6 +177,7 @@ fn main() -> Result<()> {
         );
     }
 
+    oriel_client::stats::set_visible(cli.stats);
     if cli.allow_trace {
         oriel_proto::live_trace::set_allowed(true);
     }

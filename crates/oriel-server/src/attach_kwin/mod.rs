@@ -839,6 +839,7 @@ impl AttachState {
             logical_height: frame.height,
             geometry: rect,
             input_bounds: rect,
+            opaque: FrameRect::NONE,
             pixels: frame.pixels,
             damage: FrameDamage::Full,
         });
@@ -901,9 +902,13 @@ impl AttachState {
                 }
                 self.eis.pointer_button(button, pressed);
             }
-            CompositorCommand::PointerAxis { window_id, dx, dy } => {
+            CompositorCommand::PointerAxis {
+                window_id, dx, dy, ..
+            } => {
                 self.ensure_window_active(window_id);
-                self.eis.pointer_scroll(dx, dy);
+                if dx != 0.0 || dy != 0.0 {
+                    self.eis.pointer_scroll(dx, dy);
+                }
             }
             CompositorCommand::TabletAdded { .. } | CompositorCommand::TabletRemoved { .. } => {}
             CompositorCommand::TabletToolAdded { tool_id, .. } => {
@@ -1262,6 +1267,7 @@ impl AttachState {
                 logical_height: frame.height,
                 geometry: rect,
                 input_bounds: rect,
+                opaque: FrameRect::NONE,
                 pixels: frame.pixels.clone(),
                 damage: FrameDamage::Full,
             });

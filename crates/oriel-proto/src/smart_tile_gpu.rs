@@ -1218,6 +1218,7 @@ pub struct SmartTileGpuEngine {
     pub device_type: wgpu::DeviceType,
     drm_dev_id: Option<u64>,
     supports_dmabuf: bool,
+    maps_storage_buffers: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     scan_bgl: wgpu::BindGroupLayout,
@@ -1395,6 +1396,11 @@ impl SmartTileGpuEngine {
     }
 
     #[inline]
+    /// Whether the CPU can map the buffers that shaders write to.
+    pub fn maps_storage_buffers(&self) -> bool {
+        self.maps_storage_buffers
+    }
+
     pub fn supports_dmabuf(&self) -> bool {
         self.supports_dmabuf
     }
@@ -1502,6 +1508,13 @@ impl SmartTileGpuEngine {
         }
         if adapter_features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD) {
             required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD;
+        }
+        // On an integrated GPU the CPU can read shader output in place.
+        let maps_storage_buffers = adapter.get_info().device_type
+            == wgpu::DeviceType::IntegratedGpu
+            && adapter_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        if maps_storage_buffers {
+            required_features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
         let supports_dmabuf =
             required_features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
@@ -1755,6 +1768,7 @@ impl SmartTileGpuEngine {
             device_type = ?info.device_type,
             backend = ?info.backend,
             supports_dmabuf,
+            maps_storage_buffers,
             "Initialized SmartTile wgpu compute shader engine"
         );
 
@@ -1763,6 +1777,7 @@ impl SmartTileGpuEngine {
             device_type: info.device_type,
             drm_dev_id: resolved_drm_dev,
             supports_dmabuf,
+            maps_storage_buffers,
             device,
             queue,
             scan_bgl,

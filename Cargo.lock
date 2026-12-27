@@ -2039,6 +2039,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "bytes",
+ "cc",
  "fuser",
  "libc",
  "lz4_flex",

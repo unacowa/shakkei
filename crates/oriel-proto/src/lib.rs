@@ -1,5 +1,6 @@
 //! Shared wire protocol and stream framing for Oriel.
 
+mod h264;
 pub mod live_trace;
 pub mod rate_limit;
 pub mod resources;
@@ -14,7 +15,16 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 46;
+
+/// What a scroll came from, as in `wl_pointer.axis_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollSource {
+    Wheel,
+    Finger,
+    Continuous,
+    WheelTilt,
+}
 
 /// Client-requested video quality ceiling and separate bandwidth caps for streaming and file
 /// transfers (`0` bytes/s means unlimited).
@@ -684,6 +694,8 @@ pub enum ControlMessage {
         geometry: FrameRect,
         /// See [`VideoFrameHeader::input_bounds`].
         input_bounds: FrameRect,
+        /// See [`VideoFrameHeader::opaque`].
+        opaque: FrameRect,
         is_keyframe: bool,
         bgra: Vec<u8>,
     },
@@ -738,6 +750,13 @@ pub enum ControlMessage {
         window_id: WindowId,
         dx: f64,
         dy: f64,
+        /// What the user scrolls with, when the client's compositor says so. Apps animate wheel
+        /// steps but follow a finger directly.
+        source: Option<ScrollSource>,
+        /// Wheel movement per axis in 1/120 of a step.
+        v120: (i32, i32),
+        /// The finger left the touchpad: the app may let the content coast.
+        stop: (bool, bool),
     },
     /// Client -> Server: keyboard key event (evdev keycode).
     KeyEvent {
@@ -1165,8 +1184,24 @@ pub struct VideoFrameHeader {
     /// the app keeps in its shadow. Pointer input outside it belongs to windows below;
     /// empty ([`FrameRect::NONE`]) when the surface takes no input at all.
     pub input_bounds: FrameRect,
+    /// A rectangle the app declared opaque, empty if none. The host compositor then doesn't
+    /// draw what is below, which takes a frame or more at 4K on an integrated GPU.
+    pub opaque: FrameRect,
     pub is_keyframe: bool,
+    pub stats: FrameStats,
     pub payload_len: u32,
+}
+
+/// What the server knows about a video frame's way here, for the client's statistics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStats {
+    /// From the capture of the frame until it was coded, in microseconds.
+    pub host_us: u32,
+    /// This only improves the frame before.
+    pub follow_up: bool,
+    /// Packets sent, and those of them lost, since the connection started.
+    pub sent_packets: u64,
+    pub lost_packets: u64,
 }
 
 /// Header preceding each Opus audio packet on an audio stream.
@@ -1709,7 +1744,19 @@ mod tests {
                 width: 776,
                 height: 582,
             },
+            opaque: FrameRect {
+                x: 24,
+                y: 30,
+                width: 752,
+                height: 540,
+            },
             is_keyframe: true,
+            stats: FrameStats {
+                host_us: 9_500,
+                follow_up: false,
+                sent_packets: 1_000,
+                lost_packets: 2,
+            },
             payload_len: 4,
         };
         write_video_frame(&mut tx, &frame_hdr, &[1, 2, 3, 4])

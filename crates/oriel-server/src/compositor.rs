@@ -45,6 +45,7 @@ use smithay::input::pointer::{
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
     Mode as KdeDecorationMode, OrgKdeKwinServerDecoration,
@@ -78,6 +79,7 @@ use smithay::wayland::fractional_scale::{
     self, FractionalScaleHandler, FractionalScaleManagerState,
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState, Refresh};
 use smithay::wayland::viewporter::{ViewportCachedState, ViewporterState};
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -118,7 +120,7 @@ use smithay::input::tablet::tool::{
 };
 use smithay::input::tablet::{Tablet, TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
 use smithay::wayland::tablet_manager::TabletManagerState;
-use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{
@@ -137,6 +139,7 @@ use crate::gpu::{
     BgraFrame, CompositeLayer, FramePixels, GpuImporter, GpuMode, ImportedFrame, PendingReadback,
     Readback,
 };
+use crate::shm_frames::{ShmFrames, ShmSource};
 use calloop::timer::{TimeoutAction, Timer};
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::sync::Fence as _;
@@ -180,6 +183,7 @@ pub enum CompositorEvent {
         logical_height: u32,
         geometry: FrameRect,
         input_bounds: FrameRect,
+        opaque: FrameRect,
         bgra: Vec<u8>,
     },
     StartMove {
@@ -226,6 +230,7 @@ pub enum CompositorEvent {
         logical_height: u32,
         geometry: FrameRect,
         input_bounds: FrameRect,
+        opaque: FrameRect,
         pixels: FramePixels,
         /// What changed since the window's previous `FrameCommitted`.
         damage: FrameDamage,
@@ -383,6 +388,9 @@ pub enum CompositorCommand {
         window_id: WindowId,
         dx: f64,
         dy: f64,
+        source: Option<oriel_proto::ScrollSource>,
+        v120: (i32, i32),
+        stop: (bool, bool),
     },
     KeyEvent {
         window_id: WindowId,
@@ -540,6 +548,7 @@ struct CompositeSignature {
     scale_bits: (u64, u64),
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
 }
 
 impl CompositeSignature {
@@ -557,7 +566,9 @@ impl CompositeSignature {
 
     /// Whether the window-level metadata sent along with a frame is unchanged.
     fn same_metadata(&self, other: &Self) -> bool {
-        self.geometry == other.geometry && self.input_bounds == other.input_bounds
+        self.geometry == other.geometry
+            && self.input_bounds == other.input_bounds
+            && self.opaque == other.opaque
     }
 }
 
@@ -600,6 +611,7 @@ struct CachedFrame {
     geometry: FrameRect,
     /// Bounding box of the app's input region inside the frame (logical).
     input_bounds: FrameRect,
+    opaque: FrameRect,
     pixels: FramePixels,
 }
 
@@ -611,6 +623,7 @@ impl PartialEq for CachedFrame {
             && self.logical_height == other.logical_height
             && self.geometry == other.geometry
             && self.input_bounds == other.input_bounds
+            && self.opaque == other.opaque
             && self.pixels == other.pixels
     }
 }
@@ -1171,6 +1184,8 @@ struct AppState {
     _tablet_manager_state: TabletManagerState,
     fractional_scale_manager_state: FractionalScaleManagerState,
     viewporter_state: ViewporterState,
+    _presentation_state: PresentationState,
+    _pointer_constraints_state: PointerConstraintsState,
     output_manager_state: OutputManagerState,
     xwayland_shell_state: XWaylandShellState,
     xdg_activation_state: XdgActivationState,
@@ -1244,6 +1259,10 @@ struct AppState {
     next_buffer_gen: u64,
     /// Damage reported per `WlSurface::id()` since its frame was last composited.
     surface_damage: HashMap<ObjectId, SurfaceDamageState>,
+    /// Reusable frames of each surface that commits `wl_shm` buffers.
+    shm_frames: HashMap<ObjectId, ShmFrames>,
+    /// Surfaces with large `wl_shm` buffers, which may be taken into VRAM.
+    shm_uploads: HashMap<ObjectId, ShmUpload>,
     /// KDE server-decoration modes set on a `WlSurface` before `xdg_surface.get_toplevel`.
     pending_kde_decorations: HashMap<ObjectId, bool>,
     windows: HashMap<WindowId, TrackedWindow>,
@@ -2061,6 +2080,43 @@ impl AppState {
         }
     }
 
+    /// The largest rectangle of a window that one of its surfaces declared opaque, empty if
+    /// none. What is drawn over it keeps it opaque.
+    fn tree_opaque_rect(&self, tree_root: &WlSurface, log_w: u32, log_h: u32) -> FrameRect {
+        let mut largest = FrameRect::NONE;
+        with_surface_tree_downward(
+            tree_root,
+            (0, 0),
+            |surf, states, (ox, oy)| {
+                let (nx, ny) = if surf == tree_root {
+                    (*ox, *oy)
+                } else {
+                    let mut sub_state = states.cached_state.get::<SubsurfaceCachedState>();
+                    let loc = sub_state.current().location;
+                    (ox + loc.x, oy + loc.y)
+                };
+                if let Some((sw, sh, _)) = self.surface_buffers.get(&surf.id()) {
+                    let (sub_w, sub_h) = surface_logical_size_from_states(states, *sw, *sh);
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    let o = opaque_region_rect(
+                        attrs.current().opaque_region.as_ref(),
+                        sub_w,
+                        sub_h,
+                        (nx, ny),
+                        (log_w, log_h),
+                    );
+                    if area(&o) > area(&largest) {
+                        largest = o;
+                    }
+                }
+                TraversalAction::DoChildren((nx, ny))
+            },
+            |_, _, _| {},
+            |_, _, _| true,
+        );
+        largest
+    }
+
     /// Bounding box of the input regions of every mapped surface in the tree under
     /// `tree_root` (each surface's whole area when it set no input region), relative to the
     /// root and clipped to a `log_w` x `log_h` frame: [`FrameRect::NONE`] when no surface
@@ -2740,29 +2796,19 @@ impl AppState {
             CompositorCommand::TabletToolFrame(frame) => {
                 self.handle_tablet_tool_frame(frame, serial, time_ms)
             }
-            CompositorCommand::PointerAxis { window_id, dx, dy } => {
+            CompositorCommand::PointerAxis {
+                window_id,
+                dx,
+                dy,
+                source,
+                v120,
+                stop,
+            } => {
                 self.focused_window_id = window_id;
+                debug!(window_id, dx, dy, ?source, ?v120, ?stop, "scroll input");
                 if let Some(pointer) = self.seat.get_pointer() {
-                    let is_wheel = dx.abs() >= 10.0 || dy.abs() >= 10.0;
-                    let mut frame =
-                        AxisFrame::new(InputTime::from_millis(time_ms)).source(if is_wheel {
-                            AxisSource::Wheel
-                        } else {
-                            AxisSource::Continuous
-                        });
-                    if dx != 0.0 {
-                        frame = frame.value(Axis::Horizontal, dx);
-                        if is_wheel {
-                            frame = frame.v120(Axis::Horizontal, (dx * 8.0).round() as i32);
-                        }
-                    }
-                    if dy != 0.0 {
-                        frame = frame.value(Axis::Vertical, dy);
-                        if is_wheel {
-                            frame = frame.v120(Axis::Vertical, (dy * 8.0).round() as i32);
-                        }
-                    }
-                    pointer.axis(self, frame);
+                    let time = InputTime::from_millis(time_ms);
+                    pointer.axis(self, scroll_frame(time, (dx, dy), source, v120, stop));
                     pointer.frame(self);
                 }
             }
@@ -2988,6 +3034,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         pixels: frame.pixels.clone(),
                         damage: FrameDamage::Full,
                     });
@@ -3011,6 +3058,7 @@ impl AppState {
                                 logical_height: frame.logical_height,
                                 geometry: frame.geometry,
                                 input_bounds: frame.input_bounds,
+                                opaque: frame.opaque,
                                 bgra: (*frame.pixels.to_cpu_bgra()).clone(),
                             });
                         }
@@ -3046,6 +3094,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         pixels: frame.pixels.clone(),
                         damage: FrameDamage::Full,
                     });
@@ -3069,6 +3118,7 @@ impl AppState {
                                 logical_height: frame.logical_height,
                                 geometry: frame.geometry,
                                 input_bounds: frame.input_bounds,
+                                opaque: frame.opaque,
                                 bgra: (*frame.pixels.to_cpu_bgra()).clone(),
                             });
                         }
@@ -3137,6 +3187,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         pixels: frame.pixels.clone(),
                         damage: FrameDamage::Full,
                     });
@@ -3162,6 +3213,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         bgra: (*frame.pixels.to_cpu_bgra()).clone(),
                     });
                 }
@@ -3203,6 +3255,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         pixels: frame.pixels.clone(),
                         damage: FrameDamage::Full,
                     });
@@ -3228,6 +3281,7 @@ impl AppState {
                         logical_height: frame.logical_height,
                         geometry: frame.geometry,
                         input_bounds: frame.input_bounds,
+                        opaque: frame.opaque,
                         bgra: (*frame.pixels.to_cpu_bgra()).clone(),
                     });
                 }
@@ -3523,6 +3577,7 @@ impl AppState {
         // window sits inside it so its own compositor sees the same window geometry.
         let geometry = clamp_window_geometry(xdg_geo, root_log_w, root_log_h);
         let input_bounds = self.tree_input_bounds(root_surface, root_log_w, root_log_h);
+        let opaque = self.tree_opaque_rect(root_surface, root_log_w, root_log_h);
         let (win_log_w, win_log_h) = (geometry.width, geometry.height);
 
         let mut sub_info = Vec::new();
@@ -3614,6 +3669,7 @@ impl AppState {
             },
             geometry,
             input_bounds,
+            opaque,
         };
         let Some(tracked) = self.windows.get_mut(&window_id) else {
             return;
@@ -3702,7 +3758,15 @@ impl AppState {
             self.surface_buffers.get(&root_id).unwrap().2.clone()
         } else {
             let layers: Vec<CompositeLayer> = layers.into_iter().map(|(_, layer)| layer).collect();
-            self.composite_layers(win_phys_w, win_phys_h, &layers)
+            let started = std::time::Instant::now();
+            let count = layers.len();
+            let out = self.composite_layers(win_phys_w, win_phys_h, &layers);
+            debug!(
+                layers = count,
+                composite_us = started.elapsed().as_micros() as u64,
+                "composited window"
+            );
+            out
         };
         let in_vram = matches!(composite, FramePixels::Gpu(_));
         let composite = match downscale_to {
@@ -3760,6 +3824,7 @@ impl AppState {
             logical_height: root_log_h,
             geometry,
             input_bounds,
+            opaque,
             pixels: composite,
         };
 
@@ -3835,6 +3900,7 @@ impl AppState {
             logical_height: new_frame.logical_height,
             geometry: new_frame.geometry,
             input_bounds: new_frame.input_bounds,
+            opaque: new_frame.opaque,
             pixels: new_frame.pixels,
             damage,
         });
@@ -3877,6 +3943,7 @@ impl AppState {
         // along with where the popup's window rectangle sits inside it.
         let geometry = clamp_window_geometry(xdg_geo, root_log_w, root_log_h);
         let input_bounds = self.tree_input_bounds(&root_surface, root_log_w, root_log_h);
+        let opaque = self.tree_opaque_rect(&root_surface, root_log_w, root_log_h);
         let (pop_log_w, pop_log_h) = (geometry.width, geometry.height);
         let (pop_phys_w, pop_phys_h) = (surf_w, surf_h);
         // Downscaled like its toplevel (see `recomposite_window`).
@@ -3903,6 +3970,7 @@ impl AppState {
             },
             geometry,
             input_bounds,
+            opaque,
         };
         if let Some(popup) = self.popup_windows.get_mut(&window_id) {
             if let Some(g) = acked_geo {
@@ -3977,6 +4045,7 @@ impl AppState {
             logical_height: root_log_h,
             geometry,
             input_bounds,
+            opaque,
             pixels: FramePixels::Cpu(Arc::clone(&bgra_arc)),
         };
 
@@ -4005,6 +4074,7 @@ impl AppState {
             logical_height: new_frame.logical_height,
             geometry: new_frame.geometry,
             input_bounds: new_frame.input_bounds,
+            opaque: new_frame.opaque,
             bgra: (*bgra_arc).clone(),
         });
     }
@@ -4089,25 +4159,57 @@ impl CompositorHandler for AppState {
         let readback_frame = readback_job.and_then(|id| self.take_readback(surface, id));
 
         if let Some(buffer) = buffer_opt {
+            // Set when the frame came with its exact damage.
+            let mut shm_damage: Option<FrameDamage> = None;
+            let mut shm_uploaded = false;
             let (frame, crop): (Option<ImportedFrame>, _) = if let Ok(dmabuf) = get_dmabuf(&buffer)
             {
                 // Imported/blitted before this commit was applied (see `queue_buffer_readback`).
                 let crop = buffer_crop(viewport_src, dmabuf.size(), scale, transform);
                 (readback_frame, crop)
             } else {
-                match read_shm_buffer(&buffer) {
-                    Some(frame) => {
-                        let size = (frame.0 as i32, frame.1 as i32).into();
-                        let crop = buffer_crop(viewport_src, size, scale, transform);
-                        let (w, h, bgra) = match crop {
-                            Some(rect) => crop_frame(&frame, rect),
-                            None => frame,
+                let size = shm_buffer_size(&buffer);
+                let crop = size.and_then(|(w, h)| {
+                    buffer_crop(viewport_src, (w as i32, h as i32).into(), scale, transform)
+                });
+                match (size, crop) {
+                    (Some((w, h)), None) => {
+                        let view = SurfaceView {
+                            frame_size: (w, h),
+                            logical_size: surface_logical_size(surface, w, h),
+                            buffer_scale: scale,
+                            transform,
+                            crop: None,
                         };
-                        (Some((w, h, FramePixels::Cpu(Arc::new(bgra)))), crop)
+                        let pixels = match self.upload_shm_frame(surface, &buffer, &damage, &view) {
+                            Some(handle) => {
+                                shm_uploaded = true;
+                                Some(FramePixels::Gpu(handle))
+                            }
+                            None => {
+                                let frame = self.import_shm_frame(surface, &buffer, &damage, &view);
+                                shm_damage = frame.as_ref().map(|(_, damage)| damage.clone());
+                                frame.map(|(pixels, _)| FramePixels::Cpu(pixels))
+                            }
+                        };
+                        (pixels.map(|pixels| (w, h, pixels)), None)
                     }
-                    None => (None, None),
+                    (_, Some(rect)) => {
+                        let frame = read_shm_buffer(&buffer).map(|f| crop_frame(&f, rect));
+                        let frame = frame.map(|(w, h, px)| (w, h, FramePixels::Cpu(Arc::new(px))));
+                        (frame, crop)
+                    }
+                    (None, None) => (None, None),
                 }
             };
+            if shm_damage.is_none() {
+                self.shm_frames.remove(&surface.id());
+            }
+            if !shm_uploaded {
+                if let Some(state) = self.shm_uploads.get_mut(&surface.id()) {
+                    state.texture_current = false;
+                }
+            }
             match frame {
                 Some(frame) => {
                     let (w, h) = (frame.0, frame.1);
@@ -4118,7 +4220,7 @@ impl CompositorHandler for AppState {
                         transform,
                         crop,
                     };
-                    self.record_surface_damage(surface, &damage, view);
+                    self.record_surface_damage(surface, &damage, shm_damage, view);
                     self.store_surface_buffer(surface, frame);
                 }
                 // The stored frame stays behind the client's, which the next commit's
@@ -4147,6 +4249,27 @@ impl CompositorHandler for AppState {
             }
         }
     }
+}
+
+/// `wl_shm` buffers smaller than this always stay on the CPU.
+const SHM_UPLOAD_MIN_PIXELS: u64 = 1_000_000;
+/// This many large changes, each this soon after the one before, start the uploads. Apps that
+/// draw on the GPU often show their first few frames through `wl_shm`; taking those into VRAM
+/// would only set up an encoder there that takes memory from the frames that follow.
+const SHM_UPLOAD_STREAK: u32 = 4;
+const SHM_UPLOAD_START: Duration = Duration::from_millis(250);
+/// The uploads go on until there was no large change for this long.
+const SHM_UPLOAD_KEEP: Duration = Duration::from_secs(1);
+
+/// Whether a surface's `wl_shm` buffers are being taken into VRAM.
+#[derive(Default)]
+struct ShmUpload {
+    active: bool,
+    last_large: Option<std::time::Instant>,
+    /// Large changes in quick succession, up to `last_large`.
+    streak: u32,
+    /// The surface's texture holds its latest buffer, so only damage needs uploading.
+    texture_current: bool,
 }
 
 /// The readback job for a commit's new dmabuf, double-buffered with the rest of the surface
@@ -4252,6 +4375,11 @@ impl AppState {
 
         self.next_readback_job += 1;
         let id = self.next_readback_job;
+        debug!(
+            id,
+            explicit_sync = acquire_point.is_some(),
+            "client committed dmabuf"
+        );
         with_states(surface, |states| {
             states.cached_state.get::<ReadbackJobState>().pending().job = Some(id);
         });
@@ -4356,6 +4484,7 @@ impl AppState {
 
     /// Stage 2: queue the GPU copy, then (stage 3) map it once its fence signals.
     fn run_readback(&mut self, ctx: ReadbackContext) {
+        debug!(id = ctx.id, "client rendering finished");
         let readback_res = {
             let Some(gpu) = self.gpu.as_mut() else {
                 self.complete_readback(ctx, None);
@@ -4473,6 +4602,7 @@ impl AppState {
 
     /// Record the frame and let the held commit apply.
     fn complete_readback(&mut self, ctx: ReadbackContext, frame: Option<ImportedFrame>) {
+        debug!(id = ctx.id, "client buffer copied");
         if let Some(job) = self.readback_jobs.get_mut(&ctx.id) {
             job.frame = frame;
         }
@@ -4517,11 +4647,12 @@ impl AppState {
         &mut self,
         surface: &WlSurface,
         damage: &[smithay::wayland::compositor::Damage],
+        exact: Option<FrameDamage>,
         view: SurfaceView,
     ) {
         let entry = self.surface_damage.entry(surface.id()).or_default();
         let frame_damage = if entry.view.as_ref() == Some(&view) {
-            surface_damage_to_frame(damage, &view)
+            exact.unwrap_or_else(|| surface_damage_to_frame(damage, &view))
         } else {
             FrameDamage::Full
         };
@@ -4542,6 +4673,116 @@ impl AppState {
         self.surface_buffers.remove(id);
         self.surface_buffer_gens.remove(id);
         self.surface_damage.remove(id);
+        self.shm_frames.remove(id);
+        self.shm_uploads.remove(id);
+    }
+
+    /// While much of a large `wl_shm` surface keeps changing, take its frames into VRAM, where
+    /// they are scanned and encoded faster. Returns `None` for frames to handle on the CPU,
+    /// which is quicker for small changes such as typing.
+    fn upload_shm_frame(
+        &mut self,
+        surface: &WlSurface,
+        buffer: &WlBuffer,
+        damage: &[smithay::wayland::compositor::Damage],
+        view: &SurfaceView,
+    ) -> Option<crate::gpu::GpuFrameHandle> {
+        let (w, h) = view.frame_size;
+        if u64::from(w) * u64::from(h) < SHM_UPLOAD_MIN_PIXELS {
+            return None;
+        }
+        let gpu = self.gpu.as_mut()?;
+        let same_view = self
+            .surface_damage
+            .get(&surface.id())
+            .is_some_and(|state| state.view.as_ref() == Some(view));
+        let rects = if same_view {
+            surface_damage_to_frame(damage, view).clipped_rects(w, h)
+        } else {
+            None
+        };
+        let area = rects.as_ref().map_or(u64::MAX, |rects| {
+            rects.iter().map(|r| u64::from(r.2) * u64::from(r.3)).sum()
+        });
+
+        let now = std::time::Instant::now();
+        let state = self.shm_uploads.entry(surface.id()).or_default();
+        let since_large = state.last_large.map(|at| now.duration_since(at));
+        if area >= u64::from(w) * u64::from(h) / 4 {
+            state.streak = match since_large {
+                Some(since) if since < SHM_UPLOAD_START => state.streak + 1,
+                _ => 1,
+            };
+            state.last_large = Some(now);
+        }
+        state.active = if state.active {
+            since_large.is_some_and(|since| since < SHM_UPLOAD_KEEP)
+        } else {
+            state.streak >= SHM_UPLOAD_STREAK && state.last_large == Some(now)
+        };
+        if !state.active {
+            return None;
+        }
+
+        let rects: Vec<Rectangle<i32, smithay::utils::Buffer>> = match rects {
+            Some(rects) if state.texture_current => rects
+                .iter()
+                .map(|r| {
+                    Rectangle::new(
+                        (r.0 as i32, r.1 as i32).into(),
+                        (r.2 as i32, r.3 as i32).into(),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let written = shm_source(buffer, |src| gpu.write_shm(src)).flatten();
+        let direct = written.is_some();
+        let handle = written
+            .or_else(|| with_states(surface, |states| gpu.import_shm(buffer, states, &rects)));
+        state.texture_current = handle.is_some() && !direct;
+        debug!(
+            width = w,
+            height = h,
+            direct,
+            format = ?with_buffer_contents(buffer, |_, _, spec| spec.format).ok(),
+            upload_us = now.elapsed().as_micros() as u64,
+            "uploaded shm buffer"
+        );
+        if handle.is_some() {
+            self.ensure_gpu_trim_timer();
+        }
+        handle
+    }
+
+    /// Take the uncropped `wl_shm` buffer committed to `surface` in as a frame, with the damage
+    /// narrowed to tiles that may really have changed.
+    fn import_shm_frame(
+        &mut self,
+        surface: &WlSurface,
+        buffer: &WlBuffer,
+        damage: &[smithay::wayland::compositor::Damage],
+        view: &SurfaceView,
+    ) -> Option<(Arc<Vec<u8>>, FrameDamage)> {
+        let started = std::time::Instant::now();
+        let same_view = self
+            .surface_damage
+            .get(&surface.id())
+            .is_some_and(|state| state.view.as_ref() == Some(view));
+        let damage = if same_view {
+            surface_damage_to_frame(damage, view)
+        } else {
+            FrameDamage::Full
+        };
+        let frames = self.shm_frames.entry(surface.id()).or_default();
+        let imported = shm_source(buffer, |src| frames.import(src, &damage)).flatten();
+        debug!(
+            width = view.frame_size.0,
+            height = view.frame_size.1,
+            read_us = started.elapsed().as_micros() as u64,
+            "read shm buffer"
+        );
+        imported
     }
 
     fn store_surface_buffer(&mut self, surface: &WlSurface, (w, h, pixels): ImportedFrame) {
@@ -4588,6 +4829,21 @@ impl AppState {
     }
 }
 
+/// Run `f` on the pixels of a `wl_shm` buffer.
+fn shm_source<T>(buffer: &WlBuffer, f: impl FnOnce(&ShmSource) -> T) -> Option<T> {
+    with_buffer_contents(buffer, |ptr, len, spec| {
+        f(&ShmSource {
+            bytes: unsafe { std::slice::from_raw_parts(ptr, len) },
+            offset: spec.offset.max(0) as usize,
+            stride: spec.stride.max(0) as usize,
+            width: spec.width.max(0) as usize,
+            height: spec.height.max(0) as usize,
+            opaque: spec.format == wl_shm::Format::Xrgb8888,
+        })
+    })
+    .ok()
+}
+
 /// Hand a buffer back to its client, signalling its explicit-sync release point if any.
 fn release_buffer(buffer: WlBuffer, release_point: Option<DrmSyncPoint>) {
     if let Some(point) = release_point {
@@ -4631,8 +4887,17 @@ fn crop_frame((w, h, bgra): &BgraFrame, rect: Rectangle<f64, smithay::utils::Buf
     (cw, ch, out)
 }
 
+/// Width and height of a `wl_shm` buffer.
+fn shm_buffer_size(buffer: &WlBuffer) -> Option<(u32, u32)> {
+    with_buffer_contents(buffer, |_, _, spec| {
+        (spec.width.max(0) as u32, spec.height.max(0) as u32)
+    })
+    .ok()
+}
+
 /// Copy a `wl_shm` buffer into tightly packed BGRA rows.
 fn read_shm_buffer(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
+    let started = std::time::Instant::now();
     with_buffer_contents(buffer, |ptr, len, spec| {
         let width = spec.width.max(0) as u32;
         let height = spec.height.max(0) as u32;
@@ -4657,6 +4922,12 @@ fn read_shm_buffer(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
                 }
             }
         }
+        debug!(
+            width,
+            height,
+            read_us = started.elapsed().as_micros() as u64,
+            "read shm buffer"
+        );
         (width, height, bgra)
     })
     .ok()
@@ -5611,6 +5882,7 @@ impl AppState {
             logical_height: log_h,
             geometry: FrameRect::full(log_w, log_h),
             input_bounds: FrameRect::full(log_w, log_h),
+            opaque: FrameRect::NONE,
             pixels: pixels_ref.clone(),
         };
         let frame_unchanged = xwin.announced
@@ -5715,6 +5987,7 @@ impl AppState {
             logical_height: new_frame.logical_height,
             geometry: new_frame.geometry,
             input_bounds: new_frame.input_bounds,
+            opaque: new_frame.opaque,
             pixels: new_frame.pixels,
             damage,
         });
@@ -5744,6 +6017,7 @@ impl AppState {
             logical_height: log_h,
             geometry: FrameRect::full(log_w, log_h),
             input_bounds: FrameRect::full(log_w, log_h),
+            opaque: FrameRect::NONE,
             pixels: pixels_ref.clone(),
         };
         if xpop.announced && xpop.latest_bgra.as_ref() == Some(&new_frame) {
@@ -5781,6 +6055,7 @@ impl AppState {
             logical_height: new_frame.logical_height,
             geometry: new_frame.geometry,
             input_bounds: new_frame.input_bounds,
+            opaque: new_frame.opaque,
             bgra: popup_bgra,
         });
     }
@@ -6623,6 +6898,9 @@ impl TabletSeatHandler for AppState {
         }
     }
 }
+/// Constraints are accepted but never activated, as the protocol allows: the pointer belongs to
+/// the user's own desktop. The global is offered because toolkits may use it without checking.
+/// `zwp_relative_pointer_manager_v1` is not, as relative motion is of use only with a real lock.
 impl PointerConstraintsHandler for AppState {}
 
 impl AppState {
@@ -7726,6 +8004,8 @@ fn run_compositor_loop(
     let tablet_manager_state = TabletManagerState::new::<AppState>(&dh);
     let fractional_scale_manager_state = FractionalScaleManagerState::new::<AppState>(&dh);
     let viewporter_state = ViewporterState::new::<AppState>(&dh);
+    let presentation_state = PresentationState::new::<AppState>(&dh, libc::CLOCK_MONOTONIC as u32);
+    let pointer_constraints_state = PointerConstraintsState::new::<AppState>(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<AppState>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<AppState>(&dh);
     let xdg_activation_state = XdgActivationState::new::<AppState>(&dh);
@@ -7866,6 +8146,8 @@ fn run_compositor_loop(
         _tablet_manager_state: tablet_manager_state,
         fractional_scale_manager_state,
         viewporter_state,
+        _presentation_state: presentation_state,
+        _pointer_constraints_state: pointer_constraints_state,
         output_manager_state,
         xwayland_shell_state,
         xdg_activation_state,
@@ -7916,6 +8198,8 @@ fn run_compositor_loop(
         surface_buffer_gens: HashMap::new(),
         next_buffer_gen: 0,
         surface_damage: HashMap::new(),
+        shm_frames: HashMap::new(),
+        shm_uploads: HashMap::new(),
         pending_kde_decorations: HashMap::new(),
         windows: HashMap::new(),
         popup_windows: HashMap::new(),
@@ -7971,6 +8255,7 @@ fn run_compositor_loop(
     // a few seconds for its D-Bus names).
     let initial_cmd_deadline = Instant::now() + Duration::from_secs(5);
     let mut last_frame_tick = Instant::now() - FRAME_INTERVAL;
+    let mut tick_count = 0u64;
 
     loop {
         let timeout = FRAME_INTERVAL.saturating_sub(last_frame_tick.elapsed());
@@ -7986,6 +8271,10 @@ fn run_compositor_loop(
         }
         let tick_elapsed = last_frame_tick.elapsed();
         if tick_elapsed >= FRAME_INTERVAL {
+            debug!(
+                late_us = (tick_elapsed - FRAME_INTERVAL).as_micros() as u64,
+                "frame tick"
+            );
             // Advance by fixed 60 Hz intervals to avoid cumulative drift/beat hitches,
             // resetting to `now` only if we fell more than one interval behind.
             last_frame_tick = if tick_elapsed >= FRAME_INTERVAL * 2 {
@@ -7994,6 +8283,35 @@ fn run_compositor_loop(
                 last_frame_tick + FRAME_INTERVAL
             };
             let elapsed = state.start_time.elapsed();
+            tick_count += 1;
+            // Clients such as Chromium time their next frame by this feedback, not by the frame
+            // callback; without it their clock drifts against the ticks.
+            let presented_at = monotonic_now().saturating_sub(last_frame_tick.elapsed());
+            let toplevels = state
+                .windows
+                .values()
+                .filter_map(|w| w.window.toplevel().map(|t| t.wl_surface().clone()));
+            let popups = state
+                .popup_windows
+                .values()
+                .map(|p| p.surface.wl_surface().clone());
+            let x11 = state
+                .x11_windows
+                .values()
+                .filter_map(|x| x.surface.wl_surface());
+            let x11_popups = state
+                .x11_popups
+                .values()
+                .filter_map(|x| x.surface.wl_surface());
+            for surface in toplevels.chain(popups).chain(x11).chain(x11_popups) {
+                present_surface_tree(
+                    &surface,
+                    &state.output,
+                    presented_at,
+                    FRAME_INTERVAL,
+                    tick_count,
+                );
+            }
             for tracked in state.windows.values() {
                 tracked
                     .window
@@ -8078,6 +8396,45 @@ fn run_compositor_loop(
         state.display_handle.flush_clients()?;
         state.popups.cleanup();
     }
+}
+
+fn monotonic_now() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid place for the result.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// Tell the clients of `surface` and its subsurfaces that their last commits were shown.
+fn present_surface_tree(
+    surface: &WlSurface,
+    output: &Output,
+    time: Duration,
+    interval: Duration,
+    seq: u64,
+) {
+    smithay::wayland::compositor::with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+        |_, states, &()| {
+            let callbacks = std::mem::take(
+                &mut states
+                    .cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .current()
+                    .callbacks,
+            );
+            for callback in callbacks {
+                let flags = wp_presentation_feedback::Kind::Vsync;
+                callback.presented(output, time, Refresh::fixed(interval), seq, flags);
+            }
+        },
+        |_, _, &()| true,
+    );
 }
 
 fn spawn_gui_command(socket_name: &OsString, command: &[String]) {
@@ -8398,6 +8755,49 @@ fn input_region_bounds(region: Option<&RegionAttributes>, log_w: u32, log_h: u32
     }
 }
 
+fn area(r: &FrameRect) -> u64 {
+    u64::from(r.width) * u64::from(r.height)
+}
+
+/// The largest added rectangle of a `w` x `h` surface's opaque region that nothing was
+/// subtracted from later, placed at `at` and clamped to the surface and to `frame`. Empty when
+/// the app declared none.
+fn opaque_region_rect(
+    region: Option<&RegionAttributes>,
+    w: u32,
+    h: u32,
+    at: (i32, i32),
+    frame: (u32, u32),
+) -> FrameRect {
+    let rects = region.map_or(&[][..], |r| &r.rects);
+    let clamp = |v: i32, size: u32, at: i32, frame: u32| {
+        (v.clamp(0, size as i32) + at).clamp(0, frame as i32)
+    };
+    let mut largest = FrameRect::NONE;
+    for (i, (kind, r)) in rects.iter().enumerate() {
+        let cut = rects[i + 1..]
+            .iter()
+            .any(|(k, later)| matches!(k, RectangleKind::Subtract) && later.overlaps(*r));
+        if !matches!(kind, RectangleKind::Add) || cut {
+            continue;
+        }
+        let x0 = clamp(r.loc.x, w, at.0, frame.0);
+        let y0 = clamp(r.loc.y, h, at.1, frame.1);
+        let x1 = clamp(r.loc.x.saturating_add(r.size.w), w, at.0, frame.0);
+        let y1 = clamp(r.loc.y.saturating_add(r.size.h), h, at.1, frame.1);
+        let rect = FrameRect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0) as u32,
+            height: (y1 - y0).max(0) as u32,
+        };
+        if area(&rect) > area(&largest) {
+            largest = rect;
+        }
+    }
+    largest
+}
+
 /// Downscaled frames kept for reuse (see `AppState::downscale_frame`).
 const DOWNSCALE_POOL_SIZE: usize = 4;
 
@@ -8580,9 +8980,91 @@ fn blit_rgba_over(
     }
 }
 
+/// The scroll as the app would get it from the client's own compositor.
+fn scroll_frame(
+    time: InputTime,
+    (dx, dy): (f64, f64),
+    source: Option<oriel_proto::ScrollSource>,
+    v120: (i32, i32),
+    stop: (bool, bool),
+) -> AxisFrame {
+    use oriel_proto::ScrollSource;
+    let (source, v120) = match source {
+        Some(ScrollSource::Wheel) => (AxisSource::Wheel, v120),
+        Some(ScrollSource::WheelTilt) => (AxisSource::WheelTilt, v120),
+        Some(ScrollSource::Finger) => (AxisSource::Finger, (0, 0)),
+        Some(ScrollSource::Continuous) => (AxisSource::Continuous, (0, 0)),
+        // Unknown: whole wheel steps are large.
+        None if dx.abs() >= 10.0 || dy.abs() >= 10.0 => (
+            AxisSource::Wheel,
+            ((dx * 8.0).round() as i32, (dy * 8.0).round() as i32),
+        ),
+        None => (AxisSource::Continuous, (0, 0)),
+    };
+    let mut frame = AxisFrame::new(time).source(source);
+    for (axis, value, steps, stop) in [
+        (Axis::Horizontal, dx, v120.0, stop.0),
+        (Axis::Vertical, dy, v120.1, stop.1),
+    ] {
+        if value != 0.0 {
+            frame = frame.value(axis, value);
+        }
+        if steps != 0 {
+            frame = frame.v120(axis, steps);
+        }
+        if stop {
+            frame = frame.stop(axis);
+        }
+    }
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolls_keep_the_source_the_client_saw() {
+        use oriel_proto::ScrollSource;
+        let t = InputTime::from_millis(1);
+        // A fast touchpad swipe must not turn into animated wheel steps.
+        let f = scroll_frame(
+            t,
+            (0.0, 24.0),
+            Some(ScrollSource::Finger),
+            (0, 0),
+            (false, false),
+        );
+        assert_eq!(
+            (f.source, f.axis, f.v120),
+            (Some(AxisSource::Finger), (0.0, 24.0), None)
+        );
+        let f = scroll_frame(
+            t,
+            (0.0, 0.0),
+            Some(ScrollSource::Finger),
+            (0, 0),
+            (false, true),
+        );
+        assert_eq!((f.axis, f.stop), ((0.0, 0.0), (false, true)));
+        // Fractions of a step from a high-resolution wheel stay wheel steps.
+        let f = scroll_frame(
+            t,
+            (0.0, 1.875),
+            Some(ScrollSource::Wheel),
+            (0, 15),
+            (false, false),
+        );
+        assert_eq!((f.source, f.v120), (Some(AxisSource::Wheel), Some((0, 15))));
+        // Without a source, large scrolls count as wheel steps.
+        let f = scroll_frame(t, (0.0, 15.0), None, (0, 0), (false, false));
+        assert_eq!(
+            (f.source, f.v120),
+            (Some(AxisSource::Wheel), Some((0, 120)))
+        );
+        let f = scroll_frame(t, (0.0, 2.0), None, (0, 0), (false, false));
+        assert_eq!((f.source, f.v120), (Some(AxisSource::Continuous), None));
+    }
 
     /// A pgid no process can have (above Linux's maximum pid).
     const UNRELATED_PGID: i32 = 1 << 30;
@@ -8632,6 +9114,30 @@ mod tests {
             clamp_window_geometry(Some(rect(0, 0, 0, 10)), 640, 480),
             FrameRect::full(640, 480)
         );
+    }
+
+    #[test]
+    fn the_largest_whole_rectangle_of_an_opaque_region_is_used() {
+        let at = |region: &RegionAttributes, pos| {
+            let o = opaque_region_rect(Some(region), 200, 100, pos, (200, 100));
+            (o.x, o.y, o.width, o.height)
+        };
+        assert!(opaque_region_rect(None, 200, 100, (0, 0), (200, 100)).is_empty());
+        // Rounded top corners: a strip between them and the rest below.
+        let mut region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, rect(10, 0, 180, 10)),
+                (RectangleKind::Add, rect(0, 10, 500, 500)),
+            ],
+        };
+        assert_eq!(at(&region, (0, 0)), (0, 10, 200, 90));
+        assert_eq!(at(&region, (50, 20)), (50, 30, 150, 70));
+        assert_eq!(at(&region, (300, 0)), (0, 0, 0, 0));
+        // A hole in the largest one leaves the strip.
+        region
+            .rects
+            .push((RectangleKind::Subtract, rect(50, 50, 5, 5)));
+        assert_eq!(at(&region, (0, 0)), (10, 0, 180, 10));
     }
 
     #[test]

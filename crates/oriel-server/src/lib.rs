@@ -18,5 +18,6 @@ pub mod quic;
 pub mod session;
 pub mod settings_portal;
 pub mod shell_env;
+pub mod shm_frames;
 pub mod wallet;
 pub mod x11_selection;

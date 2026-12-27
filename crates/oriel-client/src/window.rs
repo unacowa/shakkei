@@ -11,9 +11,9 @@ use anyhow::{Context, Result};
 use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::xfer::{parse_file_uri_list, FileOffer, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{
-    ControlMessage, FrameRect, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM,
-    SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION,
-    TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+    ControlMessage, FrameRect, ScrollSource, TabletToolFrame, TabletToolType, WindowId,
+    MAX_CURSOR_DIM, SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE,
+    TABLET_CAP_ROTATION, TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
 use smithay_client_toolkit::reexports::calloop::channel::{self, Channel, Sender as CalloopSender};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -41,8 +41,8 @@ use smithay_client_toolkit::{
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{
-            cursor_shape::CursorShapeManager, CursorIcon, PointerEvent, PointerEventKind,
-            PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
+            cursor_shape::CursorShapeManager, AxisScroll, CursorIcon, PointerEvent,
+            PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
         },
         Capability, SeatHandler, SeatState,
     },
@@ -58,6 +58,7 @@ use smithay_client_toolkit::{
         slot::{Buffer, SlotPool},
         Shm, ShmHandler,
     },
+    subcompositor::SubcompositorState,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -67,7 +68,7 @@ use wayland_client::{
     protocol::{
         wl_data_device::WlDataDevice, wl_data_device_manager::DndAction,
         wl_data_offer::WlDataOffer, wl_data_source::WlDataSource, wl_keyboard, wl_output,
-        wl_pointer, wl_seat, wl_shm, wl_surface,
+        wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface,
     },
     Connection, Proxy, QueueHandle, WEnum,
 };
@@ -77,6 +78,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::{self, WpPresentation},
+    wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -110,8 +115,11 @@ use wayland_protocols::xdg::toplevel_icon::v1::client::{
     xdg_toplevel_icon_v1::XdgToplevelIconV1,
 };
 
+use crate::gpu_buffers::{Formats, GpuBuffers};
 use crate::hosts::RenderScaleCap;
 use crate::icon::{decode_icon_argb8888, match_app_icon, AppIconEntry};
+use crate::shm_buffers::SurfaceBuffers;
+use crate::stats;
 
 /// Events sent from the QUIC/GStreamer receiver tasks to the Wayland UI thread.
 #[derive(Debug)]
@@ -262,6 +270,7 @@ struct LatestDecodedFrame {
     logical_height: u32,
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
     bgra: Arc<Vec<u8>>,
     damage: Vec<(i32, i32, i32, i32)>,
 }
@@ -294,6 +303,7 @@ impl UiSender {
         logical_height: u32,
         geometry: FrameRect,
         input_bounds: FrameRect,
+        opaque: FrameRect,
         bgra: Arc<Vec<u8>>,
         mut damage: Vec<(i32, i32, i32, i32)>,
     ) {
@@ -334,10 +344,14 @@ impl UiSender {
                     logical_height,
                     geometry,
                     input_bounds,
+                    opaque,
                     bgra,
                     damage,
                 },
             );
+            if prev.is_some() {
+                stats::dropped(window_id);
+            }
             prev.is_none()
         };
         if should_notify {
@@ -351,6 +365,9 @@ pub struct UiReceiver {
     rx: Channel<ClientUiEvent>,
     latest_frames: LatestFrameMap,
 }
+
+/// The S key's evdev code, for the shortcut that toggles the statistics.
+const KEY_S: u32 = 31;
 
 /// Holds an `xdg_toplevel_icon_v1` and its backing `wl_shm` buffers.
 /// `Drop` destroys the icon object before releasing the backing buffers, as required
@@ -373,6 +390,7 @@ struct PendingFrame {
     logical_height: u32,
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
     bgra: Arc<Vec<u8>>,
     damage: Vec<(i32, i32, i32, i32)>,
 }
@@ -406,11 +424,13 @@ struct RemoteWindow {
     deferred_configure: Option<ControlMessage>,
     pending_frame: Option<PendingFrame>,
     pending_resize_prev: Option<((u32, u32), Instant)>,
+    shm_buffers: SurfaceBuffers,
     /// Logical size of the last frame shown, and the window and input rectangles inside
     /// it. Frames include the app's drop shadow around the window rectangle.
     frame_size: (u32, u32),
     geometry: FrameRect,
     input_bounds: Option<FrameRect>,
+    opaque: Option<FrameRect>,
     /// The remote window this one is a dialog of, kept while the link can't be made yet
     /// (see [`ClientApp::dialog_link_target`]) so it is made once it can.
     dialog_parent: Option<WindowId>,
@@ -420,6 +440,25 @@ struct RemoteWindow {
     modal: bool,
     /// The `xdg_dialog_v1` marking this window a dialog, while it has a parent.
     xdg_dialog: Option<XdgDialogV1>,
+    stats_overlay: Option<StatsOverlay>,
+}
+
+/// The streaming statistics in the corner of a window. On a surface of its own, so that they
+/// cost the frames nothing.
+struct StatsOverlay {
+    subsurface: wl_subsurface::WlSubsurface,
+    surface: wl_surface::WlSurface,
+    viewport: Option<WpViewport>,
+}
+
+impl Drop for StatsOverlay {
+    fn drop(&mut self) {
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.subsurface.destroy();
+        self.surface.destroy();
+    }
 }
 
 impl RemoteWindow {
@@ -454,6 +493,7 @@ impl RemoteWindow {
         frame_h: u32,
         geometry: FrameRect,
         input_bounds: FrameRect,
+        opaque: FrameRect,
     ) {
         apply_frame_rects(
             self.window.xdg_surface(),
@@ -462,7 +502,9 @@ impl RemoteWindow {
             (frame_w, frame_h),
             geometry,
             input_bounds,
+            opaque,
             &mut self.input_bounds,
+            &mut self.opaque,
         );
         self.frame_size = (frame_w, frame_h);
         self.geometry = geometry;
@@ -471,7 +513,8 @@ impl RemoteWindow {
 
 /// Point the host compositor at the window rectangle inside a frame of logical size
 /// `frame`, and limit pointer input to `input_bounds` so clicks on the app's outer shadow
-/// reach whatever is below. `applied` tracks the input region last set on `surface`.
+/// reach whatever is below. `applied` tracks the input region last set on `surface`, and
+/// `applied_opaque` its opaque region.
 fn apply_frame_rects(
     xdg_surface: &xdg_surface::XdgSurface,
     surface: &wl_surface::WlSurface,
@@ -479,7 +522,9 @@ fn apply_frame_rects(
     frame: (u32, u32),
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
     applied: &mut Option<FrameRect>,
+    applied_opaque: &mut Option<FrameRect>,
 ) {
     xdg_surface.set_window_geometry(
         geometry.x,
@@ -509,10 +554,26 @@ fn apply_frame_rects(
         }
         *applied = input_bounds;
     }
+    let opaque = (!opaque.is_empty()).then_some(opaque);
+    if opaque != *applied_opaque {
+        match opaque.map(|o| (o, Region::new(compositor))) {
+            Some((o, Ok(region))) => {
+                region.add(o.x, o.y, o.width as i32, o.height as i32);
+                surface.set_opaque_region(Some(region.wl_region()));
+            }
+            Some((_, Err(err))) => {
+                warn!(error = %err, "failed to create opaque region");
+                surface.set_opaque_region(None);
+            }
+            None => surface.set_opaque_region(None),
+        }
+        *applied_opaque = opaque;
+    }
 }
 
 impl Drop for RemoteWindow {
     fn drop(&mut self) {
+        self.stats_overlay = None;
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
         }
@@ -530,9 +591,11 @@ struct RemotePopup {
     viewport: Option<WpViewport>,
     configured: bool,
     pending_frame: Option<PendingFrame>,
+    shm_buffers: SurfaceBuffers,
     next_token: u32,
     /// Input region last set on the popup's surface (`None`: the whole surface).
     input_bounds: Option<FrameRect>,
+    opaque: Option<FrameRect>,
 }
 
 impl Drop for RemotePopup {
@@ -613,7 +676,7 @@ fn cursor_icon_to_wp_shape(icon: CursorIcon, version: u32) -> CursorShape {
     }
 }
 
-struct ClientApp {
+pub(crate) struct ClientApp {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -628,6 +691,16 @@ struct ClientApp {
     dialog_manager: Option<XdgWmDialogV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+    subcompositor: Option<SubcompositorState>,
+    presentation: Option<WpPresentation>,
+    /// Absent when the compositor has no `linux-dmabuf`, or `ORIEL_SHM_ONLY` is set.
+    pub(crate) gpu_buffers: Option<GpuBuffers>,
+    /// When the statistics were last drawn.
+    stats_drawn: Option<Instant>,
+    /// Ctrl, Alt and Shift are held.
+    shortcut_modifiers: bool,
+    /// The key of a shortcut of ours is held; its release is not for the app either.
+    shortcut_key: Option<u32>,
     tablet_manager: Option<ZwpTabletManagerV2>,
     cursor_shape_manager: Option<CursorShapeManager>,
     tablet_seat: Option<ZwpTabletSeatV2>,
@@ -1099,6 +1172,83 @@ impl ClientApp {
         }
     }
 
+    /// Show, refresh or remove the statistics of every window.
+    fn update_stats_overlays(&mut self) {
+        if !stats::visible() {
+            for win in self.windows.values_mut() {
+                win.stats_overlay = None;
+            }
+            return;
+        }
+        if self
+            .stats_drawn
+            .is_some_and(|t| t.elapsed() < stats::INTERVAL)
+        {
+            return;
+        }
+        self.stats_drawn = Some(Instant::now());
+        let Some(subcompositor) = &self.subcompositor else {
+            return;
+        };
+        for (&window_id, win) in &mut self.windows {
+            if !win.configured {
+                continue;
+            }
+            let scale = win.raw_scale.max(1.0);
+            let Some((width, height, bgra)) = stats::draw(&stats::take_lines(window_id), scale)
+            else {
+                continue;
+            };
+            let new = win.stats_overlay.is_none();
+            let overlay = win.stats_overlay.get_or_insert_with(|| {
+                let parent = win.window.wl_surface();
+                let (subsurface, surface) =
+                    subcompositor.create_subsurface(parent.clone(), &self.qh);
+                subsurface.set_desync();
+                // Clicks are for the app below.
+                if let Ok(nothing) = Region::new(&self.compositor_state) {
+                    surface.set_input_region(Some(nothing.wl_region()));
+                }
+                let viewport = self
+                    .viewporter
+                    .as_ref()
+                    .map(|vp| vp.get_viewport(&surface, &self.qh, ()));
+                StatsOverlay {
+                    subsurface,
+                    surface,
+                    viewport,
+                }
+            });
+            // Takes effect with the window's next commit.
+            overlay
+                .subsurface
+                .set_position(win.geometry.x, win.geometry.y);
+            let Ok((buffer, canvas)) = self.icon_pool.create_buffer(
+                width as i32,
+                height as i32,
+                width as i32 * 4,
+                wl_shm::Format::Argb8888,
+            ) else {
+                continue;
+            };
+            canvas[..bgra.len()].copy_from_slice(&bgra);
+            if let Some(vp) = &overlay.viewport {
+                let logical = |px: u32| (f64::from(px) / scale).round().max(1.0) as i32;
+                vp.set_destination(logical(width), logical(height));
+            }
+            if buffer.attach_to(&overlay.surface).is_ok() {
+                overlay
+                    .surface
+                    .damage_buffer(0, 0, width as i32, height as i32);
+                overlay.surface.commit();
+            }
+            if new {
+                // Shows it even when the app draws nothing.
+                win.window.wl_surface().commit();
+            }
+        }
+    }
+
     fn handle_ui_event(&mut self, event: ClientUiEvent) {
         match event {
             ClientUiEvent::WindowCreated {
@@ -1177,13 +1327,16 @@ impl ClientApp {
                         deferred_configure: None,
                         pending_frame: None,
                         pending_resize_prev: None,
+                        shm_buffers: SurfaceBuffers::default(),
                         frame_size: (0, 0),
                         geometry: FrameRect::full(0, 0),
                         input_bounds: None,
+                        opaque: None,
                         dialog_parent: None,
                         host_parent: None,
                         modal: false,
                         xdg_dialog: None,
+                        stats_overlay: None,
                     },
                 );
                 if has_app_id {
@@ -1270,8 +1423,10 @@ impl ClientApp {
                                 viewport,
                                 configured: false,
                                 pending_frame: None,
+                                shm_buffers: SurfaceBuffers::default(),
                                 next_token: 1,
                                 input_bounds: None,
+                                opaque: None,
                             },
                         );
                     }
@@ -1411,6 +1566,7 @@ impl ClientApp {
                     }
                 }
                 self.latest_frames.lock().unwrap().remove(&window_id);
+                stats::closed(window_id);
                 self.apply_waiting_dialog_parents();
             }
             ClientUiEvent::FrameReady { window_id } => {
@@ -1421,12 +1577,14 @@ impl ClientApp {
                     logical_height,
                     geometry,
                     input_bounds,
+                    opaque,
                     bgra,
                     damage,
                 }) = self.latest_frames.lock().unwrap().remove(&window_id)
                 else {
                     return;
                 };
+                let report = stats::drawing(window_id);
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     if !win.configured {
                         win.pending_frame = Some(PendingFrame {
@@ -1436,6 +1594,7 @@ impl ClientApp {
                             logical_height,
                             geometry,
                             input_bounds,
+                            opaque,
                             bgra,
                             damage,
                         });
@@ -1461,6 +1620,7 @@ impl ClientApp {
                                 && win_size != (win.width, win.height)
                                 && since.elapsed() < Duration::from_millis(250)
                             {
+                                win.shm_buffers.clear();
                                 return;
                             }
                             win.pending_resize_prev = None;
@@ -1471,10 +1631,21 @@ impl ClientApp {
                             lh,
                             geometry,
                             input_bounds,
+                            opaque,
                         );
                         let surf = win.window.wl_surface().clone();
-                        draw_shm_surface(
+                        if let Some(presentation) = self.presentation.as_ref().filter(|_| report) {
+                            let drawn = PresentedFrame {
+                                window_id,
+                                drawn_ns: monotonic_ns(),
+                            };
+                            presentation.feedback(&surf, &self.qh, drawn);
+                        }
+                        draw_surface(
                             &mut self.pool,
+                            self.gpu_buffers.as_mut(),
+                            &self.qh,
+                            &mut win.shm_buffers,
                             &surf,
                             win.viewport.as_ref(),
                             width,
@@ -1495,6 +1666,7 @@ impl ClientApp {
                             logical_height,
                             geometry,
                             input_bounds,
+                            opaque,
                             bgra,
                             damage,
                         });
@@ -1506,11 +1678,16 @@ impl ClientApp {
                             (logical_width, logical_height),
                             geometry,
                             input_bounds,
+                            opaque,
                             &mut rp.input_bounds,
+                            &mut rp.opaque,
                         );
                         let surf = rp.popup.wl_surface().clone();
-                        draw_shm_surface(
+                        draw_surface(
                             &mut self.pool,
+                            self.gpu_buffers.as_mut(),
+                            &self.qh,
+                            &mut rp.shm_buffers,
                             &surf,
                             rp.viewport.as_ref(),
                             width,
@@ -1880,8 +2057,11 @@ fn dialog_link_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shm_surface(
+fn draw_surface(
     pool: &mut SlotPool,
+    gpu: Option<&mut GpuBuffers>,
+    qh: &QueueHandle<ClientApp>,
+    buffers: &mut SurfaceBuffers,
     surface: &wl_surface::WlSurface,
     viewport: Option<&WpViewport>,
     width: u32,
@@ -1897,13 +2077,19 @@ fn draw_shm_surface(
     }
     let lw = logical_width.max(1);
     let lh = logical_height.max(1);
-    let stride = (width * 4) as i32;
-    let needed = (width * height * 4) as usize;
-    if bgra.len() < needed {
+    if bgra.len() < (width * height * 4) as usize {
         return;
     }
-    if let Ok((buffer, canvas)) = pool.create_buffer(width as i32, height as i32, stride, format) {
-        canvas[..needed].copy_from_slice(&bgra[..needed]);
+    let started = Instant::now();
+    let size = (width, height);
+    if buffers.attach(surface, pool, gpu, qh, size, format, bgra, damage) {
+        tracing::debug!(
+            width,
+            height,
+            damage = damage.len(),
+            total_us = started.elapsed().as_micros() as u64,
+            "copied frame to its buffer"
+        );
         if let Some(vp) = viewport {
             surface.set_buffer_scale(1);
             vp.set_destination(lw as i32, lh as i32);
@@ -1915,29 +2101,27 @@ fn draw_shm_surface(
         } else {
             surface.set_buffer_scale(1);
         }
-        if buffer.attach_to(surface).is_ok() {
-            if damage.is_empty() {
-                surface.damage_buffer(0, 0, width as i32, height as i32);
-            } else if damage.len() <= 32 {
-                for &(dx, dy, dw, dh) in damage {
-                    surface.damage_buffer(dx, dy, dw, dh);
-                }
-            } else {
-                // Coalesce many dirty tiles into a single tight bounding box.
-                let mut min_x = i32::MAX;
-                let mut min_y = i32::MAX;
-                let mut max_x = 0i32;
-                let mut max_y = 0i32;
-                for &(dx, dy, dw, dh) in damage {
-                    min_x = min_x.min(dx);
-                    min_y = min_y.min(dy);
-                    max_x = max_x.max(dx + dw);
-                    max_y = max_y.max(dy + dh);
-                }
-                surface.damage_buffer(min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1));
+        if damage.is_empty() {
+            surface.damage_buffer(0, 0, width as i32, height as i32);
+        } else if damage.len() <= 32 {
+            for &(dx, dy, dw, dh) in damage {
+                surface.damage_buffer(dx, dy, dw, dh);
             }
-            surface.commit();
+        } else {
+            // Coalesce many dirty tiles into a single tight bounding box.
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = 0i32;
+            let mut max_y = 0i32;
+            for &(dx, dy, dw, dh) in damage {
+                min_x = min_x.min(dx);
+                min_y = min_y.min(dy);
+                max_x = max_x.max(dx + dw);
+                max_y = max_y.max(dy + dh);
+            }
+            surface.damage_buffer(min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1));
         }
+        surface.commit();
     }
 }
 
@@ -2123,10 +2307,14 @@ impl WindowHandler for ClientApp {
                 lh,
                 frame.geometry,
                 frame.input_bounds,
+                frame.opaque,
             );
             let surf = win.window.wl_surface().clone();
-            draw_shm_surface(
+            draw_surface(
                 &mut self.pool,
+                self.gpu_buffers.as_mut(),
+                &self.qh,
+                &mut win.shm_buffers,
                 &surf,
                 win.viewport.as_ref(),
                 frame.width,
@@ -2140,8 +2328,11 @@ impl WindowHandler for ClientApp {
         } else if first {
             let blank = vec![0u8; (new_w * new_h * 4) as usize];
             let surf = win.window.wl_surface().clone();
-            draw_shm_surface(
+            draw_surface(
                 &mut self.pool,
+                self.gpu_buffers.as_mut(),
+                &self.qh,
+                &mut win.shm_buffers,
                 &surf,
                 win.viewport.as_ref(),
                 new_w,
@@ -2226,11 +2417,16 @@ impl PopupHandler for ClientApp {
                 (frame.logical_width, frame.logical_height),
                 frame.geometry,
                 frame.input_bounds,
+                frame.opaque,
                 &mut rp.input_bounds,
+                &mut rp.opaque,
             );
             let surf = rp.popup.wl_surface().clone();
-            draw_shm_surface(
+            draw_surface(
                 &mut self.pool,
+                self.gpu_buffers.as_mut(),
+                &self.qh,
+                &mut rp.shm_buffers,
                 &surf,
                 rp.viewport.as_ref(),
                 frame.width,
@@ -2419,6 +2615,12 @@ impl KeyboardHandler for ClientApp {
         event: KeyEvent,
     ) {
         self.last_input_serial = serial;
+        if self.shortcut_modifiers && event.raw_code == KEY_S {
+            self.shortcut_key = Some(event.raw_code);
+            stats::set_visible(!stats::visible());
+            self.stats_drawn = None;
+            return;
+        }
         let _ = self.ctrl_tx.send(ControlMessage::KeyEvent {
             window_id: self.focused_window_id,
             keycode: event.raw_code,
@@ -2438,6 +2640,10 @@ impl KeyboardHandler for ClientApp {
         event: KeyEvent,
     ) {
         self.last_input_serial = serial;
+        if self.shortcut_key == Some(event.raw_code) {
+            self.shortcut_key = None;
+            return;
+        }
         let _ = self.ctrl_tx.send(ControlMessage::KeyEvent {
             window_id: self.focused_window_id,
             keycode: event.raw_code,
@@ -2479,10 +2685,11 @@ impl KeyboardHandler for ClientApp {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
+        self.shortcut_modifiers = modifiers.ctrl && modifiers.alt && modifiers.shift;
     }
 }
 
@@ -2588,9 +2795,10 @@ impl PointerHandler for ClientApp {
                     });
                 }
                 PointerEventKind::Axis {
+                    time,
                     horizontal,
                     vertical,
-                    ..
+                    source,
                 } => {
                     let dx = if horizontal.absolute != 0.0 {
                         horizontal.absolute
@@ -2602,10 +2810,39 @@ impl PointerHandler for ClientApp {
                     } else {
                         vertical.discrete as f64 * 15.0
                     };
-                    if dx != 0.0 || dy != 0.0 {
-                        let _ =
-                            self.ctrl_tx
-                                .send(ControlMessage::PointerAxis { window_id, dx, dy });
+                    let source = source.and_then(|s| match s {
+                        wl_pointer::AxisSource::Wheel => Some(ScrollSource::Wheel),
+                        wl_pointer::AxisSource::Finger => Some(ScrollSource::Finger),
+                        wl_pointer::AxisSource::Continuous => Some(ScrollSource::Continuous),
+                        wl_pointer::AxisSource::WheelTilt => Some(ScrollSource::WheelTilt),
+                        _ => None,
+                    });
+                    // Older compositors count whole steps only.
+                    let steps = |a: &AxisScroll| match a.value120 {
+                        0 => a.discrete.saturating_mul(120),
+                        v => v,
+                    };
+                    let v120 = (steps(&horizontal), steps(&vertical));
+                    let stop = (horizontal.stop, vertical.stop);
+                    tracing::debug!(
+                        window_id,
+                        time,
+                        dx,
+                        dy,
+                        ?source,
+                        ?v120,
+                        ?stop,
+                        "scroll input"
+                    );
+                    if dx != 0.0 || dy != 0.0 || stop.0 || stop.1 {
+                        let _ = self.ctrl_tx.send(ControlMessage::PointerAxis {
+                            window_id,
+                            dx,
+                            dy,
+                            source,
+                            v120,
+                            stop,
+                        });
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -3487,6 +3724,67 @@ impl Dispatch2<WpFractionalScaleV1, ClientApp> for WindowId {
     }
 }
 
+/// A frame whose way to the screen is measured.
+struct PresentedFrame {
+    window_id: WindowId,
+    drawn_ns: u64,
+}
+
+fn monotonic_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid timespec to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+impl Dispatch2<WpPresentation, ClientApp> for () {
+    fn event(
+        &self,
+        state: &mut ClientApp,
+        _proxy: &WpPresentation,
+        event: wp_presentation::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        // Times on another clock could not be compared with ours.
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            if clk_id != libc::CLOCK_MONOTONIC as u32 {
+                state.presentation = None;
+            }
+        }
+    }
+}
+
+impl Dispatch2<WpPresentationFeedback, ClientApp> for PresentedFrame {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                ..
+            } => {
+                let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let at = secs * 1_000_000_000 + u64::from(tv_nsec);
+                let took = Duration::from_nanos(at.saturating_sub(self.drawn_ns));
+                stats::presented(self.window_id, Some(took));
+            }
+            wp_presentation_feedback::Event::Discarded => stats::presented(self.window_id, None),
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch2<WpViewporter, ClientApp> for () {
     fn event(
         &self,
@@ -4122,6 +4420,14 @@ pub fn run_event_loop(
     let fractional_scale_manager: Option<WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let subcompositor =
+        SubcompositorState::bind(compositor_state.wl_compositor().clone(), &globals, &qh).ok();
+    let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
+    // Version 3 lists the formats as events; later ones need a feedback object for that.
+    let gpu_buffers = match std::env::var_os("ORIEL_SHM_ONLY") {
+        Some(_) => None,
+        None => globals.bind(&qh, 3..=3, Formats).ok().map(GpuBuffers::new),
+    };
     let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).context("failed to create SlotPool")?;
@@ -4142,6 +4448,12 @@ pub fn run_event_loop(
         dialog_manager,
         fractional_scale_manager,
         viewporter,
+        subcompositor,
+        presentation,
+        gpu_buffers,
+        stats_drawn: None,
+        shortcut_modifiers: false,
+        shortcut_key: None,
         tablet_manager,
         cursor_shape_manager,
         tablet_seat: None,
@@ -4203,6 +4515,7 @@ pub fn run_event_loop(
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(16), &mut app)?;
         app.flush_pending_resizes();
+        app.update_stats_overlays();
     }
 
     Ok(())
@@ -4321,6 +4634,7 @@ mod tests {
             2,
             FrameRect::full(2, 2),
             FrameRect::full(2, 2),
+            FrameRect::NONE,
             Arc::new(vec![1; 64]),
             vec![(0, 0, 2, 2)],
         );
@@ -4332,6 +4646,7 @@ mod tests {
             2,
             FrameRect::full(2, 2),
             FrameRect::full(2, 2),
+            FrameRect::NONE,
             Arc::new(vec![2; 64]),
             vec![(2, 2, 2, 2)],
         );
@@ -4343,6 +4658,7 @@ mod tests {
             4,
             FrameRect::full(4, 4),
             FrameRect::full(4, 4),
+            FrameRect::NONE,
             Arc::new(vec![3; 256]),
             vec![(0, 0, 8, 8)],
         );
@@ -4371,6 +4687,7 @@ mod tests {
             1,
             FrameRect::full(1, 1),
             FrameRect::full(1, 1),
+            FrameRect::NONE,
             Arc::new(vec![9; 16]),
             vec![(0, 0, 2, 2)],
         );

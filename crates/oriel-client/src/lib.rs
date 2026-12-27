@@ -5,6 +5,7 @@
 #[cfg(feature = "gtk4")]
 pub mod adw_launcher;
 pub mod audio;
+mod gpu_buffers;
 pub mod hosts;
 pub mod icon;
 pub mod launcher;
@@ -16,6 +17,8 @@ pub mod quic;
 pub mod search;
 #[cfg(any(feature = "gtk4", test))]
 pub mod session;
+mod shm_buffers;
+pub mod stats;
 #[cfg(feature = "gtk4")]
 pub mod symbolic_icon;
 pub mod traffic;

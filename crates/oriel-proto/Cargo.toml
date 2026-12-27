@@ -29,6 +29,9 @@ tracing-subscriber.workspace = true
 wgpu = { workspace = true, optional = true }
 zbus.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [lints]
 workspace = true
 

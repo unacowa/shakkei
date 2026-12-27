@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use oriel_proto::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
 use oriel_proto::smart_tile::vram::{ExportedDmabufTexture, GpuTextureFrame};
-use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+use smithay::backend::allocator::dmabuf::{
+    Dmabuf, DmabufFlags, DmabufMapping, DmabufMappingMode, DmabufSyncFlags,
+};
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode, NodeType};
 use smithay::backend::egl::fence::EGLFence;
@@ -30,11 +32,16 @@ use smithay::backend::renderer::gles::{
     UniformType,
 };
 use smithay::backend::renderer::{
-    Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, Offscreen, Renderer, Texture,
+    Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, ImportMemWl, Offscreen, Renderer,
+    Texture,
 };
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
+use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::drm_syncobj::supports_syncobj_eventfd;
 use tracing::{debug, info, warn};
+
+use crate::shm_frames::ShmSource;
 
 /// Readback textures kept for reuse; one per buffer size, so windows and subsurfaces of
 /// different sizes don't reallocate on every frame.
@@ -145,6 +152,10 @@ struct ZeroCopySlot {
     dmabuf: Dmabuf,
     rb_swizzle: bool,
     last_used: Instant,
+    /// Allocated in memory the CPU can write frames into.
+    cpu_writable: bool,
+    /// The slot's memory for the CPU to write, mapped on first use; `None` inside if it can't be.
+    mapping: Option<Option<DmabufMapping>>,
 }
 
 impl ZeroCopySlot {
@@ -258,6 +269,7 @@ impl GpuFrameHandle {
             height: self.height,
             rb_swizzle: slot.rb_swizzle,
             external_memory: true,
+            hold: Some(self.inner.clone()),
         }
     }
 
@@ -303,6 +315,13 @@ pub type ImportedFrame = (u32, u32, FramePixels);
 
 /// A surface frame `(pixels, width, height, destination)` for [`GpuImporter::composite`].
 pub type CompositeLayer = (FramePixels, u32, u32, Rectangle<i32, Physical>);
+
+/// A texture, the part of it to draw, and where.
+type TextureLayer = (
+    GlesTexture,
+    Rectangle<f64, BufferCoord>,
+    Rectangle<i32, Physical>,
+);
 
 /// A GPU copy or zero-copy VRAM blit that has been queued.
 pub enum PendingReadback {
@@ -606,7 +625,7 @@ impl GpuImporter {
         let zc = self.zero_copy.as_ref()?;
         let w = size.w as u32;
         let h = size.h as u32;
-        let mut slot = self.checkout_zero_copy_slot(w, h)?;
+        let mut slot = self.checkout_zero_copy_slot(w, h, false)?;
 
         let out_size: Size<i32, Physical> = (size.w, size.h).into();
         let full = Rectangle::from_size(out_size);
@@ -674,13 +693,18 @@ impl GpuImporter {
     }
 
     /// A free pooled zero-copy slot of `width`x`height`, or a newly allocated one.
-    fn checkout_zero_copy_slot(&self, width: u32, height: u32) -> Option<ZeroCopySlot> {
+    fn checkout_zero_copy_slot(
+        &self,
+        width: u32,
+        height: u32,
+        cpu_writable: bool,
+    ) -> Option<ZeroCopySlot> {
         let zc = self.zero_copy.as_ref()?;
         let pooled = zc.pool.lock().ok().and_then(|mut guard| {
-            let pos = guard
-                .free_slots
-                .iter()
-                .rposition(|s| s.exported.width == width && s.exported.height == height)?;
+            let pos = guard.free_slots.iter().rposition(|s| {
+                (s.exported.width, s.exported.height, s.cpu_writable)
+                    == (width, height, cpu_writable)
+            })?;
             Some(guard.free_slots.remove(pos))
         });
         match pooled {
@@ -693,6 +717,7 @@ impl GpuImporter {
                 zc.fourcc,
                 zc.bgra_format,
                 zc.rb_swizzle,
+                cpu_writable,
             ),
         }
     }
@@ -761,12 +786,10 @@ impl GpuImporter {
         layers: &[CompositeLayer],
         program: Option<&GlesTexProgram>,
     ) -> Option<GpuFrameHandle> {
-        let render_transform = self.zero_copy.as_ref()?.render_transform;
-        let pool = Arc::clone(&self.zero_copy.as_ref()?.pool);
-        let mut slot = self.checkout_zero_copy_slot(width, height)?;
+        self.zero_copy.as_ref()?;
         self.uploads.retain(|(bytes, _)| bytes.strong_count() > 0);
 
-        let drawn = (|| -> Result<()> {
+        let textures = (|| -> Result<Vec<_>> {
             let mut textures = Vec::with_capacity(layers.len());
             for (pixels, w, h, dst) in layers {
                 let (texture, src) = match pixels {
@@ -789,7 +812,103 @@ impl GpuImporter {
                 };
                 textures.push((texture, src.to_f64(), *dst));
             }
+            Ok(textures)
+        })();
+        match textures {
+            Ok(textures) => self.draw_textures(width, height, &textures, program),
+            Err(err) => {
+                debug!(error = %format!("{err:#}"), "GPU composite failed; compositing on the CPU");
+                None
+            }
+        }
+    }
 
+    /// Take the pixels `src` into VRAM by writing them there with the CPU, which spares the GPU
+    /// two copies. Returns `None` if a pooled frame can't be written that way.
+    pub fn write_shm(&mut self, src: &ShmSource) -> Option<GpuFrameHandle> {
+        let zc = self.zero_copy.as_ref()?;
+        if zc.fourcc != Fourcc::Argb8888 || zc.rb_swizzle || !src.is_complete() {
+            return None;
+        }
+        let pool = Arc::clone(&zc.pool);
+        let (width, height) = (src.width as u32, src.height as u32);
+        let mut slot = self.checkout_zero_copy_slot(width, height, true)?;
+        let (offset, stride) = (slot.exported.offset, slot.exported.stride as usize);
+        let dmabuf = &slot.dmabuf;
+        let mapping = slot
+            .mapping
+            .get_or_insert_with(|| {
+                dmabuf
+                    .map_plane(0, DmabufMappingMode::READ | DmabufMappingMode::WRITE)
+                    .map_err(|err| debug!(error = ?err, "cannot map pooled frames"))
+                    .ok()
+            })
+            .as_ref();
+        // Only planes at the start of their memory are supported.
+        let written = mapping
+            .filter(|map| offset == 0 && map.length() >= stride * src.height)
+            .is_some_and(|map| {
+                let sync = |flags| dmabuf.sync_plane(0, flags).is_ok();
+                if !sync(DmabufSyncFlags::START | DmabufSyncFlags::WRITE) {
+                    return false;
+                }
+                // SAFETY: the slot was taken out of the pool, so nothing else uses its memory,
+                // and the length was checked.
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(map.ptr().cast::<u8>(), stride * src.height)
+                };
+                src.write_to(out, stride);
+                sync(DmabufSyncFlags::END | DmabufSyncFlags::WRITE)
+            });
+        let handle = GpuFrameHandle {
+            inner: Arc::new(CheckedOutSlot {
+                slot: Some(slot),
+                pool,
+            }),
+            crop_x: 0,
+            crop_y: 0,
+            width,
+            height,
+        };
+        written.then_some(handle)
+    }
+
+    /// Take a `wl_shm` buffer into VRAM, uploading only `damage` (all of it if empty) to the
+    /// texture kept for the surface `data` belongs to. Blocks until the GPU has finished.
+    pub fn import_shm(
+        &mut self,
+        buffer: &WlBuffer,
+        data: &SurfaceData,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Option<GpuFrameHandle> {
+        self.zero_copy.as_ref()?;
+        let texture = self
+            .renderer
+            .import_shm_buffer(buffer, Some(data), damage)
+            .map_err(|err| debug!(error = ?err, "failed to upload shm buffer"))
+            .ok()?;
+        let size = texture.size();
+        let layer = (
+            texture,
+            Rectangle::from_size(size).to_f64(),
+            Rectangle::from_size((size.w, size.h).into()),
+        );
+        self.draw_textures(size.w as u32, size.h as u32, &[layer], None)
+    }
+
+    /// Draw each texture's source rectangle into its destination, bottom to top.
+    fn draw_textures(
+        &mut self,
+        width: u32,
+        height: u32,
+        textures: &[TextureLayer],
+        program: Option<&GlesTexProgram>,
+    ) -> Option<GpuFrameHandle> {
+        let render_transform = self.zero_copy.as_ref()?.render_transform;
+        let pool = Arc::clone(&self.zero_copy.as_ref()?.pool);
+        let mut slot = self.checkout_zero_copy_slot(width, height, false)?;
+
+        let drawn = (|| -> Result<()> {
             let out_size: Size<i32, Physical> = (width as i32, height as i32).into();
             let full = Rectangle::from_size(out_size);
             let mut fb = self
@@ -803,7 +922,7 @@ impl GpuImporter {
             frame
                 .clear(Color32F::TRANSPARENT, &[full])
                 .map_err(|e| anyhow!("{e:?}"))?;
-            for (texture, src, dst) in &textures {
+            for (texture, src, dst) in textures {
                 // Damage is relative to `dst`.
                 let damage = [Rectangle::from_size(dst.size)];
                 let tex_size = texture.size();
@@ -992,9 +1111,15 @@ fn allocate_zero_copy_slot(
     fourcc: Fourcc,
     bgra_format: bool,
     rb_swizzle: bool,
+    cpu_writable: bool,
 ) -> Option<ZeroCopySlot> {
-    let (exported, fd) =
-        ExportedDmabufTexture::try_allocate(Arc::clone(engine), width, height, bgra_format)?;
+    let (exported, fd) = ExportedDmabufTexture::try_allocate(
+        Arc::clone(engine),
+        width,
+        height,
+        bgra_format,
+        cpu_writable,
+    )?;
     let mut builder = Dmabuf::builder(
         (width as i32, height as i32),
         fourcc,
@@ -1011,6 +1136,8 @@ fn allocate_zero_copy_slot(
         dmabuf,
         rb_swizzle,
         last_used: Instant::now(),
+        cpu_writable,
+        mapping: None,
     })
 }
 
@@ -1041,7 +1168,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
             continue;
         }
         let Some(mut slot) =
-            allocate_zero_copy_slot(&engine, node, 16, 16, fourcc, bgra_format, false)
+            allocate_zero_copy_slot(&engine, node, 16, 16, fourcc, bgra_format, false, false)
         else {
             continue;
         };
@@ -1084,6 +1211,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
                     height: 16,
                     rb_swizzle,
                     external_memory: true,
+                    hold: None,
                 };
                 let Some(bytes) = tf.read_to_cpu_bgra() else {
                     continue;
@@ -1132,6 +1260,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
                 height: 16,
                 rb_swizzle,
                 external_memory: true,
+                hold: None,
             };
             if let Some(bytes2) = tf2.read_to_cpu_bgra() {
                 if bytes2.len() == 16 * 16 * 4 && bytes2[0..4] == [0, 255, 0, 255] {
@@ -1274,6 +1403,60 @@ mod tests {
         }
     }
 
+    /// Frames written straight into VRAM arrive exactly, also when pooled frames are reused, and
+    /// a frame still held never changes.
+    #[test]
+    fn shm_frames_are_written_to_vram_exactly() {
+        let Ok(Some(mut gpu)) = GpuImporter::new(&GpuMode::Auto) else {
+            eprintln!("Skipping shm write test: no hardware EGL GPU available");
+            return;
+        };
+        let (w, h, offset) = (1000usize, 300usize, 24usize);
+        let stride = w * 4 + 40;
+        let mut held: Vec<(GpuFrameHandle, Vec<u8>)> = Vec::new();
+        for step in 0..24usize {
+            let opaque = step % 2 == 0;
+            let mapping: Vec<u8> = (0..offset + stride * h)
+                .map(|i| (i * 31 + i / 977 + step * 57) as u8)
+                .collect();
+            let src = ShmSource {
+                bytes: &mapping,
+                offset,
+                stride,
+                width: w,
+                height: h,
+                opaque,
+            };
+            let Some(handle) = gpu.write_shm(&src) else {
+                eprintln!("Skipping shm write test: pooled frames are not CPU-writable");
+                return;
+            };
+            let mut want = Vec::new();
+            for row in mapping[offset..].chunks(stride).take(h) {
+                want.extend_from_slice(&row[..w * 4]);
+            }
+            if opaque {
+                want.iter_mut().skip(3).step_by(4).for_each(|a| *a = 0xFF);
+            }
+            held.push((handle, want));
+            for (handle, want) in &held {
+                assert!(&handle.read_to_cpu_bgra().unwrap() == want, "step {step}");
+            }
+            if held.len() > 3 {
+                held.remove(0);
+            }
+        }
+        let short = ShmSource {
+            bytes: &[0; 64],
+            offset: 0,
+            stride: 40,
+            width: 10,
+            height: 10,
+            opaque: false,
+        };
+        assert!(gpu.write_shm(&short).is_none());
+    }
+
     #[test]
     fn composite_draws_scaled_layers_in_vram() {
         let Ok(Some(mut gpu)) = GpuImporter::new(&GpuMode::Auto) else {
@@ -1289,7 +1472,7 @@ mod tests {
 
         // A client surface filled with `fill`, with `corner` in its top-left quadrant.
         let mut client_frame = |w: u32, h: u32, fill: Color32F, corner: Color32F| {
-            let mut slot = allocate_zero_copy_slot(&engine, node, w, h, fourcc, bgra, false)
+            let mut slot = allocate_zero_copy_slot(&engine, node, w, h, fourcc, bgra, false, false)
                 .expect("allocate client dmabuf");
             {
                 let mut fb = gpu.renderer.bind(&mut slot.dmabuf).unwrap();
@@ -1404,9 +1587,17 @@ mod tests {
 
         let (w, h) = (1920u32, 1080u32);
         // Simulate a GPU-accelerated Wayland client rendering 1080p frames into its own Dmabuf!
-        let mut client_slot =
-            allocate_zero_copy_slot(&zc_engine, gpu.node(), w, h, zc_fourcc, zc_bgra, false)
-                .expect("allocate client dmabuf");
+        let mut client_slot = allocate_zero_copy_slot(
+            &zc_engine,
+            gpu.node(),
+            w,
+            h,
+            zc_fourcc,
+            zc_bgra,
+            false,
+            false,
+        )
+        .expect("allocate client dmabuf");
 
         let render_client_scene = |renderer: &mut GlesRenderer, dmabuf: &mut Dmabuf, step: u32| {
             let mut fb = renderer.bind(dmabuf).expect("bind client dmabuf");
@@ -1572,7 +1763,7 @@ mod tests {
         let Some(mut gpu) = GpuImporter::new(&GpuMode::Auto).ok().flatten() else {
             return;
         };
-        let Some(slot) = gpu.checkout_zero_copy_slot(64, 64) else {
+        let Some(slot) = gpu.checkout_zero_copy_slot(64, 64, false) else {
             return;
         };
         let pool = Arc::clone(&gpu.zero_copy.as_ref().unwrap().pool);

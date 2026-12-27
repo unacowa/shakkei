@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use super::gpu::SmartTileGpuEngine;
-use super::{CopyRectOp, MODE_FLAG_LOCAL_MV, MODE_FLAG_MV, TILE_SIZE};
+use super::TILE_SIZE;
 
 pub const SCAN_FLAG_DIRTY: u32 = 1 << 0;
 pub const SCAN_FLAG_OPAQUE: u32 = 1 << 1;
@@ -49,6 +49,17 @@ pub const CMD_FLAG_SCC: u32 = 1 << 4;
 pub const CMD_FLAG_FORCE_FULLRES: u32 = 1 << 5;
 /// Prevent `prep_vram_tiles` from applying `MODE_MV_SKIP` to settled refinement tiles.
 pub const CMD_FLAG_NO_MV_SKIP: u32 = 1 << 6;
+/// Only copy the tile from the previous reference: added by `execute_encode_pass` itself.
+const CMD_FLAG_CARRY: u32 = 1 << 7;
+/// Move the tile with the scroll, however little that matches.
+pub const CMD_FLAG_JUST_MOVE: u32 = 1 << 8;
+/// What the reference holds of the tile is blurred: moving it is not enough, even if the frame
+/// itself only moved.
+pub const CMD_FLAG_SHARPEN: u32 = 1 << 9;
+/// Bits of `VramPrepParams::mode`.
+const PREP_MODE_LOCAL_MV: u32 = 1 << 0;
+const PREP_MODE_SWAPPED: u32 = 1 << 1;
+const PREP_MODE_PREV_SOURCE: u32 = 1 << 2;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 pub const MV_RESULT_NEAR_SKIP: u32 = 1 << 30;
@@ -171,6 +182,10 @@ var<workgroup> wg_fast_slot: u32;
 
 fn load_tex_bgra(x: u32, y: u32, crop_x: u32, crop_y: u32, rb_swizzle: u32) -> u32 {
     let c = textureLoad(ingest_tex, vec2<i32>(i32(crop_x + x), i32(crop_y + y)), 0);
+    return pack_bgra(c, rb_swizzle);
+}
+
+fn pack_bgra(c: vec4<f32>, rb_swizzle: u32) -> u32 {
     let r = u32(clamp(c.x * 255.0 + 0.5, 0.0, 255.0));
     let g = u32(clamp(c.y * 255.0 + 0.5, 0.0, 255.0));
     let b = u32(clamp(c.z * 255.0 + 0.5, 0.0, 255.0));
@@ -385,8 +400,14 @@ fn ingest_and_scan_vram(
 struct ScrollParams {
     fb_w: u32,
     fb_h: u32,
-    _pad0: u32,
+    dx: i32,
+    dy: i32,
+    // `dx, dy` is the previous frame's scroll and `check_predicted_scroll` ran.
+    predicted: u32,
+    // The reference is stale, and the last frame's own lines are known.
+    skip_ref: u32,
     _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> scroll_params: ScrollParams;
@@ -412,6 +433,9 @@ fn compute_scroll_summaries(
     let idx = gid.x;
     let w = scroll_params.fb_w;
     let h = scroll_params.fb_h;
+    // The next frame still needs this one's lines, but the reference's are of no use then.
+    let use_ref = scroll_params.skip_ref == 0u
+        && (scroll_params.predicted == 0u || scroll_out[(w + h) * 4u] == 0u);
 
     if (idx < h) {
         let y = idx;
@@ -423,12 +447,14 @@ fn compute_scroll_summaries(
 
         var ph: u32 = 2166136261u;
         var ch: u32 = 2166136261u;
-        let p_first = scroll_ref_bgra[row_base + x_start] & 0x00FFFFFFu;
+        var p_first = 0u;
+        if (use_ref) { p_first = scroll_ref_bgra[row_base + x_start] & 0x00FFFFFFu; }
         let c_first = scroll_cur_bgra[row_base + x_start] & 0x00FFFFFFu;
         var p_non_unif = 0u;
         var c_non_unif = 0u;
         for (var x = x_start; x < x_end; x = x + h_step) {
-            let pv = scroll_ref_bgra[row_base + x] & 0x00FFFFFFu;
+            var pv = 0u;
+            if (use_ref) { pv = scroll_ref_bgra[row_base + x] & 0x00FFFFFFu; }
             let cv = scroll_cur_bgra[row_base + x] & 0x00FFFFFFu;
             if (pv != p_first) { p_non_unif = 1u; }
             if (cv != c_first) { c_non_unif = 1u; }
@@ -452,7 +478,7 @@ fn compute_scroll_summaries(
             var c_sum = 0u;
             var cnt = 0u;
             for (var x = sx0; x < sx1; x = x + p_step) {
-                p_sum = p_sum + px_luma_fast(scroll_ref_bgra[row_base + x]);
+                if (use_ref) { p_sum = p_sum + px_luma_fast(scroll_ref_bgra[row_base + x]); }
                 c_sum = c_sum + px_luma_fast(scroll_cur_bgra[row_base + x]);
                 cnt = cnt + 1u;
             }
@@ -478,12 +504,14 @@ fn compute_scroll_summaries(
 
         var ph: u32 = 2166136261u;
         var ch: u32 = 2166136261u;
-        let p_first = scroll_ref_bgra[y_start * w + x] & 0x00FFFFFFu;
+        var p_first = 0u;
+        if (use_ref) { p_first = scroll_ref_bgra[y_start * w + x] & 0x00FFFFFFu; }
         let c_first = scroll_cur_bgra[y_start * w + x] & 0x00FFFFFFu;
         var p_non_unif = 0u;
         var c_non_unif = 0u;
         for (var y = y_start; y < y_end; y = y + h_step) {
-            let pv = scroll_ref_bgra[y * w + x] & 0x00FFFFFFu;
+            var pv = 0u;
+            if (use_ref) { pv = scroll_ref_bgra[y * w + x] & 0x00FFFFFFu; }
             let cv = scroll_cur_bgra[y * w + x] & 0x00FFFFFFu;
             if (pv != p_first) { p_non_unif = 1u; }
             if (cv != c_first) { c_non_unif = 1u; }
@@ -502,7 +530,7 @@ fn compute_scroll_summaries(
             var c_sum = 0u;
             var cnt = 0u;
             for (var y = sy0; y < sy1; y = y + p_step) {
-                p_sum = p_sum + px_luma_fast(scroll_ref_bgra[y * w + x]);
+                if (use_ref) { p_sum = p_sum + px_luma_fast(scroll_ref_bgra[y * w + x]); }
                 c_sum = c_sum + px_luma_fast(scroll_cur_bgra[y * w + x]);
                 cnt = cnt + 1u;
             }
@@ -517,6 +545,86 @@ fn compute_scroll_summaries(
         scroll_out[out_base + 1u] = (ch & 0xFFFFFFFEu) | c_non_unif;
         scroll_out[out_base + 2u] = p_prof;
         scroll_out[out_base + 3u] = c_prof;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2a: Does the frame move by the previous frame's scroll `(dx, dy)` again?
+// Writes 1 behind the summaries if so: those of the reference then need no computing. The move must
+// match clearly better than one pixel less or more: a changed speed is left to the full search.
+// ---------------------------------------------------------------------------
+
+var<workgroup> pscr_sum: array<atomic<u32>, 20>;
+
+@compute @workgroup_size(64, 1, 1)
+fn check_predicted_scroll(
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let w = scroll_params.fb_w;
+    let h = scroll_params.fb_h;
+    let dx = scroll_params.dx;
+    let dy = scroll_params.dy;
+    let vert = dx == 0;
+    // `along` is the scroll axis, `across` the one split into 4 bands, as in `verify_scroll_mv`.
+    let along = select(w, h, vert);
+    let d = select(dx, dy, vert);
+    let a_step = select(1u, w, vert);
+    let c_step = select(w, 1u, vert);
+    let c_start = select(h >> 2u, w / 12u, vert);
+    let c_end = select((h * 3u) >> 2u, w - w / 12u, vert);
+    let seg = (c_end - c_start) >> 2u;
+    let lo = max(i32(along >> 3u), max(0, d) + 1);
+    let hi = min(i32(along - (along >> 3u)), i32(along) + min(0, d) - 1);
+    let usable = seg > 0u && hi > lo && scroll_scan_meta[0] >= 12u;
+
+    if (lane < 20u) {
+        atomicStore(&pscr_sum[lane], 0u);
+    }
+    workgroupBarrier();
+    if (usable) {
+        for (var band = 0u; band < 4u; band = band + 1u) {
+            var acc = array<u32, 5>();
+            for (var k = lane; k < 512u; k = k + 64u) {
+                let c = c_start + band * seg + ((k & 15u) * seg) / 16u;
+                let a = u32(lo) + ((k >> 4u) * u32(hi - lo)) / 32u;
+                let at = c * c_step + a * a_step;
+                let from_px = c * c_step + u32(i32(a) - d) * a_step;
+                let cp = scroll_cur_bgra[at];
+                let zero = px_rgb_sad(cp, scroll_ref_bgra[at]);
+                let moved = px_rgb_sad(cp, scroll_ref_bgra[from_px]);
+                acc[0] = acc[0] + zero;
+                acc[1] = acc[1] + moved;
+                acc[2] = acc[2] + px_rgb_sad(cp, scroll_ref_bgra[from_px - a_step]);
+                acc[3] = acc[3] + px_rgb_sad(cp, scroll_ref_bgra[from_px + a_step]);
+                if (zero >= 6u && moved * 2u < zero) {
+                    acc[4] = acc[4] + 1u;
+                }
+            }
+            for (var i = 0u; i < 5u; i = i + 1u) {
+                atomicAdd(&pscr_sum[band * 5u + i], acc[i]);
+            }
+        }
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+        var any_band = false;
+        var total_zero = 0u;
+        var total_moved = 0u;
+        for (var band = 0u; band < 4u; band = band + 1u) {
+            let zero = atomicLoad(&pscr_sum[band * 5u]);
+            let moved = atomicLoad(&pscr_sum[band * 5u + 1u]);
+            let less = atomicLoad(&pscr_sum[band * 5u + 2u]);
+            let more = atomicLoad(&pscr_sum[band * 5u + 3u]);
+            let matched = atomicLoad(&pscr_sum[band * 5u + 4u]);
+            total_zero = total_zero + zero;
+            total_moved = total_moved + moved;
+            if (zero >= 128u && moved * 100u <= zero * 35u && matched >= 8u
+                && moved * 2u < min(less, more)) {
+                any_band = true;
+            }
+        }
+        let ok = any_band && total_moved * 100u <= total_zero * 65u;
+        scroll_out[(w + h) * 4u] = select(0u, 1u, ok);
     }
 }
 
@@ -562,8 +670,9 @@ fn verify_scroll_mv(
 ) {
     let w = scroll_params.fb_w;
     let h = scroll_params.fb_h;
-    let dx = bitcast<i32>(scroll_params._pad0);
-    let dy = bitcast<i32>(scroll_params._pad1);
+    let dx = scroll_params.dx;
+    let dy = scroll_params.dy;
+    let out_base = (w + h) * 4u;
     let is_vert = (dx == 0 && dy != 0);
 
     for (var band = 0u; band < 4u; band = band + 1u) {
@@ -649,7 +758,7 @@ fn verify_scroll_mv(
             workgroupBarrier();
         }
         if (lane == 0u) {
-            let base = band * 3u;
+            let base = out_base + band * 3u;
             scroll_out[base] = vscr_zero[0];
             scroll_out[base + 1u] = vscr_shift[0];
             scroll_out[base + 2u] = vscr_match[0];
@@ -670,7 +779,11 @@ struct VramPrepParams {
     frame_dx: i32,
     frame_dy: i32,
     has_frame_mv: u32,
-    enable_local_mv: u32,
+    mode: u32,
+    prev_crop_x: u32,
+    prev_crop_y: u32,
+    prev_rb_swizzle: u32,
+    _pad: u32,
 }
 
 struct VramTileCmd {
@@ -703,10 +816,14 @@ struct VramTileDesc {
 @group(0) @binding(5) var<storage, read_write> prep_descs: array<VramTileDesc>;
 @group(0) @binding(6) var<storage, read_write> prep_mv_results: array<u32>;
 @group(0) @binding(7) var<storage, read_write> prep_extract_out: array<u32>;
+// The previous frame as the app drew it.
+@group(0) @binding(8) var prep_prev_tex: texture_2d<f32>;
 
 var<workgroup> wg_mv_diff: atomic<u32>;
 var<workgroup> wg_sad_acc: array<u32, 64>;
 var<workgroup> wg_sad_acc2: array<u32, 64>;
+// Sums of 8 rows of one column: blue and green packed, red.
+var<workgroup> wg_col_sums: array<vec2<i32>, 512>;
 var<workgroup> wg_is_skip: u32;
 
 fn sample_hpel_sad_lane(
@@ -786,6 +903,23 @@ fn prepare_vram_tile_mvs(
     let is_scc = (cmd.flags & 16u) != 0u;
     let no_mv_skip = (cmd.flags & 64u) != 0u;
     let is_gpu_lossy = cmd.batch_idx != 0xFFFFFFFFu;
+    // A lossy reference never matches the frame. What the app drew does if it only moved, and then
+    // coding it again could only repeat the error that is there: every frame of a scroll did that
+    // for all photos on the page. A pause makes them exact.
+    let check_source = (prep_params.mode & 4u) != 0u && (cmd.flags & 512u) == 0u;
+    // The reference buffers were swapped: `prep_ref_bgra` holds nothing of use yet, and every
+    // tile of the frame must be written to it from `prep_prev_ref_bgra` or the new frame.
+    let swapped = (prep_params.mode & 2u) != 0u;
+
+    if ((cmd.flags & 128u) != 0u) {
+        if (lane < cmd.tw) {
+            let base = cmd.y0 * fb_w + cmd.x0 + lane;
+            for (var py = 0u; py < cmd.th; py = py + 1u) {
+                prep_ref_bgra[base + py * fb_w] = prep_prev_ref_bgra[base + py * fb_w];
+            }
+        }
+        return;
+    }
 
     if (lane == 0u) {
         atomicStore(&wg_mv_diff, 0u);
@@ -806,81 +940,103 @@ fn prepare_vram_tile_mvs(
         }
     }
 
-    if (mv_in_bounds) {
-        if (lane < cmd.th) {
-            let s_base = (mv_sy + lane) * fb_w + mv_sx;
-            let d_base = (cmd.y0 + lane) * fb_w + cmd.x0;
-            var diff = 0u;
-            for (var px = 0u; px < cmd.tw; px = px + 1u) {
-                if (prep_prev_ref_bgra[s_base + px] != prep_cur_bgra[d_base + px]) {
-                    diff = 1u;
+    // Subpixel-AA tolerant near MV-skip preserves crisp scrolled text/UI (`is_scc`) without
+    // discarding non-SCC lossy video/photo tiles (which can leave stale high-error 64x64 squares).
+    let allow_near = !intra_only && is_opaque && (!is_gpu_lossy || is_scc);
+    // As in `ingest_and_scan_vram`, adjacent lanes walk adjacent pixels down the rows so buffer
+    // accesses coalesce; one row per lane made this kernel several times slower. One walk compares
+    // for both kinds of skip and already moves the tile, as most tiles of a scroll are skipped: in
+    // a swapped reference, whatever else happens to the tile replaces all of it.
+    var mv_sad = 0u;
+    var skip_zero_sad = 0u;
+    if (mv_in_bounds && lane < cmd.tw) {
+        let s_base = mv_sy * fb_w + mv_sx + lane;
+        let d_base = cmd.y0 * fb_w + cmd.x0 + lane;
+        var diff = 0u;
+        var sum_db = 0;
+        var sum_dg = 0;
+        var sum_dr = 0;
+        for (var py = 0u; py < cmd.th; py = py + 1u) {
+            let d_idx = d_base + py * fb_w;
+            let cp = prep_cur_bgra[d_idx];
+            let sp = prep_prev_ref_bgra[s_base + py * fb_w];
+            if (swapped) {
+                prep_ref_bgra[d_idx] = sp;
+            }
+            if (check_source && (diff & 4u) == 0u) {
+                let c = textureLoad(
+                    prep_prev_tex,
+                    vec2<i32>(
+                        i32(prep_params.prev_crop_x + mv_sx + lane),
+                        i32(prep_params.prev_crop_y + mv_sy + py),
+                    ),
+                    0,
+                );
+                if (pack_bgra(c, prep_params.prev_rb_swizzle) != cp) {
+                    diff = diff | 4u;
+                }
+            }
+            if (cp != sp) {
+                diff = diff | 1u;
+                if (!allow_near && !swapped && (!check_source || (diff & 4u) != 0u)) {
                     break;
                 }
             }
-            if (diff != 0u) {
-                atomicOr(&wg_mv_diff, 1u);
+            if (allow_near) {
+                let zp = prep_prev_ref_bgra[d_idx];
+                if ((cp >> 24u) != (sp >> 24u)) {
+                    diff = diff | 2u;
+                }
+                let cb = i32(cp & 0xFFu);
+                let cg = i32((cp >> 8u) & 0xFFu);
+                let cr = i32((cp >> 16u) & 0xFFu);
+                let db = cb - i32(sp & 0xFFu);
+                let dg = cg - i32((sp >> 8u) & 0xFFu);
+                let dr = cr - i32((sp >> 16u) & 0xFFu);
+                sum_db = sum_db + db;
+                sum_dg = sum_dg + dg;
+                sum_dr = sum_dr + dr;
+                mv_sad = mv_sad + u32(abs(db) + abs(dg) + abs(dr));
+                skip_zero_sad = skip_zero_sad
+                    + u32(abs(cb - i32(zp & 0xFFu))
+                        + abs(cg - i32((zp >> 8u) & 0xFFu))
+                        + abs(cr - i32((zp >> 16u) & 0xFFu)));
+                if ((py & 7u) == 7u || py + 1u == cmd.th) {
+                    wg_col_sums[(py & 56u) * 8u + lane] =
+                        vec2<i32>((sum_db + 2048) | ((sum_dg + 2048) << 12u), sum_dr);
+                    sum_db = 0;
+                    sum_dg = 0;
+                    sum_dr = 0;
+                }
             }
+        }
+        if (diff != 0u) {
+            atomicOr(&wg_mv_diff, diff);
         }
     }
     workgroupBarrier();
 
-    let exact_skip = mv_in_bounds && atomicLoad(&wg_mv_diff) == 0u;
-    var near_skip = false;
-    // Subpixel-AA tolerant near MV-skip preserves crisp scrolled text/UI (`is_scc`) without
-    // discarding non-SCC lossy video/photo tiles (which can leave stale high-error 64x64 squares).
-    if (mv_in_bounds && !exact_skip && !intra_only && is_opaque && (!is_gpu_lossy || is_scc)) {
-        let bx = lane & 7u;
-        let by = lane >> 3u;
-        let px0 = bx * 8u;
-        let py0 = by * 8u;
-        var blk_px = 0u;
-        var sum_db = 0;
-        var sum_dg = 0;
-        var sum_dr = 0;
-        var blk_mv_sad = 0u;
-        var blk_zero_sad = 0u;
-        var alpha_bad = 0u;
+    let mv_diff = atomicLoad(&wg_mv_diff);
+    let exact_skip = mv_in_bounds && (mv_diff & 1u) == 0u;
+    var near_skip = mv_in_bounds && !exact_skip && check_source && (mv_diff & 4u) == 0u;
+    if (mv_in_bounds && !exact_skip && !near_skip && allow_near) {
+        // No 8x8 block may differ much on average.
+        let px0 = (lane & 7u) * 8u;
+        let py0 = lane & 56u;
         if (px0 < cmd.tw && py0 < cmd.th) {
-            let py_end = min(py0 + 8u, cmd.th);
             let px_end = min(px0 + 8u, cmd.tw);
-            for (var py = py0; py < py_end; py = py + 1u) {
-                let s_row = (mv_sy + py) * fb_w + mv_sx;
-                let d_row = (cmd.y0 + py) * fb_w + cmd.x0;
-                for (var px = px0; px < px_end; px = px + 1u) {
-                    let cp = prep_cur_bgra[d_row + px];
-                    let sp = prep_prev_ref_bgra[s_row + px];
-                    let zp = prep_prev_ref_bgra[d_row + px];
-                    if ((cp >> 24u) != (sp >> 24u)) {
-                        alpha_bad = 1u;
-                    }
-                    let cb = i32(cp & 0xFFu);
-                    let cg = i32((cp >> 8u) & 0xFFu);
-                    let cr = i32((cp >> 16u) & 0xFFu);
-                    let db = cb - i32(sp & 0xFFu);
-                    let dg = cg - i32((sp >> 8u) & 0xFFu);
-                    let dr = cr - i32((sp >> 16u) & 0xFFu);
-                    sum_db = sum_db + db;
-                    sum_dg = sum_dg + dg;
-                    sum_dr = sum_dr + dr;
-                    blk_mv_sad = blk_mv_sad + u32(abs(db) + abs(dg) + abs(dr));
-                    blk_zero_sad = blk_zero_sad
-                        + u32(abs(cb - i32(zp & 0xFFu))
-                            + abs(cg - i32((zp >> 8u) & 0xFFu))
-                            + abs(cr - i32((zp >> 16u) & 0xFFu)));
-                    blk_px = blk_px + 1u;
-                }
+            let blk_px = (px_end - px0) * (min(py0 + 8u, cmd.th) - py0);
+            var sum = vec3<i32>(0, 0, 0);
+            for (var px = px0; px < px_end; px = px + 1u) {
+                let c = wg_col_sums[py0 * 8u + px];
+                sum = sum + vec3<i32>((c.x & 4095) - 2048, (c.x >> 12u) - 2048, c.y);
             }
-            let max_mean = i32(blk_px) * 14;
-            if (alpha_bad != 0u
-                || abs(sum_db) > max_mean
-                || abs(sum_dg) > max_mean
-                || abs(sum_dr) > max_mean)
-            {
+            if (any(abs(sum) > vec3<i32>(i32(blk_px) * 14))) {
                 atomicOr(&wg_mv_diff, 2u);
             }
         }
-        wg_sad_acc[lane] = blk_mv_sad;
-        wg_sad_acc2[lane] = blk_zero_sad;
+        wg_sad_acc[lane] = mv_sad;
+        wg_sad_acc2[lane] = skip_zero_sad;
         workgroupBarrier();
         for (var s = 32u; s > 0u; s = s >> 1u) {
             if (lane < s) {
@@ -898,12 +1054,16 @@ fn prepare_vram_tile_mvs(
         workgroupBarrier();
     }
 
+    if (mv_in_bounds && !exact_skip && (cmd.flags & 256u) != 0u) {
+        near_skip = true;
+    }
+
     if (exact_skip || near_skip) {
-        if (lane < cmd.th) {
-            let s_base = (mv_sy + lane) * fb_w + mv_sx;
-            let d_base = (cmd.y0 + lane) * fb_w + cmd.x0;
-            for (var px = 0u; px < cmd.tw; px = px + 1u) {
-                prep_ref_bgra[d_base + px] = prep_prev_ref_bgra[s_base + px];
+        if (lane < cmd.tw && !swapped) {
+            let s_base = mv_sy * fb_w + mv_sx + lane;
+            let d_base = cmd.y0 * fb_w + cmd.x0 + lane;
+            for (var py = 0u; py < cmd.th; py = py + 1u) {
+                prep_ref_bgra[d_base + py * fb_w] = prep_prev_ref_bgra[s_base + py * fb_w];
             }
         }
         if (lane == 0u) {
@@ -924,20 +1084,20 @@ fn prepare_vram_tile_mvs(
 
     var pred_x_h = cmd.x0 * 2u;
     var pred_y_h = cmd.y0 * 2u;
-    var pred_from_prev = 0u;
+    var pred_from_prev = select(0u, 1u, swapped);
     var mv_res = 0u;
 
     // Frame-scroll MV vs Zero-MV check for lossy opaque tiles
     if (is_gpu_lossy && mv_in_bounds) {
         var my_mv_sad = 0u;
         var my_zero_sad = 0u;
-        if (lane < cmd.th && (lane & 1u) == 0u) {
-            let s_row = (mv_sy + lane) * fb_w + mv_sx;
-            let z_row = (cmd.y0 + lane) * fb_w + cmd.x0;
-            for (var px = 0u; px < cmd.tw; px = px + 4u) {
-                let cp = prep_cur_bgra[z_row + px];
-                let sp = prep_prev_ref_bgra[s_row + px];
-                let zp = prep_prev_ref_bgra[z_row + px];
+        if (lane < cmd.tw && (lane & 3u) == 0u) {
+            let s_col = mv_sy * fb_w + mv_sx + lane;
+            let z_col = cmd.y0 * fb_w + cmd.x0 + lane;
+            for (var py = 0u; py < cmd.th; py = py + 2u) {
+                let cp = prep_cur_bgra[z_col + py * fb_w];
+                let sp = prep_prev_ref_bgra[s_col + py * fb_w];
+                let zp = prep_prev_ref_bgra[z_col + py * fb_w];
                 let cb = i32(cp & 0xFFu); let cg = i32((cp >> 8u) & 0xFFu); let cr = i32((cp >> 16u) & 0xFFu);
                 my_mv_sad = my_mv_sad + u32(abs(i32(sp & 0xFFu) - cb) + abs(i32((sp >> 8u) & 0xFFu) - cg) + abs(i32((sp >> 16u) & 0xFFu) - cr));
                 my_zero_sad = my_zero_sad + u32(abs(i32(zp & 0xFFu) - cb) + abs(i32((zp >> 8u) & 0xFFu) - cg) + abs(i32((zp >> 16u) & 0xFFu) - cr));
@@ -972,7 +1132,7 @@ fn prepare_vram_tile_mvs(
     }
 
     // Parallel 2D logarithmic diamond + 1/2-pel motion estimation
-    let do_local_mv = is_gpu_lossy && (prep_params.has_frame_mv == 0u) && (prep_params.enable_local_mv != 0u);
+    let do_local_mv = is_gpu_lossy && (prep_params.has_frame_mv == 0u) && ((prep_params.mode & 1u) != 0u);
     if (do_local_mv) {
         wg_sad_acc[lane] = sample_hpel_sad_lane(cmd.x0 * 2u, cmd.y0 * 2u, cmd.x0, cmd.y0, cmd.tw, cmd.th, fb_w, lane);
     }
@@ -1144,10 +1304,10 @@ fn prepare_vram_tile_mvs(
 
     // Solid lossless UI tiles update `ref_bgra` directly in VRAM with 0 PCIe readback!
     if (!wants_lossy && is_solid) {
-        if (lane < cmd.th) {
-            let base = (cmd.y0 + lane) * fb_w + cmd.x0;
-            for (var px = 0u; px < cmd.tw; px = px + 1u) {
-                prep_ref_bgra[base + px] = prep_cur_bgra[base + px];
+        if (lane < cmd.tw) {
+            let base = cmd.y0 * fb_w + cmd.x0 + lane;
+            for (var py = 0u; py < cmd.th; py = py + 1u) {
+                prep_ref_bgra[base + py * fb_w] = prep_cur_bgra[base + py * fb_w];
             }
         }
     } else if (cmd.extract_idx != 0xFFFFFFFFu) {
@@ -1159,15 +1319,30 @@ fn prepare_vram_tile_mvs(
             if (py < cmd.th && px < cmd.tw) {
                 let fb_idx = (cmd.y0 + py) * fb_w + (cmd.x0 + px);
                 let cp = prep_cur_bgra[fb_idx];
-                let rp = prep_ref_bgra[fb_idx];
+                var rp = 0u;
+                if (swapped) {
+                    rp = prep_prev_ref_bgra[fb_idx];
+                } else {
+                    rp = prep_ref_bgra[fb_idx];
+                }
                 prep_extract_out[out_base + i] = cp;
                 prep_extract_out[out_base + 4096u + i] = rp;
                 if (!wants_lossy) {
                     prep_ref_bgra[fb_idx] = cp;
+                } else if (swapped) {
+                    prep_ref_bgra[fb_idx] = rp;
                 }
             } else {
                 prep_extract_out[out_base + i] = 0u;
                 prep_extract_out[out_base + 4096u + i] = 0u;
+            }
+        }
+    } else if (swapped && !is_gpu_lossy) {
+        // Only the move was wanted, and it did not match: the reference stays as it was.
+        if (lane < cmd.tw) {
+            let base = cmd.y0 * fb_w + cmd.x0 + lane;
+            for (var py = 0u; py < cmd.th; py = py + 1u) {
+                prep_ref_bgra[base + py * fb_w] = prep_prev_ref_bgra[base + py * fb_w];
             }
         }
     }
@@ -2233,8 +2408,11 @@ struct IngestParamsUniform {
 struct ScrollParamsUniform {
     fb_w: u32,
     fb_h: u32,
-    _pad0: u32,
-    _pad1: u32,
+    dx: i32,
+    dy: i32,
+    predicted: u32,
+    skip_ref: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -2247,7 +2425,11 @@ pub struct VramPrepParamsUniform {
     pub frame_dx: i32,
     pub frame_dy: i32,
     pub has_frame_mv: u32,
-    pub enable_local_mv: u32,
+    pub mode: u32,
+    pub prev_crop_x: u32,
+    pub prev_crop_y: u32,
+    pub prev_rb_swizzle: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -2305,12 +2487,62 @@ pub struct TileRect {
     pub th: u32,
 }
 
+const YUV444_WGSL: &str = r#"
+struct Params { fb_w: u32, fb_h: u32, stride_words: u32, half_size: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> bgra: array<u32>;
+@group(0) @binding(2) var<storage, read_write> planes: array<u32>;
+
+fn pixel(x: u32, y: u32) -> vec3<i32> {
+    let px = bgra[min(y, params.fb_h - 1u) * params.fb_w + min(x, params.fb_w - 1u)];
+    return vec3<i32>(vec3<u32>(px, px >> 8u, px >> 16u) & vec3<u32>(0xFFu));
+}
+
+// Full-range BT.709 for four pixels of a row; the last column is repeated past the edge.
+@compute @workgroup_size(16, 4, 1)
+fn bgra_to_yuv444(@builtin(global_invocation_id) id: vec3<u32>) {
+    let rows = select(params.fb_h, (params.fb_h + 1u) / 2u, params.half_size != 0u);
+    if (id.x >= params.stride_words || id.y >= rows) {
+        return;
+    }
+    var y = 0u;
+    var cb = 0u;
+    var cr = 0u;
+    for (var i = 0u; i < 4u; i++) {
+        let x = id.x * 4u + i;
+        var px: vec3<i32>;
+        if (params.half_size != 0u) {
+            let at = vec2<u32>(x, id.y) * 2u;
+            px = (pixel(at.x, at.y) + pixel(at.x + 1u, at.y) + pixel(at.x, at.y + 1u)
+                + pixel(at.x + 1u, at.y + 1u) + 2) >> vec3<u32>(2u);
+        } else {
+            px = pixel(x, id.y);
+        }
+        let b = px.x;
+        let g = px.y;
+        let r = px.z;
+        let shift = i * 8u;
+        y |= u32((13933 * r + 46871 * g + 4732 * b + 32768) >> 16u) << shift;
+        cb |= u32(clamp(((-7509 * r - 25259 * g + 32768 * b + 32768) >> 16u) + 128, 0, 255)) << shift;
+        cr |= u32(clamp(((32768 * r - 29763 * g - 3005 * b + 32768) >> 16u) + 128, 0, 255)) << shift;
+    }
+    let at = id.y * params.stride_words + id.x;
+    let plane = params.stride_words * rows;
+    planes[at] = y;
+    planes[at + plane] = cb;
+    planes[at + 2u * plane] = cr;
+}
+"#;
+
 pub(crate) struct VramPipelines {
+    yuv_bgl: wgpu::BindGroupLayout,
+    yuv_pipeline: wgpu::ComputePipeline,
     ingest_bgl: wgpu::BindGroupLayout,
     ingest_pipeline: wgpu::ComputePipeline,
     scroll_bgl: wgpu::BindGroupLayout,
     scroll_pipeline: wgpu::ComputePipeline,
     verify_scroll_pipeline: wgpu::ComputePipeline,
+    predict_scroll_pipeline: wgpu::ComputePipeline,
     prep_bgl: wgpu::BindGroupLayout,
     prep_pipeline: wgpu::ComputePipeline,
     batch_bgl: wgpu::BindGroupLayout,
@@ -2327,6 +2559,19 @@ fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
             min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn bgl_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
         },
         count: None,
     }
@@ -2361,16 +2606,7 @@ impl VramPipelines {
             label: Some("vram_ingest_bgl"),
             entries: &[
                 bgl_uniform(0),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                bgl_texture(1),
                 bgl_storage(2, true),
                 bgl_storage(3, false),
                 bgl_storage(4, false),
@@ -2423,6 +2659,15 @@ impl VramPipelines {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
+        let predict_scroll_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("check_predicted_scroll_pipeline"),
+                layout: Some(&scroll_pl),
+                module: &shader,
+                entry_point: Some("check_predicted_scroll"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
 
         let prep_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vram_prep_bgl"),
@@ -2435,6 +2680,7 @@ impl VramPipelines {
                 bgl_storage(5, false),
                 bgl_storage(6, false),
                 bgl_storage(7, false),
+                bgl_texture(8),
             ],
         });
         let prep_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2500,12 +2746,37 @@ impl VramPipelines {
             cache: None,
         });
 
+        let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bgra_to_yuv444.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(YUV444_WGSL.into()),
+        });
+        let yuv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vram_yuv_bgl"),
+            entries: &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+        });
+        let yuv_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vram_yuv_pl"),
+            bind_group_layouts: &[Some(&yuv_bgl)],
+            immediate_size: 0,
+        });
+        let yuv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bgra_to_yuv444_pipeline"),
+            layout: Some(&yuv_pl),
+            module: &yuv_shader,
+            entry_point: Some("bgra_to_yuv444"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         Self {
+            yuv_bgl,
+            yuv_pipeline,
             ingest_bgl,
             ingest_pipeline,
             scroll_bgl,
             scroll_pipeline,
             verify_scroll_pipeline,
+            predict_scroll_pipeline,
             prep_bgl,
             prep_pipeline,
             batch_bgl,
@@ -2528,6 +2799,9 @@ pub struct GpuTextureFrame {
     pub height: u32,
     pub rb_swizzle: bool,
     pub external_memory: bool,
+    /// Keeps the texture from being drawn to again. Without it, the frame is not used once the
+    /// next one is there.
+    pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for GpuTextureFrame {
@@ -2554,15 +2828,34 @@ pub struct ExportedDmabufTexture {
     pub bgra_format: bool,
 }
 
+/// A frame as 4:4:4 YUV in memory the CPU can read, on any thread.
+pub struct YuvCopy {
+    buffer: wgpu::Buffer,
+    bytes: u64,
+    /// Bytes per row.
+    pub stride: usize,
+}
+
+impl YuvCopy {
+    /// Pass `consume` the three planes, one after the other.
+    pub fn read<R>(&self, consume: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mapped = self.buffer.slice(..self.bytes).get_mapped_range().ok()?;
+        Some(consume(&mapped))
+    }
+}
+
 impl ExportedDmabufTexture {
     /// Allocate a `DRM_FORMAT_MOD_LINEAR` Vulkan `VkImage` backed by exportable `DMA_BUF_EXT`
     /// memory, returning `(ExportedDmabufTexture, OwnedFd)` for import into EGL/GLES (`Dmabuf`).
+    /// `cpu_writable` memory can be mapped to write frames into it; `None` if the GPU has none
+    /// that both it and the CPU are fast with.
     #[cfg(unix)]
     pub fn try_allocate(
         engine: Arc<SmartTileGpuEngine>,
         width: u32,
         height: u32,
         bgra_format: bool,
+        cpu_writable: bool,
     ) -> Option<(Self, OwnedFd)> {
         use ash::vk;
 
@@ -2629,9 +2922,19 @@ impl ExportedDmabufTexture {
                 }
                 None
             };
-            let Some(mem_type_index) = find_mem(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .or_else(|| find_mem(vk::MemoryPropertyFlags::empty()))
-            else {
+            let mem_type = if cpu_writable {
+                // An integrated GPU reads main memory as fast as its own. That is often small and
+                // full, so more frames there would push out what the GPU works on.
+                let integrated = raw_inst.get_physical_device_properties(phys).device_type
+                    == vk::PhysicalDeviceType::INTEGRATED_GPU;
+                let visible =
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                integrated.then(|| find_mem(visible)).flatten()
+            } else {
+                find_mem(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| find_mem(vk::MemoryPropertyFlags::empty()))
+            };
+            let Some(mem_type_index) = mem_type else {
                 raw_dev.destroy_image(vk_img, None);
                 return None;
             };
@@ -2753,6 +3056,9 @@ impl ExportedDmabufTexture {
 /// Ingest bind groups kept per window. Each keeps its frame's texture (and dmabuf) alive,
 /// and every live dmabuf makes each GPU submission slightly more expensive.
 const INGEST_BG_CACHE_LEN: usize = 4;
+
+/// Words behind the line summaries in `scroll_buf` for the scroll checks' results.
+const SCROLL_CHECK_WORDS: usize = 12;
 
 /// Write `bytes` to `buffer` unless they are what was last written (`last`).
 fn write_uniform_if_changed(
@@ -2950,6 +3256,11 @@ pub struct VramWindowState {
     batch_uniform: wgpu::Buffer,
     sync_uniform: wgpu::Buffer,
     dummy_buf: wgpu::Buffer,
+    dummy_view: wgpu::TextureView,
+
+    /// The frame ingested last, and the one before it. Held only while the window scrolls.
+    last_frame: Option<GpuTextureFrame>,
+    prev_frame: Option<GpuTextureFrame>,
 
     tiles_capacity: usize,
     scan_buf: Option<wgpu::Buffer>,
@@ -2960,6 +3271,16 @@ pub struct VramWindowState {
     scroll_buf: Option<wgpu::Buffer>,
     scroll_staging: Option<wgpu::Buffer>,
     scroll_host: Vec<u32>,
+    /// `scroll_host` describes the previous frame.
+    scroll_host_is_last: bool,
+    /// See `mark_reference_stale`.
+    reference_stale: bool,
+    /// Accept only moves that explain most of the change, as there is a cheap alternative.
+    pub strict_scroll: bool,
+    /// The previous frame's scroll, likely to be this frame's too.
+    last_scroll_mv: Option<(i16, i16)>,
+    #[cfg(test)]
+    pub predicted_scrolls: usize,
 
     cmd_capacity: usize,
     cmds_buf: Option<wgpu::Buffer>,
@@ -2980,6 +3301,51 @@ pub struct VramWindowState {
     rects_capacity: usize,
     rects_buf: Option<wgpu::Buffer>,
     scatter_buf: Option<wgpu::Buffer>,
+    upload_buf: Option<wgpu::Buffer>,
+    /// Output of the YUV conversion.
+    yuv_buf: Option<wgpu::Buffer>,
+    /// Buffers for host-readable copies of it that nobody reads.
+    yuv_staging: Vec<wgpu::Buffer>,
+    /// The next frame will likely be read as YUV, of half the size if `true`, so the scan should
+    /// convert it along the way.
+    pub expect_picture: Option<bool>,
+    /// The current frame was converted that way to this copy, which was not read yet.
+    yuv_ready: Option<(bool, wgpu::Buffer)>,
+}
+
+/// A buffer for shader output and the buffer the CPU reads it from. They are the same one if the
+/// GPU shares its memory with the CPU, which saves the copy (see `copy_to_staging`).
+fn create_output_buffers(
+    engine: &SmartTileGpuEngine,
+    label: &'static str,
+    size: u64,
+) -> (Option<wgpu::Buffer>, Option<wgpu::Buffer>) {
+    let create = |usage| {
+        engine.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    if engine.maps_storage_buffers() {
+        let buf = create(output | wgpu::BufferUsages::MAP_READ);
+        return (Some(buf.clone()), Some(buf));
+    }
+    let staging = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+    (Some(create(output)), Some(create(staging)))
+}
+
+fn copy_to_staging(
+    enc: &mut wgpu::CommandEncoder,
+    output: &wgpu::Buffer,
+    staging: &wgpu::Buffer,
+    bytes: u64,
+) {
+    if output != staging {
+        enc.copy_buffer_to_buffer(output, 0, staging, 0, bytes);
+    }
 }
 
 impl VramWindowState {
@@ -2993,6 +3359,18 @@ impl VramWindowState {
                 mapped_at_creation: false,
             })
         };
+        let dummy_view = dev
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("vram_dummy_tex"),
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vram_dummy_buf"),
             size: 256,
@@ -3027,6 +3405,9 @@ impl VramWindowState {
                 std::mem::size_of::<TileSyncParamsUniform>(),
             ),
             dummy_buf,
+            dummy_view,
+            last_frame: None,
+            prev_frame: None,
             engine,
             width: 0,
             height: 0,
@@ -3042,6 +3423,12 @@ impl VramWindowState {
             scroll_buf: None,
             scroll_staging: None,
             scroll_host: Vec::new(),
+            scroll_host_is_last: false,
+            reference_stale: false,
+            strict_scroll: false,
+            last_scroll_mv: None,
+            #[cfg(test)]
+            predicted_scrolls: 0,
             cmd_capacity: 0,
             cmds_buf: None,
             mv_res_buf: None,
@@ -3058,6 +3445,11 @@ impl VramWindowState {
             rects_capacity: 0,
             rects_buf: None,
             scatter_buf: None,
+            upload_buf: None,
+            yuv_buf: None,
+            yuv_staging: Vec::new(),
+            expect_picture: None,
+            yuv_ready: None,
         }
     }
 
@@ -3088,6 +3480,7 @@ impl VramWindowState {
             // don't keep their textures and buffers alive in cached bind groups.
             self.ingest_bg_cache.clear();
             self.scroll_bg_cache = None;
+            self.last_scroll_mv = None;
         }
 
         let dev = self.engine.device();
@@ -3131,6 +3524,7 @@ impl VramWindowState {
                 self.rects_capacity = 0;
                 self.rects_buf = None;
                 self.scatter_buf = None;
+                self.upload_buf = None;
             }
         }
 
@@ -3156,7 +3550,7 @@ impl VramWindowState {
             self.tiles_capacity = cap;
         }
 
-        let scroll_u32 = (width as usize + height as usize) * 4;
+        let scroll_u32 = (width as usize + height as usize) * 4 + SCROLL_CHECK_WORDS;
         let shrink_scroll = self.scroll_capacity_u32 > 4096
             && scroll_u32.saturating_mul(4) <= self.scroll_capacity_u32;
         if self.scroll_capacity_u32 < scroll_u32 || shrink_scroll {
@@ -3203,18 +3597,8 @@ impl VramWindowState {
         if self.extract_capacity == 0 {
             let cap = 16usize;
             let ex_bytes = (cap * 8192 * 4) as u64;
-            self.extract_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_buf"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            self.extract_staging = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_staging"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            (self.extract_buf, self.extract_staging) =
+                create_output_buffers(&self.engine, "vram_extract_buf", ex_bytes);
             self.extract_capacity = cap;
         }
 
@@ -3309,6 +3693,7 @@ impl VramWindowState {
             return false;
         };
         self.engine.queue().write_buffer(ref_buf, 0, ref_bgra);
+        self.last_scroll_mv = None;
         self.engine.queue().submit(std::iter::empty());
         let _ = self.engine.device().poll(wgpu::PollType::Poll);
         true
@@ -3356,6 +3741,22 @@ impl VramWindowState {
         self.scan_host.get(tidx * 2).copied().unwrap_or(0)
     }
 
+    /// The reference lacks the previous picture, so the next scan must not search it for a scroll.
+    pub fn mark_reference_stale(&mut self) {
+        self.reference_stale = true;
+    }
+
+    /// Hold on to the frame just ingested, to see what the next one moved of it.
+    pub fn hold_frame(&mut self, frame: &GpuTextureFrame) {
+        self.last_frame = frame.hold.is_some().then(|| frame.clone());
+    }
+
+    /// Give back the frames held.
+    pub fn release_frames(&mut self) {
+        self.last_frame = None;
+        self.prev_frame = None;
+    }
+
     /// Pass 1: Ingest `GpuTextureFrame` into `cur_buf`, scan dirty/opaque/solid tiles,
     /// optimistically extract up to `FAST_UI_MAX_TILES` non-solid UI tiles, and optionally
     /// compute scroll hashes/profiles in the same GPU submit.
@@ -3372,15 +3773,26 @@ impl VramWindowState {
         if !self.ensure_dimensions(frame.width, frame.height) {
             return None;
         }
+        self.prev_frame = self
+            .last_frame
+            .take()
+            .filter(|f| (f.width, f.height) == (frame.width, frame.height));
         let cols = frame.width.div_ceil(TILE_SIZE);
         let rows = frame.height.div_ceil(TILE_SIZE);
         let total_tiles = (cols * rows) as usize;
         let do_scroll = probe_scroll && !is_keyframe && frame.width >= 192 && frame.height >= 192;
         let do_fast_ui = enable_fast_ui && !is_keyframe;
+        self.yuv_staging
+            .extend(self.yuv_ready.take().map(|(_, copy)| copy));
+        let expect_picture = self.expect_picture.take();
+        let stale = std::mem::take(&mut self.reference_stale);
+        let predicted_mv = self.last_scroll_mv.take().filter(|_| do_scroll && !stale);
+        let had_summaries = std::mem::take(&mut self.scroll_host_is_last);
 
-        let dev = self.engine.device();
-        let queue = self.engine.queue();
-        let pipes = self.engine.vram_pipelines();
+        let engine = Arc::clone(&self.engine);
+        let dev = engine.device();
+        let queue = engine.queue();
+        let pipes = engine.vram_pipelines();
 
         let ingest_flags = u32::from(is_keyframe) | (u32::from(do_fast_ui) << 1);
         let ingest_uni = IngestParamsUniform {
@@ -3403,7 +3815,6 @@ impl VramWindowState {
         let ref_buf = self.ref_buf.as_ref()?;
         let cur_buf = self.cur_buf.as_ref()?;
         let scan_buf = self.scan_buf.as_ref()?;
-        let scan_staging = self.scan_staging.as_ref()?;
         let fast_ex_buf = if do_fast_ui {
             self.extract_buf.as_ref()?
         } else {
@@ -3464,13 +3875,18 @@ impl VramWindowState {
             bg
         };
 
-        let scroll_bytes = ((frame.width as usize + frame.height as usize) * 16) as u64;
+        let summary_words = (frame.width as usize + frame.height as usize) * 4;
+        let scroll_bytes = ((summary_words + SCROLL_CHECK_WORDS) * 4) as u64;
         let scroll_bg = if do_scroll {
             let s_uni = ScrollParamsUniform {
                 fb_w: frame.width,
                 fb_h: frame.height,
-                _pad0: 0,
-                _pad1: 0,
+                dx: predicted_mv.map_or(0, |mv| mv.0.into()),
+                dy: predicted_mv.map_or(0, |mv| mv.1.into()),
+                predicted: predicted_mv.is_some().into(),
+                skip_ref: (stale && had_summaries && self.scroll_host.len() == summary_words)
+                    .into(),
+                _pad: [0; 2],
             };
             write_uniform_if_changed(
                 queue,
@@ -3536,12 +3952,22 @@ impl VramWindowState {
             cpass.dispatch_workgroups(total_tiles as u32, 1, 1);
 
             if let Some(ref sbg) = scroll_bg {
-                cpass.set_pipeline(&pipes.scroll_pipeline);
                 cpass.set_bind_group(0, sbg, &[]);
+                if predicted_mv.is_some() {
+                    cpass.set_pipeline(&pipes.predict_scroll_pipeline);
+                    cpass.dispatch_workgroups(1, 1, 1);
+                }
+                cpass.set_pipeline(&pipes.scroll_pipeline);
                 let wg = frame.width.max(frame.height).div_ceil(64);
                 cpass.dispatch_workgroups(wg, 1, 1);
             }
         }
+
+        // Going to the GPU once for both saves waiting for it a second time.
+        self.yuv_ready =
+            expect_picture.and_then(|half| Some((half, self.record_yuv444(&mut enc, half)?)));
+        let scan_buf = self.scan_buf.as_ref()?;
+        let scan_staging = self.scan_staging.as_ref()?;
 
         let scan_bytes = ((2 + total_tiles * 2) * 4) as u64;
         let fast_ex_bytes = (FAST_UI_MAX_TILES * 8192 * 4) as u64;
@@ -3556,11 +3982,10 @@ impl VramWindowState {
             );
         }
         if do_fast_ui {
-            enc.copy_buffer_to_buffer(
+            copy_to_staging(
+                &mut enc,
                 self.extract_buf.as_ref()?,
-                0,
                 self.extract_staging.as_ref()?,
-                0,
                 fast_ex_bytes,
             );
         }
@@ -3656,32 +4081,75 @@ impl VramWindowState {
 
         let detected_mv = if do_scroll {
             let scroll_staging = self.scroll_staging.as_ref()?;
+            // A wrong move costs far more than an H.264 picture.
+            let max_rest = if self.strict_scroll { 30 } else { 65 };
+            let t_search = std::time::Instant::now();
             let candidate = if dirty_count >= 12 {
                 let mapped = scroll_staging
                     .slice(0..scroll_bytes)
                     .get_mapped_range()
                     .ok()?;
                 let words: &[u32] = bytemuck::cast_slice(&mapped);
-                self.scroll_host.clear();
-                self.scroll_host.extend_from_slice(words);
-                detect_scroll_mv_from_summaries(
-                    &self.scroll_host,
-                    frame.width as usize,
-                    frame.height as usize,
-                )
+                let before = std::mem::take(&mut self.scroll_host);
+                self.scroll_host.extend_from_slice(&words[..summary_words]);
+                self.scroll_host_is_last = true;
+                match predicted_mv.filter(|_| words[summary_words] != 0) {
+                    Some((dx, dy)) => {
+                        #[cfg(test)]
+                        {
+                            self.predicted_scrolls += 1;
+                        }
+                        Some((dx, dy, 0.0))
+                    }
+                    None => {
+                        let (w, h) = (frame.width as usize, frame.height as usize);
+                        let before = before
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .filter(|_| had_summaries && before.len() == summary_words);
+                        // Compare with the previous frame itself: the reference may be stale, and
+                        // lossy tiles in it hide a fast scroll.
+                        let own: Vec<u32> = before
+                            .zip(self.scroll_host.as_chunks::<4>().0)
+                            .flat_map(|(old, new)| [old[1], new[1], old[3], new[3]])
+                            .collect();
+                        if stale && !own.is_empty() {
+                            detect_scroll_mv_from_summaries(&own, w, h)
+                        } else {
+                            // Only whole pixels, though: rounded moves would add up against a
+                            // reference that is itself built from them.
+                            detect_exact_scroll(&own, w, h).or_else(|| {
+                                detect_scroll_mv_from_summaries(&self.scroll_host, w, h)
+                            })
+                        }
+                    }
+                }
             } else {
                 None
             };
             scroll_staging.unmap();
+            tracing::debug!(
+                ?candidate,
+                stale,
+                search_us = t_search.elapsed().as_micros() as u64,
+                "looked for a scroll"
+            );
             match candidate {
-                Some((dx, dy, true)) => Some((dx, dy)),
-                Some((dx, dy, false)) => {
+                // Lines of two source frames that nearly match need no pixel check, which would
+                // read the stale reference.
+                Some((dx, dy, rest)) if rest == 0.0 || (stale && rest < 0.1) => Some((dx, dy)),
+                Some(_) if stale => None,
+                Some((dx, dy, _)) => {
                     let sbg = scroll_bg.as_ref()?;
                     let v_uni = ScrollParamsUniform {
                         fb_w: frame.width,
                         fb_h: frame.height,
-                        _pad0: dx as i32 as u32,
-                        _pad1: dy as i32 as u32,
+                        dx: dx.into(),
+                        dy: dy.into(),
+                        predicted: 0,
+                        skip_ref: 0,
+                        _pad: [0; 2],
                     };
                     write_uniform_if_changed(
                         queue,
@@ -3701,10 +4169,10 @@ impl VramWindowState {
                         cpass.set_bind_group(0, sbg, &[]);
                         cpass.dispatch_workgroups(1, 1, 1);
                     }
-                    let verify_bytes = 48u64;
+                    let verify_bytes = (SCROLL_CHECK_WORDS * 4) as u64;
                     v_enc.copy_buffer_to_buffer(
                         self.scroll_buf.as_ref()?,
-                        0,
+                        (summary_words * 4) as u64,
                         scroll_staging,
                         0,
                         verify_bytes,
@@ -3736,7 +4204,9 @@ impl VramWindowState {
                                         any_band = true;
                                     }
                                 }
-                                any_band && total_zero > 0 && total_shift * 100 <= total_zero * 65
+                                any_band
+                                    && total_zero > 0
+                                    && total_shift * 100 <= total_zero * max_rest
                             }
                             Err(_) => false,
                         };
@@ -3758,6 +4228,7 @@ impl VramWindowState {
             None
         };
 
+        self.last_scroll_mv = detected_mv;
         self.fast_extract_host.clear();
         if do_fast_ui {
             let ex_staging = self.extract_staging.as_ref()?;
@@ -3773,7 +4244,7 @@ impl VramWindowState {
         Some((&self.scan_host, detected_mv, &self.fast_extract_host))
     }
 
-    /// Pass 2: Snapshot `ref_buf -> prev_ref_buf` (if needed), run GPU MV skip + 1/2-pel search,
+    /// Pass 2: Keep the old reference in `prev_ref_buf` (if needed), run GPU MV skip + 1/2-pel search,
     /// encode lossy opaque tiles (Full/Half/Quarter-Res) + update `ref_buf` in VRAM, and read back
     /// only compact quantized coefficients and any sparse non-solid lossless/alpha tiles.
     pub fn execute_encode_pass<R, F>(
@@ -3800,6 +4271,39 @@ impl VramWindowState {
         let dev = self.engine.device();
         let queue = self.engine.queue();
         let pipes = self.engine.vram_pipelines();
+
+        let needs_prev_ref = frame_mv.is_some() || enable_local_mv;
+        // With most tiles changing, swapping the references and carrying over only the other
+        // tiles saves copying the whole frame.
+        let cols = self.width.div_ceil(TILE_SIZE);
+        let total_tiles = (cols * self.height.div_ceil(TILE_SIZE)) as usize;
+        let swap_refs = needs_prev_ref && cmds.len() * 2 >= total_tiles;
+        let num_cmds = cmds.len();
+        let mut with_carried = Vec::new();
+        let cmds = if swap_refs {
+            let mut listed = vec![false; total_tiles];
+            for c in cmds {
+                listed[(c.y0 / TILE_SIZE * cols + c.x0 / TILE_SIZE) as usize] = true;
+            }
+            with_carried.reserve(total_tiles);
+            with_carried.extend_from_slice(cmds);
+            for tidx in (0..total_tiles as u32).filter(|&t| !listed[t as usize]) {
+                let (x0, y0) = (tidx % cols * TILE_SIZE, tidx / cols * TILE_SIZE);
+                with_carried.push(VramTileCmd {
+                    x0,
+                    y0,
+                    tw: (self.width - x0).min(TILE_SIZE),
+                    th: (self.height - y0).min(TILE_SIZE),
+                    flags: CMD_FLAG_CARRY,
+                    batch_idx: u32::MAX,
+                    extract_idx: u32::MAX,
+                    q_word_offset: 0,
+                });
+            }
+            &with_carried[..]
+        } else {
+            cmds
+        };
 
         if self.cmd_capacity < cmds.len() {
             let cap = cmds.len().next_power_of_two().max(128);
@@ -3847,36 +4351,16 @@ impl VramWindowState {
         }
         if q_bytes > 0 && self.qblocks_byte_capacity < q_bytes {
             let qb_cap = q_bytes.next_power_of_two().max(128 * 769 * 4);
-            self.qblocks_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_qblocks_buf"),
-                size: qb_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            self.qblocks_staging = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_qblocks_staging"),
-                size: qb_cap,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            (self.qblocks_buf, self.qblocks_staging) =
+                create_output_buffers(&self.engine, "vram_qblocks_buf", qb_cap);
             self.qblocks_byte_capacity = qb_cap;
         }
 
         if num_extract > 0 && self.extract_capacity < num_extract {
             let cap = num_extract.next_power_of_two().max(16);
             let ex_bytes = (cap * 8192 * 4) as u64;
-            self.extract_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_buf"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            self.extract_staging = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_staging"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            (self.extract_buf, self.extract_staging) =
+                create_output_buffers(&self.engine, "vram_extract_buf", ex_bytes);
             self.extract_capacity = cap;
         }
 
@@ -3884,6 +4368,7 @@ impl VramWindowState {
             Some((dx, dy)) => (dx as i32, dy as i32, 1u32),
             None => (0, 0, 0),
         };
+        let prev_source = self.prev_frame.as_ref().filter(|_| frame_mv.is_some());
         let prep_uni = VramPrepParamsUniform {
             fb_w: self.width,
             fb_h: self.height,
@@ -3892,7 +4377,20 @@ impl VramWindowState {
             frame_dx,
             frame_dy,
             has_frame_mv,
-            enable_local_mv: u32::from(enable_local_mv),
+            mode: if enable_local_mv {
+                PREP_MODE_LOCAL_MV
+            } else {
+                0
+            } | if swap_refs { PREP_MODE_SWAPPED } else { 0 }
+                | if prev_source.is_some() {
+                    PREP_MODE_PREV_SOURCE
+                } else {
+                    0
+                },
+            prev_crop_x: prev_source.map_or(0, |f| f.crop_x),
+            prev_crop_y: prev_source.map_or(0, |f| f.crop_y),
+            prev_rb_swizzle: prev_source.map_or(0, |f| f.rb_swizzle.into()),
+            _pad: 0,
         };
         queue.write_buffer(&self.prep_uniform, 0, bytemuck::bytes_of(&prep_uni));
         queue.write_buffer(self.cmds_buf.as_ref()?, 0, bytemuck::cast_slice(cmds));
@@ -3913,8 +4411,10 @@ impl VramWindowState {
         }
 
         let cur_buf = self.cur_buf.as_ref()?;
-        let prev_ref_buf = self.prev_ref_buf.as_ref()?;
-        let ref_buf = self.ref_buf.as_ref()?;
+        let (mut ref_buf, mut prev_ref_buf) = (self.ref_buf.as_ref()?, self.prev_ref_buf.as_ref()?);
+        if swap_refs {
+            std::mem::swap(&mut ref_buf, &mut prev_ref_buf);
+        }
         let cmds_buf = self.cmds_buf.as_ref()?;
         let mv_res_buf = self.mv_res_buf.as_ref()?;
         let mv_res_staging = self.mv_res_staging.as_ref()?;
@@ -3965,6 +4465,12 @@ impl VramWindowState {
                     binding: 7,
                     resource: extract_binding_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(
+                        prev_source.map_or(&self.dummy_view, |f| &f.view),
+                    ),
+                },
             ],
         });
 
@@ -4007,7 +4513,7 @@ impl VramWindowState {
             label: Some("vram_encode_enc"),
         });
 
-        if has_frame_mv != 0 || enable_local_mv {
+        if needs_prev_ref && !swap_refs {
             let frame_bytes = (self.width as u64) * (self.height as u64) * 4;
             enc.copy_buffer_to_buffer(ref_buf, 0, prev_ref_buf, 0, frame_bytes);
         }
@@ -4028,30 +4534,31 @@ impl VramWindowState {
             }
         }
 
-        let mv_bytes = (cmds.len() * 4) as u64;
+        let mv_bytes = (num_cmds * 4) as u64;
         let ex_bytes = (num_extract * 8192 * 4) as u64;
 
         enc.copy_buffer_to_buffer(mv_res_buf, 0, mv_res_staging, 0, mv_bytes);
         if q_bytes > 0 {
-            enc.copy_buffer_to_buffer(
+            copy_to_staging(
+                &mut enc,
                 self.qblocks_buf.as_ref()?,
-                0,
                 self.qblocks_staging.as_ref()?,
-                0,
                 q_bytes,
             );
         }
         if ex_bytes > 0 {
-            enc.copy_buffer_to_buffer(
+            copy_to_staging(
+                &mut enc,
                 self.extract_buf.as_ref()?,
-                0,
                 self.extract_staging.as_ref()?,
-                0,
                 ex_bytes,
             );
         }
 
         queue.submit(Some(enc.finish()));
+        if swap_refs {
+            std::mem::swap(&mut self.ref_buf, &mut self.prev_ref_buf);
+        }
 
         let mv_slice = mv_res_staging.slice(0..mv_bytes);
         let (tx_mv, rx_mv) = std::sync::mpsc::channel();
@@ -4161,6 +4668,145 @@ impl VramWindowState {
         Some(out)
     }
 
+    /// Convert the current frame to 4:4:4 YUV, for the CPU to read. With `half_size`, each pixel
+    /// is the mean of four.
+    pub fn read_cur_yuv444(&mut self, half_size: bool) -> Option<YuvCopy> {
+        let ready = self.yuv_ready.take();
+        let buffer = match ready {
+            Some((half, copy)) if half == half_size => copy,
+            other => {
+                self.yuv_staging.extend(other.map(|(_, copy)| copy));
+                let mut enc =
+                    self.engine
+                        .device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("vram_yuv_enc"),
+                        });
+                let copy = self.record_yuv444(&mut enc, half_size)?;
+                self.engine.queue().submit(Some(enc.finish()));
+                copy
+            }
+        };
+        let (stride_words, rows) = self.yuv_layout(half_size);
+        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+        let _ = self
+            .engine
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        Some(YuvCopy {
+            buffer,
+            bytes,
+            stride: stride_words as usize * 4,
+        })
+    }
+
+    /// Take back a copy that was read, to use its memory again.
+    pub fn recycle_yuv(&mut self, copy: YuvCopy) {
+        copy.buffer.unmap();
+        if self.yuv_staging.len() < 2 {
+            self.yuv_staging.push(copy.buffer);
+        }
+    }
+
+    /// Words per row and rows of one plane of the current frame as YUV.
+    fn yuv_layout(&self, half_size: bool) -> (u32, u32) {
+        let scale = 1 + u32::from(half_size);
+        (
+            self.width.div_ceil(scale).div_ceil(4),
+            self.height.div_ceil(scale),
+        )
+    }
+
+    /// Record the conversion for [`Self::read_cur_yuv444`] and the copy of its result, which is
+    /// returned.
+    fn record_yuv444(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        half_size: bool,
+    ) -> Option<wgpu::Buffer> {
+        let dev = self.engine.device();
+        let queue = self.engine.queue();
+        let pipes = self.engine.vram_pipelines();
+        let (stride_words, rows) = self.yuv_layout(half_size);
+        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let create = |label, usage| {
+            dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        // Memory the GPU shares with the CPU can take the result directly.
+        let shared = self.engine.maps_storage_buffers();
+        if !shared && self.yuv_buf.as_ref().is_none_or(|b| b.size() < bytes) {
+            self.yuv_buf = Some(create(
+                "vram_yuv_buf",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ));
+        }
+        self.yuv_staging.retain(|b| b.size() >= bytes);
+        let staging = self.yuv_staging.pop().unwrap_or_else(|| {
+            let written_by = if shared {
+                wgpu::BufferUsages::STORAGE
+            } else {
+                wgpu::BufferUsages::COPY_DST
+            };
+            create(
+                "vram_yuv_staging",
+                wgpu::BufferUsages::MAP_READ | written_by,
+            )
+        });
+        let yuv_buf = if shared {
+            &staging
+        } else {
+            self.yuv_buf.as_ref()?
+        };
+        let uni = TileSyncParamsUniform {
+            fb_w: self.width,
+            fb_h: self.height,
+            num_rects: stride_words,
+            mode: half_size.into(),
+        };
+        queue.write_buffer(&self.sync_uniform, 0, bytemuck::bytes_of(&uni));
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vram_yuv_bg"),
+            layout: &pipes.yuv_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.sync_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.cur_buf.as_ref()?.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: yuv_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vram_yuv_cpass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&pipes.yuv_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(stride_words.div_ceil(16), rows.div_ceil(4), 1);
+        }
+        copy_to_staging(enc, yuv_buf, &staging, bytes);
+        Some(staging)
+    }
+
     fn ensure_rects_buf(&mut self, count: usize) {
         if self.rects_capacity < count {
             let cap = count.next_power_of_two().max(64);
@@ -4191,18 +4837,8 @@ impl VramWindowState {
         if self.extract_capacity < rects.len() {
             let cap = rects.len().next_power_of_two().max(64);
             let ex_bytes = (cap * 8192 * 4) as u64;
-            self.extract_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_buf"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            self.extract_staging = Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vram_extract_staging"),
-                size: ex_bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            (self.extract_buf, self.extract_staging) =
+                create_output_buffers(&self.engine, "vram_extract_buf", ex_bytes);
             self.extract_capacity = cap;
         }
 
@@ -4257,7 +4893,7 @@ impl VramWindowState {
             cpass.set_bind_group(0, &bg, &[]);
             cpass.dispatch_workgroups(rects.len() as u32, 1, 1);
         }
-        enc.copy_buffer_to_buffer(extract_buf, 0, extract_staging, 0, bytes);
+        copy_to_staging(&mut enc, extract_buf, extract_staging, bytes);
         queue.submit(Some(enc.finish()));
 
         let slice = extract_staging.slice(0..bytes);
@@ -4351,38 +4987,115 @@ impl VramWindowState {
         if rects.is_empty() {
             return;
         }
-        self.ensure_rects_buf(rects.len());
-        let dev = self.engine.device();
-        let queue = self.engine.queue();
-        let pipes = self.engine.vram_pipelines();
-
-        let needed = (rects.len() * 4096 * 4) as u64;
+        let needed = (rects.len() * 16384) as u64;
         if self.scatter_buf.as_ref().is_none_or(|b| b.size() < needed) {
-            self.scatter_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+            self.scatter_buf = Some(self.engine.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vram_scatter_buf"),
                 size: needed.next_power_of_two().max(65536),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
+        let scatter_buf = self.scatter_buf.clone().unwrap();
+        let queue = self.engine.queue();
+        queue.write_buffer(&scatter_buf, 0, recon_tiles_bgra);
+        self.scatter_from(rects, &scatter_buf, None);
+    }
 
+    /// `scatter_recon_tiles` for many tiles: `fill` writes the BGRA of each on the codec pool,
+    /// and it goes straight to memory that the GPU reads.
+    pub fn scatter_tiles_with(
+        &mut self,
+        rects: &[TileRect],
+        fill: impl Fn(&TileRect, &mut [u8; 16384]) + Sync,
+    ) {
+        let needed = (rects.len() * 16384) as u64;
+        if needed == 0 {
+            return;
+        }
+        let dev = self.engine.device();
+        let shared = self.engine.maps_storage_buffers();
+        if self.upload_buf.as_ref().is_none_or(|b| b.size() < needed) {
+            let read = if shared {
+                wgpu::BufferUsages::STORAGE
+            } else {
+                wgpu::BufferUsages::COPY_SRC
+            };
+            self.upload_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vram_upload_buf"),
+                size: needed.next_multiple_of(1 << 20),
+                usage: read | wgpu::BufferUsages::MAP_WRITE,
+                mapped_at_creation: false,
+            }));
+        }
+        let upload_buf = self.upload_buf.clone().unwrap();
+        let slice = upload_buf.slice(0..needed);
+        slice.map_async(wgpu::MapMode::Write, |_| {});
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        {
+            let Ok(mut mapped) = slice.get_mapped_range_mut() else {
+                tracing::error!("cannot map the tile upload buffer");
+                return;
+            };
+            let mut tiles: Vec<_> = rects
+                .iter()
+                .zip(mapped.slice(..).into_chunks::<16384>().0)
+                .collect();
+            let per_job = tiles.len().div_ceil(super::rans::codec_pool_threads());
+            let mut jobs = Vec::new();
+            while !tiles.is_empty() {
+                let part = tiles.split_off(tiles.len().saturating_sub(per_job));
+                let fill = &fill;
+                jobs.push(move || {
+                    let mut tile = [0u8; 16384];
+                    for (r, out) in part {
+                        fill(r, &mut tile);
+                        out.write(tile);
+                    }
+                });
+            }
+            super::rans::par_run_scoped(jobs);
+        }
+        upload_buf.unmap();
+        if shared {
+            self.scatter_from(rects, &upload_buf, None);
+            return;
+        }
+        let tiles = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vram_upload_tiles"),
+            size: needed,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.scatter_from(rects, &tiles, Some(&upload_buf));
+    }
+
+    /// Copy tiles from `scatter_buf`, itself first filled from `source` if given, to the reference.
+    fn scatter_from(
+        &mut self,
+        rects: &[TileRect],
+        scatter_buf: &wgpu::Buffer,
+        source: Option<&wgpu::Buffer>,
+    ) {
+        self.ensure_rects_buf(rects.len());
+        let dev = self.engine.device();
+        let queue = self.engine.queue();
+        let pipes = self.engine.vram_pipelines();
         let uni = TileSyncParamsUniform {
             fb_w: self.width,
             fb_h: self.height,
             num_rects: rects.len() as u32,
             mode: 2,
         };
-        let (Some(rects_buf), Some(cur_buf), Some(ref_buf), Some(scatter_buf)) = (
+        let (Some(rects_buf), Some(cur_buf), Some(ref_buf)) = (
             self.rects_buf.as_ref(),
             self.cur_buf.as_ref(),
             self.ref_buf.as_ref(),
-            self.scatter_buf.as_ref(),
         ) else {
             return;
         };
         queue.write_buffer(&self.sync_uniform, 0, bytemuck::bytes_of(&uni));
         queue.write_buffer(rects_buf, 0, bytemuck::cast_slice(rects));
-        queue.write_buffer(scatter_buf, 0, recon_tiles_bgra);
 
         let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vram_scatter_bg"),
@@ -4414,6 +5127,9 @@ impl VramWindowState {
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("vram_scatter_enc"),
         });
+        if let Some(source) = source {
+            enc.copy_buffer_to_buffer(source, 0, scatter_buf, 0, scatter_buf.size());
+        }
         {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vram_scatter_cpass"),
@@ -4451,6 +5167,7 @@ impl Drop for VramWindowState {
         self.extract_staging = None;
         self.rects_buf = None;
         self.scatter_buf = None;
+        self.upload_buf = None;
         let _ = self.engine.device().poll(wgpu::PollType::Poll);
         self.engine
             .trim_idle_scratch(std::time::Duration::from_secs(30));
@@ -4460,21 +5177,34 @@ impl Drop for VramWindowState {
 /// Detect dominant vertical `(0, dy)` or horizontal `(dx, 0)` scroll MV from the GPU summary buffer.
 /// Returns `(dx, dy, is_exact)` where `is_exact` is `true` for the exact row/column hash match path
 /// and `false` for the fuzzy 4-band luma-profile path (which must pass 2D pixel verification).
-fn detect_scroll_mv_from_summaries(words: &[u32], w: usize, h: usize) -> Option<(i16, i16, bool)> {
+/// The scroll `(dx, dy)` and what it leaves of the difference: 0 when the lines matched exactly.
+fn detect_scroll_mv_from_summaries(words: &[u32], w: usize, h: usize) -> Option<(i16, i16, f64)> {
     if words.len() < (h + w) * 4 {
         return None;
     }
-    if let Some((dy, exact)) = detect_1d_scroll_shift(&words[0..h * 4], h) {
+    if let Some((dy, rest)) = detect_1d_scroll_shift(&words[0..h * 4], h) {
         if let Ok(dy16) = i16::try_from(dy) {
-            return Some((0, dy16, exact));
+            return Some((0, dy16, rest));
         }
     }
-    if let Some((dx, exact)) = detect_1d_scroll_shift(&words[h * 4..(h + w) * 4], w) {
+    if let Some((dx, rest)) = detect_1d_scroll_shift(&words[h * 4..(h + w) * 4], w) {
         if let Ok(dx16) = i16::try_from(dx) {
-            return Some((dx16, 0, exact));
+            return Some((dx16, 0, rest));
         }
     }
     None
+}
+
+/// As `detect_scroll_mv_from_summaries`, but only moves that leave many lines identical.
+fn detect_exact_scroll(words: &[u32], w: usize, h: usize) -> Option<(i16, i16, f64)> {
+    if words.len() < (h + w) * 4 {
+        return None;
+    }
+    if let Some(dy) = detect_exact_1d_shift(&words[..h * 4], h) {
+        return Some((0, i16::try_from(dy).ok()?, 0.0));
+    }
+    let dx = detect_exact_1d_shift(&words[h * 4..(h + w) * 4], w)?;
+    Some((i16::try_from(dx).ok()?, 0, 0.0))
 }
 
 fn unpack_prof(p: u32) -> [i32; 4] {
@@ -4486,8 +5216,7 @@ fn unpack_prof(p: u32) -> [i32; 4] {
     ]
 }
 
-fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)> {
-    // 1. Exact hash vote pass
+fn detect_exact_1d_shift(summaries: &[u32], len: usize) -> Option<isize> {
     let mut prev_map: HashMap<u32, usize> = HashMap::with_capacity(len);
     for i in 0..len {
         let ph = summaries[i * 4];
@@ -4495,7 +5224,8 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
             prev_map.entry(ph & !1).or_insert(i);
         }
     }
-    let max_d = (len / 2) as isize;
+    // At this speed, a frame that comes one late has moved by more than half the picture.
+    let max_d = (len * 3 / 4) as isize;
     let mut votes: HashMap<isize, usize> = HashMap::new();
     for i in 0..len {
         let ph = summaries[i * 4];
@@ -4531,15 +5261,26 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
                 }
             }
             if max_run >= 48 {
-                return Some((best_d, true));
+                return Some(best_d);
             }
         }
+    }
+    None
+}
+
+fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)> {
+    // 1. Exact hash vote pass
+    if let Some(d) = detect_exact_1d_shift(summaries, len) {
+        return Some((d, 0.0));
     }
 
     // 2. Fuzzy 4-band luma profile SAD pass (smooth / fractional & split-pane scrolling).
     //    Evaluate each active band independently (plus the combined active set) so a stationary
     //    splitter or an animating/streaming neighbor pane can never poison scroll detection.
-    let max_fuzzy = (len / 3).min(240) as isize;
+    let max_d = (len / 2) as isize;
+    let max_fuzzy = max_d;
+    // A longer move than this must stand out, as many lines of text look alike.
+    let usual = (len / 3).min(240) as isize;
     let lo = (len / 8).max(16);
     let hi = len.saturating_sub(lo);
     if hi <= lo + 64 {
@@ -4559,6 +5300,50 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
             }
         }
     }
+
+    // Every band's difference at every shift, over all lines: contiguous bytes vectorise well.
+    let profile = |word: usize, band: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| (summaries[i * 4 + word] >> (band * 8)) as u8)
+            .collect()
+    };
+    let mut shift_sad = [const { Vec::<u32>::new() }; 4];
+    let mut coarse_sad = [const { Vec::<u32>::new() }; 4];
+    let profile = &profile;
+    let mut jobs = Vec::new();
+    for (s, (all, coarse)) in shift_sad.iter_mut().zip(&mut coarse_sad).enumerate() {
+        if band_changed[s] < 10 || band_sad[s] < 40 {
+            continue;
+        }
+        jobs.push(move || {
+            let (prev, cur) = (profile(2, s), profile(3, s));
+            let diff = |(a, b): (&u8, &u8)| u32::from(a.abs_diff(*b));
+            *all = (-max_fuzzy..=max_fuzzy)
+                .map(|d| {
+                    let from = lo.max(d.max(0) as usize);
+                    let to = hi.min((len as isize + d.min(0)) as usize);
+                    if from >= to {
+                        return 0;
+                    }
+                    let moved = &prev[(from as isize - d) as usize..(to as isize - d) as usize];
+                    cur[from..to].iter().zip(moved).map(diff).sum()
+                })
+                .collect();
+            *coarse = (-usual..=usual)
+                .map(|d| {
+                    (lo..hi)
+                        .step_by(4)
+                        .filter_map(|i| {
+                            let from = usize::try_from(i as isize - d).ok()?;
+                            Some((&cur[i], prev.get(from)?))
+                        })
+                        .map(diff)
+                        .sum()
+                })
+                .collect();
+        });
+    }
+    super::rans::par_run_scoped(jobs);
 
     let mut combined_mask = 0u8;
     let mut candidate_masks = [0u8; 5];
@@ -4603,57 +5388,40 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
             s
         };
 
-        let mut best_d: isize = 0;
-        let mut best_sad: i64 = i64::MAX;
-        for d in -max_fuzzy..=max_fuzzy {
-            if d == 0 {
-                continue;
-            }
-            let mut sad = 0i64;
-            let mut cnt = 0i64;
-            for i in (lo..hi).step_by(4) {
-                let pi = i as isize - d;
-                if pi >= 0 && (pi as usize) < len {
-                    let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
-                    let cp = unpack_prof(summaries[i * 4 + 3]);
-                    sad += prof_sad_masked(&cp, &pp) as i64;
-                    cnt += 1;
+        // `(difference, shift)` of the best of `shifts`, looking at every `step`th line.
+        let best_of = |shifts: std::ops::RangeInclusive<isize>, step: usize| -> (i64, isize) {
+            let (sums, first) = match step {
+                1 => (&shift_sad, -max_fuzzy),
+                _ => (&coarse_sad, -usual),
+            };
+            let mut best = (i64::MAX, 0);
+            for d in shifts.filter(|&d| d != 0) {
+                let from = lo.max(d.max(0) as usize);
+                let to = hi.min((len as isize + d.min(0)) as usize);
+                if to < from + (hi - lo) / 4 {
+                    continue;
+                }
+                // Lines `lo + k * step` within `from..to`.
+                let lines = (to - lo).div_ceil(step) - (from - lo).div_ceil(step);
+                let sad: i64 = (0..4)
+                    .filter(|s| (active_mask & (1u8 << s)) != 0)
+                    .map(|s| i64::from(sums[s][(d - first) as usize]))
+                    .sum();
+                let norm = sad * ((hi - lo) as i64 / 2) / lines as i64;
+                if norm < best.0 {
+                    best = (norm, d);
                 }
             }
-            if cnt > 0 {
-                let norm = sad * ((hi - lo) as i64 / 2) / cnt;
-                if norm < best_sad {
-                    best_sad = norm;
-                    best_d = d;
-                }
-            }
-        }
-
-        let center = best_d;
-        best_sad = i64::MAX;
-        for d in (center - 2).max(-max_fuzzy)..=(center + 2).min(max_fuzzy) {
-            if d == 0 {
-                continue;
-            }
-            let mut sad = 0i64;
-            let mut cnt = 0i64;
-            for i in lo..hi {
-                let pi = i as isize - d;
-                if pi >= 0 && (pi as usize) < len {
-                    let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
-                    let cp = unpack_prof(summaries[i * 4 + 3]);
-                    sad += prof_sad_masked(&cp, &pp) as i64;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
-                let norm = sad * ((hi - lo) as i64 / 2) / cnt;
-                if norm < best_sad {
-                    best_sad = norm;
-                    best_d = d;
-                }
-            }
-        }
+            best
+        };
+        let (_, center) = best_of(-usual..=usual, 4);
+        let near = best_of((center - 2).max(-usual)..=(center + 2).min(usual), 1);
+        let far = best_of(-max_fuzzy..=-usual - 1, 1).min(best_of(usual + 1..=max_fuzzy, 1));
+        let (best_sad, best_d) = if far.0.saturating_mul(3) < near.0 {
+            far
+        } else {
+            near
+        };
 
         let subpel_prof_sad = |i: usize, d: isize| -> i32 {
             let pi = i as isize - d;
@@ -4752,7 +5520,8 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
             }
         }
         if best_run >= 64 && best_changed_matched >= 16 {
-            Some((best_d, eff_best_sad as f64 / base_sad as f64))
+            // Never 0, which stands for an exact match.
+            Some((best_d, (eff_best_sad as f64 / base_sad as f64).max(1e-9)))
         } else {
             None
         }
@@ -4766,18 +5535,5 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)
             }
         }
     }
-    if let Some((best_d, _)) = winner {
-        let _ = CopyRectOp {
-            dst_x: 0,
-            dst_y: 0,
-            w: 0,
-            h: 0,
-            src_x: 0,
-            src_y: 0,
-        };
-        let _ = (MODE_FLAG_MV, MODE_FLAG_LOCAL_MV);
-        Some((best_d, false))
-    } else {
-        None
-    }
+    winner
 }

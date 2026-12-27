@@ -1801,8 +1801,15 @@ async fn run_display_session(
                     Some(ControlMessage::PointerLeave { window_id }) => {
                         let _ = cmd_tx.send(CompositorCommand::PointerLeave { window_id });
                     }
-                    Some(ControlMessage::PointerAxis { window_id, dx, dy }) => {
-                        let _ = cmd_tx.send(CompositorCommand::PointerAxis { window_id, dx, dy });
+                    Some(ControlMessage::PointerAxis { window_id, dx, dy, source, v120, stop }) => {
+                        let _ = cmd_tx.send(CompositorCommand::PointerAxis {
+                            window_id,
+                            dx,
+                            dy,
+                            source,
+                            v120,
+                            stop,
+                        });
                     }
                     Some(ControlMessage::TabletAdded {
                         tablet_id,
@@ -2002,6 +2009,7 @@ struct PopupEncoderState {
     logical_height: u32,
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
     last_update: Instant,
     last_refresh_sent: Option<Instant>,
 }
@@ -2332,6 +2340,7 @@ impl EventForwarder {
                 logical_height: st.logical_height,
                 geometry: st.geometry,
                 input_bounds: st.input_bounds,
+                opaque: st.opaque,
                 is_keyframe: frame.is_keyframe,
                 bgra: frame.data,
             },
@@ -2494,6 +2503,7 @@ impl EventForwarder {
                 logical_height,
                 geometry,
                 input_bounds,
+                opaque,
                 bgra,
             } => {
                 if !self.announced_windows.contains(&window_id) {
@@ -2511,6 +2521,7 @@ impl EventForwarder {
                             logical_height,
                             geometry,
                             input_bounds,
+                            opaque,
                             last_update: Instant::now(),
                             last_refresh_sent: None,
                         });
@@ -2520,6 +2531,7 @@ impl EventForwarder {
                 st.logical_height = logical_height;
                 st.geometry = geometry;
                 st.input_bounds = input_bounds;
+                st.opaque = opaque;
                 st.last_update = Instant::now();
                 st.last_refresh_sent = None;
                 let pts_ns = self.session_start.elapsed().as_nanos() as u64;
@@ -2534,6 +2546,7 @@ impl EventForwarder {
                         logical_height,
                         geometry,
                         input_bounds,
+                        opaque,
                         is_keyframe: frame.is_keyframe,
                         bgra: frame.data,
                     },
@@ -2825,6 +2838,7 @@ impl EventForwarder {
                 logical_height,
                 geometry,
                 input_bounds,
+                opaque,
                 pixels,
                 damage,
             } => {
@@ -2860,6 +2874,7 @@ impl EventForwarder {
                     logical_height,
                     geometry,
                     input_bounds,
+                    opaque,
                     pixels,
                     damage,
                 });
@@ -2933,6 +2948,7 @@ struct RawVideoFrame {
     logical_height: u32,
     geometry: FrameRect,
     input_bounds: FrameRect,
+    opaque: FrameRect,
     pixels: crate::gpu::FramePixels,
     /// What changed since the frame before it.
     damage: FrameDamage,
@@ -3183,6 +3199,319 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
     false
 }
 
+/// An encoded frame on its way to the client.
+struct OutgoingFrame {
+    frame: crate::media::EncodedFrame,
+    logical_width: u32,
+    logical_height: u32,
+    geometry: FrameRect,
+    input_bounds: FrameRect,
+    opaque: FrameRect,
+    is_refresh: bool,
+    is_scroll_detail: bool,
+    /// Rectangles the frame's damage named; `None` for full damage or an idle refresh.
+    damage_rects: Option<usize>,
+    encode_start: Instant,
+    encode_elapsed: Duration,
+    /// Its picture could not be encoded.
+    lost: bool,
+    ack_wait_elapsed: Duration,
+    ack_timed_out: bool,
+    enc_stats: oriel_proto::smart_tile::EncodeFrameStats,
+}
+
+impl OutgoingFrame {
+    /// Wait for the picture still being encoded, if any. Cancel-safe.
+    async fn finish(&mut self) {
+        let Some(picture) = &mut self.frame.picture else {
+            return;
+        };
+        let done = picture.wait().await;
+        self.frame.picture = None;
+        match done {
+            Some((data, at)) => {
+                self.frame.data = data;
+                self.encode_elapsed = at.saturating_duration_since(self.encode_start);
+            }
+            None => self.lost = true,
+        }
+    }
+}
+
+/// Recent round-trip times and losses, to tell a full queue from the uneven delays and stray losses
+/// of a mobile link.
+#[derive(Default)]
+struct LinkHistory {
+    rtts: VecDeque<(Instant, Duration)>,
+    /// Packets sent and lost so far.
+    packets: VecDeque<(Instant, u64, u64)>,
+}
+
+impl LinkHistory {
+    fn record(&mut self, now: Instant, rtt: Duration, sent: u64, lost: u64) {
+        const RTT_WINDOW: Duration = Duration::from_millis(200);
+        const LOSS_WINDOW: Duration = Duration::from_secs(1);
+        self.rtts.push_back((now, rtt));
+        while self.rtts.len() > 1 && now.duration_since(self.rtts[0].0) > RTT_WINDOW {
+            self.rtts.pop_front();
+        }
+        self.packets.push_back((now, sent, lost));
+        while self.packets.len() > 2 && now.duration_since(self.packets[1].0) > LOSS_WINDOW {
+            self.packets.pop_front();
+        }
+    }
+
+    /// The delay a queue adds: how far even the shortest of the recent round trips stays above the
+    /// shortest one the path has shown (as in Copa). Jitter alone comes back down in between.
+    fn queue_delay(&self, latest: Duration, min_rtt: Duration) -> Duration {
+        let standing = self.rtts.iter().map(|r| r.1).fold(latest, Duration::min);
+        standing.saturating_sub(min_rtt)
+    }
+
+    /// Whether enough packets are lost to blame congestion (2 %, as in WebRTC).
+    fn loses_packets(&self) -> bool {
+        let (Some(first), Some(last)) = (self.packets.front(), self.packets.back()) else {
+            return false;
+        };
+        (last.2.saturating_sub(first.2)) * 50 > last.1.saturating_sub(first.1)
+    }
+}
+
+/// Frames that fill a round trip at 60 fps, `spare` more, and never fewer than `least`.
+fn frames_per_round_trip(min_rtt: Duration, spare: usize, least: usize) -> usize {
+    const MOST: usize = 8;
+    let frames = min_rtt.as_micros().div_ceil(16_667) as usize;
+    (frames + spare).clamp(least, MOST)
+}
+
+/// The sending half of a window's video pipeline, and what it knows about the network.
+struct VideoSender {
+    window_id: WindowId,
+    session_start: Instant,
+    conn: quinn::Connection,
+    stream: quinn::SendStream,
+    ack_rx: watch::Receiver<u64>,
+    limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
+    streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+    active_audio_streams: Arc<AtomicUsize>,
+    in_flight_pts: VecDeque<u64>,
+    qstate: VideoQualityState,
+    last_congestion: Option<Instant>,
+    prev_lost_packets: u64,
+    prev_congestion_events: u64,
+    net_min_rtt: Duration,
+    min_rtt_sample_at: Instant,
+    link: LinkHistory,
+}
+
+impl VideoSender {
+    fn prune_acked(&mut self) {
+        prune_acked_pts(&mut self.in_flight_pts, *self.ack_rx.borrow_and_update());
+    }
+
+    fn recently_congested(&self) -> bool {
+        let hold = if self.active_audio_streams.load(Ordering::Relaxed) > 0 {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
+        self.last_congestion.is_some_and(|t| t.elapsed() < hold)
+    }
+
+    /// How many frames may be on their way before the next one is encoded.
+    fn max_in_flight_frames(&self, resizing: bool) -> usize {
+        let live_stats = self.conn.stats().path;
+        let live_queue_delay = self.link.queue_delay(live_stats.rtt, self.net_min_rtt);
+        let audio_active = self.active_audio_streams.load(Ordering::Relaxed) > 0;
+        let recently_congested = self.recently_congested();
+        let queueing = live_queue_delay > Duration::from_millis(10);
+        if resizing || (recently_congested && queueing) || (audio_active && queueing) {
+            1
+        } else if recently_congested {
+            // A few packets lost on Wi-Fi leave no queue behind. Waiting for every frame to be
+            // shown before encoding the next would then only cost frame rate.
+            frames_per_round_trip(self.net_min_rtt, 1, 2)
+        } else {
+            frames_per_round_trip(self.net_min_rtt, 2, MAX_IN_FLIGHT_FRAMES)
+        }
+    }
+
+    /// Write a frame to the window's QUIC stream and adapt DCT quality dynamically. Returns `false`
+    /// once the stream is gone.
+    async fn send(&mut self, mut out: OutgoingFrame) -> bool {
+        out.finish().await;
+        let frame = &out.frame;
+        if out.lost {
+            // The encoder follows up with a keyframe.
+            warn!(
+                window_id = self.window_id,
+                "dropping a frame whose picture failed"
+            );
+            return true;
+        }
+        let audio_active = self.active_audio_streams.load(Ordering::Relaxed) > 0;
+        let recently_congested = self.recently_congested();
+        let live_stats = self.conn.stats().path;
+        let Ok(payload_len) = u32::try_from(frame.data.len()) else {
+            warn!(
+                window_id = self.window_id,
+                bytes = frame.data.len(),
+                "encoded video frame exceeds u32::MAX; dropping"
+            );
+            return true;
+        };
+        if frame.data.len() > MAX_VIDEO_FRAME_BYTES {
+            warn!(
+                window_id = self.window_id,
+                bytes = frame.data.len(),
+                max = MAX_VIDEO_FRAME_BYTES,
+                "encoded video frame exceeds MAX_VIDEO_FRAME_BYTES; dropping"
+            );
+            return true;
+        }
+        let hdr = VideoFrameHeader {
+            pts_ns: frame.pts_ns,
+            width: frame.width,
+            height: frame.height,
+            logical_width: out.logical_width,
+            logical_height: out.logical_height,
+            geometry: out.geometry,
+            input_bounds: out.input_bounds,
+            opaque: out.opaque,
+            is_keyframe: frame.is_keyframe,
+            stats: oriel_proto::FrameStats {
+                host_us: u32::try_from(
+                    (self.session_start.elapsed().as_nanos() as u64).saturating_sub(frame.pts_ns)
+                        / 1000,
+                )
+                .unwrap_or(u32::MAX),
+                follow_up: out.is_refresh || out.is_scroll_detail,
+                sent_packets: live_stats.sent_packets,
+                lost_packets: live_stats.lost_packets,
+            },
+            payload_len,
+        };
+        // Tiny interactive updates (e.g. typed characters, blinking cursors) skip shared
+        // bandwidth-cap debt so another window's large frame never adds up to 500ms of lag.
+        const INTERACTIVE_FRAME_BYTES: usize = 8 * 1024;
+        let limit_wait = if frame.data.len() > INTERACTIVE_FRAME_BYTES {
+            self.streaming_limiter.acquire(frame.data.len()).await
+        } else {
+            Duration::ZERO
+        };
+        let send_start = Instant::now();
+        // When audio is playing over a recently congested link, spread medium/large frames
+        // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
+        // instead of getting dropped in a single burst over weak Wi-Fi.
+        let pace = (audio_active && recently_congested && frame.data.len() > 24 * 1024)
+            .then_some((16 * 1024, Duration::from_millis(6)));
+        if let Err(err) =
+            oriel_proto::write_video_frame_paced(&mut self.stream, &hdr, &frame.data, pace).await
+        {
+            warn!(window_id = self.window_id, error = %err, "failed to write video frame");
+            return false;
+        }
+        let send_elapsed = if pace.is_some() {
+            limit_wait
+        } else {
+            limit_wait + send_start.elapsed()
+        };
+        let path_stats = self.conn.stats().path;
+        let now = Instant::now();
+        let sample_rtt = if !path_stats.min_rtt.is_zero() {
+            path_stats.min_rtt
+        } else {
+            path_stats.rtt
+        };
+        if sample_rtt < self.net_min_rtt
+            || self.min_rtt_sample_at.elapsed() >= Duration::from_secs(30)
+        {
+            self.net_min_rtt =
+                sample_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120));
+            self.min_rtt_sample_at = now;
+        }
+        self.link.record(
+            now,
+            path_stats.rtt,
+            path_stats.sent_packets,
+            path_stats.lost_packets,
+        );
+        let net_queue_delay = self.link.queue_delay(path_stats.rtt, self.net_min_rtt);
+        let delta_lost = path_stats
+            .lost_packets
+            .saturating_sub(self.prev_lost_packets);
+        let delta_ce = path_stats
+            .congestion_events
+            .saturating_sub(self.prev_congestion_events);
+        self.prev_lost_packets = path_stats.lost_packets;
+        self.prev_congestion_events = path_stats.congestion_events;
+        let enc_stats = out.enc_stats;
+        tracing::debug!(
+            window_id = self.window_id,
+            pts_ns = frame.pts_ns,
+            encode_us = out.encode_elapsed.as_micros() as u64,
+            w = frame.width,
+            h = frame.height,
+            copy_rect = frame.had_copy_rect,
+            dirty_tiles = frame.dirty_tiles,
+            gpu_tiles = enc_stats.gpu_tiles,
+            ext_tiles = enc_stats.extract_tiles,
+            part_tiles = enc_stats.partial_border_tiles,
+            settled_tiles = enc_stats.settled_tiles,
+            damage_rects = ?out.damage_rects,
+            refresh = out.is_refresh,
+            scroll_detail = out.is_scroll_detail,
+            lossy = frame.used_lossy,
+            quality = self.qstate.quality,
+            bytes = frame.data.len(),
+            net_rtt_ms = path_stats.rtt.as_millis() as u64,
+            net_q_ms = net_queue_delay.as_millis() as u64,
+            lost = delta_lost,
+            ce = delta_ce,
+            ack_wait_ms = out.ack_wait_elapsed.as_millis() as u64,
+            encode_ms = out.encode_elapsed.as_millis() as u64,
+            send_ms = send_elapsed.as_millis() as u64,
+            "sent video frame"
+        );
+        // A lost packet counts as a congestion event too, so stray losses are neither.
+        let (delta_lost, delta_ce) = if delta_lost > 0 && !self.link.loses_packets() {
+            (0, 0)
+        } else {
+            (delta_lost, delta_ce)
+        };
+        if !out.is_refresh {
+            let congestion_cooled = self
+                .last_congestion
+                .is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN);
+            if step_video_quality(
+                &mut self.qstate,
+                VideoQualityInput {
+                    max_quality: self.limits_rx.borrow().max_video_quality,
+                    used_lossy: frame.used_lossy,
+                    ack_timed_out: out.ack_timed_out,
+                    send_elapsed,
+                    net_queue_delay,
+                    delta_lost,
+                    delta_ce,
+                    congestion_cooled,
+                    audio_active,
+                },
+            ) {
+                self.last_congestion = Some(now);
+            }
+        }
+
+        // Track the exact wire `hdr.pts_ns` that the client echoes in `FrameAck`.
+        debug_assert!(self
+            .in_flight_pts
+            .back()
+            .is_none_or(|&prev| hdr.pts_ns > prev));
+        self.in_flight_pts.push_back(hdr.pts_ns);
+        self.prune_acked();
+        true
+    }
+}
+
 async fn run_window_video_pipeline(
     window_id: WindowId,
     conn: quinn::Connection,
@@ -3190,7 +3519,7 @@ async fn run_window_video_pipeline(
     session_start: Instant,
     latest_frame: Arc<Mutex<Option<RawVideoFrame>>>,
     notify: Arc<Notify>,
-    mut ack_rx: watch::Receiver<u64>,
+    ack_rx: watch::Receiver<u64>,
     resizing: Arc<AtomicBool>,
     limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
     streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
@@ -3218,22 +3547,38 @@ async fn run_window_video_pipeline(
     }
 
     let mut encoder = Some(WindowVideoEncoder::new(selected_codec));
-    let mut in_flight_pts: VecDeque<u64> = VecDeque::new();
+    // Pixels and size of a scroll frame whose move was sent and whose detail comes next.
+    let mut scroll_detail: Option<(crate::gpu::FramePixels, u32, u32)> = None;
     let mut last_pts_ns: u64 = 0;
-    let mut qstate = VideoQualityState::new(limits_rx.borrow().max_video_quality);
-    let mut last_congestion: Option<Instant> = None;
-    let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect)> = None;
+    let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect, FrameRect)> = None;
     let mut last_motion_frame_at = Instant::now();
     let initial_stats = conn.stats().path;
-    let mut prev_lost_packets = initial_stats.lost_packets;
-    let mut prev_congestion_events = initial_stats.congestion_events;
     let initial_rtt = if !initial_stats.min_rtt.is_zero() {
         initial_stats.min_rtt
     } else {
         initial_stats.rtt
     };
-    let mut net_min_rtt = initial_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120));
-    let mut min_rtt_sample_at = Instant::now();
+    let qstate = VideoQualityState::new(limits_rx.borrow().max_video_quality);
+    let mut tx = VideoSender {
+        window_id,
+        session_start,
+        in_flight_pts: VecDeque::new(),
+        qstate,
+        last_congestion: None,
+        prev_lost_packets: initial_stats.lost_packets,
+        prev_congestion_events: initial_stats.congestion_events,
+        net_min_rtt: initial_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120)),
+        min_rtt_sample_at: Instant::now(),
+        link: LinkHistory::default(),
+        conn,
+        stream,
+        ack_rx,
+        limits_rx,
+        streaming_limiter,
+        active_audio_streams,
+    };
+    // A frame whose picture is still being encoded. Meanwhile the next frame is prepared.
+    let mut pending: Option<OutgoingFrame> = None;
     let mut refining_stage: Option<oriel_proto::smart_tile::RefreshStage> = None;
     // After a failed encode, the next frame's damage no longer describes what the encoder has.
     let mut damage_valid = true;
@@ -3244,13 +3589,24 @@ async fn run_window_video_pipeline(
         // 1. Wait until a new frame is available in the 1-slot mailbox,
         //    or stream 2-stage progressive refinement (35ms Full-Res Q80 de-blur, 120ms lossless lock-in).
         let mut do_idle_refresh = false;
-        loop {
+        let is_scroll_detail = scroll_detail.is_some();
+        while !is_scroll_detail {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if latest_frame.lock().unwrap().is_some() {
                 refining_stage = None;
                 break;
+            }
+            if let Some(out) = &mut pending {
+                tokio::select! {
+                    _ = notified => continue,
+                    () = out.finish() => {}
+                }
+                if !tx.send(pending.take().unwrap()).await {
+                    return;
+                }
+                continue;
             }
             let pending_stage = if !resizing.load(Ordering::Relaxed) && last_dims.is_some() {
                 encoder.as_ref().and_then(|e| e.pending_refresh_stage())
@@ -3274,12 +3630,12 @@ async fn run_window_video_pipeline(
                 }
                 tokio::select! {
                     _ = notified => {}
-                    res = ack_rx.changed() => {
+                    res = tx.ack_rx.changed() => {
                         if res.is_err() {
-                            let _ = stream.finish();
+                            let _ = tx.stream.finish();
                             return;
                         }
-                        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
+                        tx.prune_acked();
                     }
                     _ = tokio::time::sleep(wait) => {
                         if latest_frame.lock().unwrap().is_none() {
@@ -3292,12 +3648,12 @@ async fn run_window_video_pipeline(
             } else {
                 tokio::select! {
                     _ = notified => {}
-                    res = ack_rx.changed() => {
+                    res = tx.ack_rx.changed() => {
                         if res.is_err() {
-                            let _ = stream.finish();
+                            let _ = tx.stream.finish();
                             return;
                         }
-                        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
+                        tx.prune_acked();
                     }
                 }
             }
@@ -3305,42 +3661,32 @@ async fn run_window_video_pipeline(
 
         // 2. Enforce end-to-end in-flight frame cap before taking/encoding the newest frame.
         //    Any newer frames arriving while waiting overwrite `latest_frame` in place.
-        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
+        tx.prune_acked();
+        if tx.in_flight_pts.len() + 1 >= tx.max_in_flight_frames(resizing.load(Ordering::Relaxed)) {
+            if let Some(out) = pending.take() {
+                if !tx.send(out).await {
+                    return;
+                }
+            }
+        }
         let mut experienced_backpressure = false;
         let mut ack_timed_out = false;
         let ack_wait_start = Instant::now();
-        let live_stats = conn.stats().path;
-        let live_queue_delay = live_stats.rtt.saturating_sub(net_min_rtt);
-        let audio_active = active_audio_streams.load(Ordering::Relaxed) > 0;
-        let congested_hold = if audio_active {
-            Duration::from_secs(4)
-        } else {
-            Duration::from_secs(2)
-        };
-        let recently_congested = last_congestion.is_some_and(|t| t.elapsed() < congested_hold);
-        let max_in_flight = if resizing.load(Ordering::Relaxed)
-            || recently_congested
-            || (audio_active && live_queue_delay > Duration::from_millis(10))
-        {
-            1
-        } else if net_min_rtt > Duration::from_millis(40) {
-            3
-        } else {
-            MAX_IN_FLIGHT_FRAMES
-        };
-        while in_flight_pts.len() >= max_in_flight {
+        let max_in_flight = tx.max_in_flight_frames(resizing.load(Ordering::Relaxed));
+        let audio_active = tx.active_audio_streams.load(Ordering::Relaxed) > 0;
+        while !is_scroll_detail && tx.in_flight_pts.len() >= max_in_flight {
             experienced_backpressure = true;
-            match tokio::time::timeout(FRAME_ACK_TIMEOUT, ack_rx.changed()).await {
+            match tokio::time::timeout(FRAME_ACK_TIMEOUT, tx.ack_rx.changed()).await {
                 Ok(Ok(())) => {
-                    prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
+                    tx.prune_acked();
                 }
                 Ok(Err(_)) => {
-                    let _ = stream.finish();
+                    let _ = tx.stream.finish();
                     return;
                 }
                 Err(_) => {
                     ack_timed_out = true;
-                    in_flight_pts.pop_front();
+                    tx.in_flight_pts.pop_front();
                 }
             }
         }
@@ -3355,13 +3701,47 @@ async fn run_window_video_pipeline(
         let mut damage_rects: Option<usize> = None;
         let prev_motion_frame_at = last_motion_frame_at;
         let mut dims_changed = false;
-        let (logical_width, logical_height, geometry, input_bounds, frame) = if do_idle_refresh {
+        let (logical_width, logical_height, geometry, input_bounds, opaque, frame) = if let (
+            Some((pixels, width, height)),
+            Some((_, _, log_w, log_h, geometry, input_bounds, opaque)),
+        ) =
+            (scroll_detail.take(), last_dims)
+        {
+            // One nanosecond after the move tells the client's pacer they are the same frame.
+            let pts_ns = last_pts_ns + 1;
+            last_pts_ns = pts_ns;
+            let mut enc = encoder.take().unwrap();
+            let q = tx.qstate.quality;
+            let encoded_res = tokio::task::spawn_blocking(move || {
+                let res = enc.encode_scroll_detail(width, height, pts_ns, &pixels, q);
+                (enc, res)
+            })
+            .await;
+            let (enc, frame_res) = match encoded_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!(window_id, error = %err, "video scroll detail task panicked");
+                    let _ = tx.stream.finish();
+                    return;
+                }
+            };
+            encoder = Some(enc);
+            damage_valid = frame_res.is_ok();
+            match frame_res {
+                Ok(frame) => (log_w, log_h, geometry, input_bounds, opaque, frame),
+                Err(err) => {
+                    warn!(window_id, error = %format!("{err:#}"), "video scroll detail encode failed");
+                    continue;
+                }
+            }
+        } else if do_idle_refresh {
             // Re-check mailbox in case a new frame arrived while waiting for credit.
             if latest_frame.lock().unwrap().is_some() {
                 refining_stage = None;
                 continue;
             }
-            let Some((lw_phys, lh_phys, log_w, log_h, geometry, input_bounds)) = last_dims else {
+            let Some((lw_phys, lh_phys, log_w, log_h, geometry, input_bounds, opaque)) = last_dims
+            else {
                 refining_stage = None;
                 continue;
             };
@@ -3377,7 +3757,7 @@ async fn run_window_video_pipeline(
                 Ok(pair) => pair,
                 Err(err) => {
                     warn!(window_id, error = %err, "video lossless refresh task panicked");
-                    let _ = stream.finish();
+                    let _ = tx.stream.finish();
                     return;
                 }
             };
@@ -3385,18 +3765,22 @@ async fn run_window_video_pipeline(
             encoder = Some(enc);
             if next_stage.is_none() {
                 refining_stage = None;
-                let max_q = limits_rx
+                let max_q = tx
+                    .limits_rx
                     .borrow()
                     .max_video_quality
                     .clamp(MIN_VIDEO_QUALITY, 95);
-                qstate.quality_ceiling = qstate.quality_ceiling.saturating_add(12).min(max_q);
+                tx.qstate.quality_ceiling = tx.qstate.quality_ceiling.saturating_add(12).min(max_q);
                 if !experienced_backpressure
-                    && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
+                    && tx
+                        .last_congestion
+                        .is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
                 {
-                    qstate.quality = qstate
+                    tx.qstate.quality = tx
+                        .qstate
                         .quality
                         .saturating_add(20)
-                        .min(qstate.quality_ceiling);
+                        .min(tx.qstate.quality_ceiling);
                 }
             } else if next_stage != refining_stage {
                 // Stage 1 finished; wait until `IDLE_REFRESH_DELAY` before Stage 2 lossless lock-in.
@@ -3408,7 +3792,7 @@ async fn run_window_video_pipeline(
                 continue;
             };
             last_pts_ns = pts_ns;
-            (log_w, log_h, geometry, input_bounds, frame)
+            (log_w, log_h, geometry, input_bounds, opaque, frame)
         } else {
             // 3. Take the latest frame AFTER acquiring credit so stale intermediate frames are skipped.
             let Some(raw) = latest_frame.lock().unwrap().take() else {
@@ -3420,41 +3804,50 @@ async fn run_window_video_pipeline(
             // so scrolling bursts don't repeatedly re-flood the link.
             const IDLE_QUALITY_RESET: Duration = Duration::from_millis(1500);
             const IDLE_QUALITY_RESET_AUDIO_CONGESTED: Duration = Duration::from_secs(6);
-            let idle_reset_delay = if audio_active && last_congestion.is_some() {
+            let idle_reset_delay = if audio_active && tx.last_congestion.is_some() {
                 IDLE_QUALITY_RESET_AUDIO_CONGESTED
             } else {
                 IDLE_QUALITY_RESET
             };
             if last_motion_frame_at.elapsed() >= idle_reset_delay
-                && last_congestion.is_none_or(|t| t.elapsed() >= idle_reset_delay)
+                && tx
+                    .last_congestion
+                    .is_none_or(|t| t.elapsed() >= idle_reset_delay)
             {
-                let max_q = limits_rx
+                let max_q = tx
+                    .limits_rx
                     .borrow()
                     .max_video_quality
                     .clamp(MIN_VIDEO_QUALITY, 95);
-                if !(audio_active && last_congestion.is_some()) {
-                    qstate.quality_ceiling = max_q;
+                if !(audio_active && tx.last_congestion.is_some()) {
+                    tx.qstate.quality_ceiling = max_q;
                 }
-                qstate.quality = qstate
+                tx.qstate.quality = tx
+                    .qstate
                     .quality
-                    .max(INITIAL_VIDEO_QUALITY.min(qstate.quality_ceiling))
-                    .min(qstate.quality_ceiling);
-                qstate.clean_lossy_streak = 0;
-                qstate.backpressure_streak = 0;
+                    .max(INITIAL_VIDEO_QUALITY.min(tx.qstate.quality_ceiling))
+                    .min(tx.qstate.quality_ceiling);
+                tx.qstate.clean_lossy_streak = 0;
+                tx.qstate.backpressure_streak = 0;
             }
-            let max_q = limits_rx
+            let max_q = tx
+                .limits_rx
                 .borrow()
                 .max_video_quality
                 .clamp(MIN_VIDEO_QUALITY, 95);
-            qstate.apply_max_quality(max_q);
+            tx.qstate.apply_max_quality(max_q);
             last_motion_frame_at = Instant::now();
             let pts_ns = raw.captured_pts_ns.max(last_pts_ns.saturating_add(1));
             last_pts_ns = pts_ns;
             let logical_width = raw.logical_width;
             let logical_height = raw.logical_height;
-            let (geometry, input_bounds) = (raw.geometry, raw.input_bounds);
-            dims_changed = last_dims.is_none_or(|(_, _, lw, lh, g, ib)| {
-                lw != logical_width || lh != logical_height || g != geometry || ib != input_bounds
+            let (geometry, input_bounds, opaque) = (raw.geometry, raw.input_bounds, raw.opaque);
+            dims_changed = last_dims.is_none_or(|(_, _, lw, lh, g, ib, o)| {
+                lw != logical_width
+                    || lh != logical_height
+                    || g != geometry
+                    || ib != input_bounds
+                    || o != opaque
             });
             last_dims = Some((
                 raw.width,
@@ -3463,12 +3856,13 @@ async fn run_window_video_pipeline(
                 logical_height,
                 geometry,
                 input_bounds,
+                opaque,
             ));
 
             // 4. Encode off the async runtime thread so control/input latency stays unaffected.
             let mut enc = encoder.take().unwrap();
             enc.set_resizing(resizing.load(Ordering::Relaxed));
-            let q = qstate.quality;
+            let q = tx.qstate.quality;
             let damage = if damage_valid {
                 raw.damage
             } else {
@@ -3479,14 +3873,25 @@ async fn run_window_video_pipeline(
             }
             let encoded_res = tokio::task::spawn_blocking(move || {
                 let res = enc.encode_frame(raw.width, raw.height, pts_ns, &raw.pixels, &damage, q);
-                (enc, res)
-            })
-            .await;
+                let detail = (res.is_ok() && enc.scroll_detail_pending())
+                    .then_some((raw.pixels, raw.width, raw.height));
+                (enc, res, detail)
+            });
+            // Its picture is being encoded at the same time, and has to go out first.
+            if let Some(out) = pending.take() {
+                if !tx.send(out).await {
+                    return;
+                }
+            }
+            let encoded_res = encoded_res.await;
             let (enc, frame_res) = match encoded_res {
-                Ok(pair) => pair,
+                Ok((enc, res, detail)) => {
+                    scroll_detail = detail;
+                    (enc, res)
+                }
                 Err(err) => {
                     warn!(window_id, error = %err, "video encoder task panicked");
-                    let _ = stream.finish();
+                    let _ = tx.stream.finish();
                     return;
                 }
             };
@@ -3499,7 +3904,14 @@ async fn run_window_video_pipeline(
                     continue;
                 }
             };
-            (logical_width, logical_height, geometry, input_bounds, frame)
+            (
+                logical_width,
+                logical_height,
+                geometry,
+                input_bounds,
+                opaque,
+                frame,
+            )
         };
         let encode_elapsed = encode_start.elapsed();
 
@@ -3515,131 +3927,32 @@ async fn run_window_video_pipeline(
             continue;
         }
 
-        // 5. Write encoded frame to the per-window QUIC stream and adapt DCT quality dynamically.
-        let Ok(payload_len) = u32::try_from(frame.data.len()) else {
-            warn!(
-                window_id,
-                bytes = frame.data.len(),
-                "encoded video frame exceeds u32::MAX; dropping"
-            );
-            continue;
-        };
-        if frame.data.len() > MAX_VIDEO_FRAME_BYTES {
-            warn!(
-                window_id,
-                bytes = frame.data.len(),
-                max = MAX_VIDEO_FRAME_BYTES,
-                "encoded video frame exceeds MAX_VIDEO_FRAME_BYTES; dropping"
-            );
-            continue;
-        }
-        let hdr = VideoFrameHeader {
-            pts_ns: frame.pts_ns,
-            width: frame.width,
-            height: frame.height,
+        let out = OutgoingFrame {
+            frame,
             logical_width,
             logical_height,
             geometry,
             input_bounds,
-            is_keyframe: frame.is_keyframe,
-            payload_len,
+            opaque,
+            is_refresh: do_idle_refresh,
+            is_scroll_detail,
+            damage_rects,
+            encode_start,
+            encode_elapsed,
+            lost: false,
+            ack_wait_elapsed,
+            ack_timed_out,
+            enc_stats: encoder
+                .as_ref()
+                .map(|e| e.last_frame_stats())
+                .unwrap_or_default(),
         };
-        // Tiny interactive updates (e.g. typed characters, blinking cursors) skip shared
-        // bandwidth-cap debt so another window's large frame never adds up to 500ms of lag.
-        const INTERACTIVE_FRAME_BYTES: usize = 8 * 1024;
-        let limit_wait = if frame.data.len() > INTERACTIVE_FRAME_BYTES {
-            streaming_limiter.acquire(frame.data.len()).await
-        } else {
-            Duration::ZERO
-        };
-        let send_start = Instant::now();
-        // When audio is playing over a recently congested link, spread medium/large frames
-        // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
-        // instead of getting dropped in a single burst over weak Wi-Fi.
-        let pace = (audio_active && recently_congested && frame.data.len() > 24 * 1024)
-            .then_some((16 * 1024, Duration::from_millis(6)));
-        if let Err(err) =
-            oriel_proto::write_video_frame_paced(&mut stream, &hdr, &frame.data, pace).await
-        {
-            warn!(window_id, error = %err, "failed to write video frame");
+        // 5. Send it, unless its picture is still being encoded.
+        if out.frame.picture.is_some() {
+            pending = Some(out);
+        } else if !tx.send(out).await {
             return;
         }
-        let send_elapsed = if pace.is_some() {
-            limit_wait
-        } else {
-            limit_wait + send_start.elapsed()
-        };
-        let path_stats = conn.stats().path;
-        let now = Instant::now();
-        let sample_rtt = if !path_stats.min_rtt.is_zero() {
-            path_stats.min_rtt
-        } else {
-            path_stats.rtt
-        };
-        if sample_rtt < net_min_rtt || min_rtt_sample_at.elapsed() >= Duration::from_secs(30) {
-            net_min_rtt = sample_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120));
-            min_rtt_sample_at = now;
-        }
-        let net_queue_delay = path_stats.rtt.saturating_sub(net_min_rtt);
-        let delta_lost = path_stats.lost_packets.saturating_sub(prev_lost_packets);
-        let delta_ce = path_stats
-            .congestion_events
-            .saturating_sub(prev_congestion_events);
-        prev_lost_packets = path_stats.lost_packets;
-        prev_congestion_events = path_stats.congestion_events;
-        let enc_stats = encoder
-            .as_ref()
-            .map(|e| e.last_frame_stats())
-            .unwrap_or_default();
-        tracing::debug!(
-            window_id,
-            w = frame.width,
-            h = frame.height,
-            copy_rect = frame.had_copy_rect,
-            dirty_tiles = frame.dirty_tiles,
-            gpu_tiles = enc_stats.gpu_tiles,
-            ext_tiles = enc_stats.extract_tiles,
-            part_tiles = enc_stats.partial_border_tiles,
-            settled_tiles = enc_stats.settled_tiles,
-            ?damage_rects,
-            refresh = do_idle_refresh,
-            lossy = frame.used_lossy,
-            quality = qstate.quality,
-            bytes = frame.data.len(),
-            net_rtt_ms = path_stats.rtt.as_millis() as u64,
-            net_q_ms = net_queue_delay.as_millis() as u64,
-            lost = delta_lost,
-            ce = delta_ce,
-            ack_wait_ms = ack_wait_elapsed.as_millis() as u64,
-            encode_ms = encode_elapsed.as_millis() as u64,
-            send_ms = send_elapsed.as_millis() as u64,
-            "sent video frame"
-        );
-        if !do_idle_refresh {
-            let congestion_cooled =
-                last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN);
-            if step_video_quality(
-                &mut qstate,
-                VideoQualityInput {
-                    max_quality: limits_rx.borrow().max_video_quality,
-                    used_lossy: frame.used_lossy,
-                    ack_timed_out,
-                    send_elapsed,
-                    net_queue_delay,
-                    delta_lost,
-                    delta_ce,
-                    congestion_cooled,
-                    audio_active,
-                },
-            ) {
-                last_congestion = Some(now);
-            }
-        }
-
-        // Track the exact wire `hdr.pts_ns` that the client echoes in `FrameAck`.
-        debug_assert!(in_flight_pts.back().is_none_or(|&prev| hdr.pts_ns > prev));
-        in_flight_pts.push_back(hdr.pts_ns);
-        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
     }
 }
 
@@ -3657,6 +3970,38 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_delays_and_stray_losses_are_not_congestion() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut link = LinkHistory::default();
+        // Round trips between 32 and 60 ms on a path of 30 ms, and one packet in 200 lost.
+        for i in 0..60u64 {
+            let rtt = ms([60, 45, 32, 52][i as usize % 4]);
+            link.record(start + ms(i * 20), rtt, i * 100, i / 2);
+        }
+        assert_eq!(link.queue_delay(ms(60), ms(30)), ms(2));
+        assert!(!link.loses_packets());
+        // A queue: no round trip is short any more, and one packet in 20 is lost.
+        for i in 60..120u64 {
+            let rtt = ms([95, 80, 85, 90][i as usize % 4]);
+            link.record(start + ms(i * 20), rtt, i * 100, 30 + (i - 60) * 5);
+        }
+        assert_eq!(link.queue_delay(ms(95), ms(30)), ms(50));
+        assert!(link.loses_packets());
+        // Short round trips count at once when the queue is gone.
+        assert_eq!(link.queue_delay(ms(31), ms(30)), ms(1));
+    }
+
+    #[test]
+    fn long_round_trips_allow_more_frames_on_their_way() {
+        let ms = Duration::from_millis;
+        assert_eq!(frames_per_round_trip(ms(2), 2, MAX_IN_FLIGHT_FRAMES), 3);
+        assert_eq!(frames_per_round_trip(ms(2), 1, 2), 2);
+        assert_eq!(frames_per_round_trip(ms(45), 2, MAX_IN_FLIGHT_FRAMES), 5);
+        assert_eq!(frames_per_round_trip(ms(120), 2, MAX_IN_FLIGHT_FRAMES), 8);
+    }
 
     #[test]
     fn unauthenticated_peers_are_counted_by_address_or_ipv6_64() {
@@ -3992,6 +4337,7 @@ mod tests {
             logical_height: 4,
             geometry: rect,
             input_bounds: rect,
+            opaque: FrameRect::NONE,
             pixels: crate::gpu::FramePixels::Cpu(bytes),
             damage: FrameDamage::Full,
         }
@@ -4100,6 +4446,7 @@ mod tests {
             logical_height: 4,
             geometry: rect,
             input_bounds: rect,
+            opaque: FrameRect::NONE,
             bgra: vec![v; 64],
         };
         bus.publish(popup_ev(1));
