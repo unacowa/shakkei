@@ -9,7 +9,6 @@ use oriel_proto::desktop::IdleInhibit;
 use oriel_proto::rate_limit::RateLimiter;
 use oriel_proto::{
     read_control_message, read_stream_header, write_control_message, ControlMessage, StreamHeader,
-    WindowId,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
@@ -19,9 +18,7 @@ use crate::window::{ActiveCursor, ClientUiEvent, CursorImage, UiSender};
 
 use super::connect::{closed_as_superseded, connect_and_auth, Connected, SessionTakenOver};
 use super::offers::spawn_clipboard_applier;
-use super::sound::{
-    play_app_stream, play_stream, spawn_audio_datagram_reader, AudioSinkMap, Microphone,
-};
+use super::sound::{play_app_stream, spawn_audio_datagram_reader, AudioSinkMap, Microphone};
 
 /// Connect to the Oriel server, verify its TLS fingerprint, and run the session loops.
 pub async fn run_client(
@@ -30,10 +27,8 @@ pub async fn run_client(
     token: String,
     enable_audio_bridge: bool,
     initial_scale: f64,
-    start_detached: bool,
     ui_tx: UiSender,
     ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    detached_tx: Option<mpsc::UnboundedSender<(WindowId, bool)>>,
 ) -> Result<()> {
     let connected = connect_and_auth(
         server_addr,
@@ -41,17 +36,9 @@ pub async fn run_client(
         token,
         enable_audio_bridge,
         initial_scale,
-        start_detached,
     )
     .await?;
-    let end = run_session(
-        connected,
-        enable_audio_bridge,
-        ui_tx.clone(),
-        ctrl_rx,
-        detached_tx,
-    )
-    .await;
+    let end = run_session(connected, enable_audio_bridge, ui_tx.clone(), ctrl_rx).await;
     let _ = ui_tx.send(ClientUiEvent::Disconnected);
     end
 }
@@ -62,7 +49,6 @@ pub(crate) async fn run_session(
     enable_audio_bridge: bool,
     ui_tx: UiSender,
     ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    detached_tx: Option<mpsc::UnboundedSender<(WindowId, bool)>>,
 ) -> Result<()> {
     // Forget the connection's cancelled and paused files however this returns.
     let _forget_transfers = oriel_proto::transfers::ConnectionGuard::new(conn.stable_id());
@@ -197,14 +183,6 @@ pub(crate) async fn run_session(
                     let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::SetMicActive { active } => microphone.set_wanted(active),
-                ControlMessage::WindowDetached {
-                    window_id,
-                    detached,
-                } => {
-                    if let Some(tx) = &detached_tx {
-                        let _ = tx.send((window_id, detached));
-                    }
-                }
                 msg => {
                     if let Some(event) = ui_event(msg) {
                         let _ = ui_tx.send(event);
@@ -456,12 +434,6 @@ fn ui_event(msg: ControlMessage) -> Option<ClientUiEvent> {
                 .collect();
             ClientUiEvent::AppIconsUpdated { entries }
         }
-        // What a list of the server's apps would show.
-        ControlMessage::AppState { .. }
-        | ControlMessage::AppWindow { .. }
-        | ControlMessage::SecretsStatus { .. }
-        | ControlMessage::ResourceUsage(_)
-        | ControlMessage::TraceStatus { .. } => return None,
         other => {
             info!(?other, "received control event from server");
             return None;
@@ -503,7 +475,6 @@ async fn serve_uni_stream(
         Ok(StreamHeader::Video { window_id, codec }) => {
             video::show_window_stream(recv_uni, window_id, codec, conn, viewer).await;
         }
-        Ok(StreamHeader::AudioPlayback) => play_stream(recv_uni).await,
         Ok(StreamHeader::AudioPlaybackApp {
             stream_id,
             app_name,

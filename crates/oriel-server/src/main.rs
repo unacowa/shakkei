@@ -25,6 +25,9 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+/// How long the server's end waits for the compositor to let go of the GPU and the apps.
+const COMPOSITOR_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// TTL for single-use tokens minted via `attach` / control socket.
 const ATTACH_TOKEN_TTL: Duration = Duration::from_secs(60);
 /// Exit status of `attach --reconnect` when no server runs any more.
@@ -57,8 +60,7 @@ struct Cli {
     #[arg(long)]
     no_xwayland: bool,
 
-    /// Permit `oriel-server trace` to attach immediately (disabled by default until allowed
-    /// from the Oriel client UI).
+    /// Permit `oriel-server trace` to attach, which is refused otherwise.
     #[arg(long)]
     allow_trace: bool,
 
@@ -143,11 +145,6 @@ enum ServerSubcommand {
         /// Override the live trace Unix socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
-
-        /// Buffer trailing lines in memory until the user clicks "Mark Issue", then flush them
-        /// with a 2-second post-mark tail and exit.
-        #[arg(long)]
-        until_mark: bool,
     },
     /// Show the settings in effect (from `~/.config/oriel/config.toml`) and any mistakes in
     /// them. Fails if there are any.
@@ -254,7 +251,6 @@ fn main() -> Result<()> {
         filter,
         duration,
         socket,
-        until_mark,
     }) = cli.subcommand
     {
         let sock_path = match socket {
@@ -263,12 +259,7 @@ fn main() -> Result<()> {
                 oriel_proto::live_trace::SERVER_TRACE_SOCKET_NAME,
             )?,
         };
-        return oriel_proto::live_trace::run_trace_client(
-            &sock_path,
-            Some(filter),
-            duration,
-            until_mark,
-        );
+        return oriel_proto::live_trace::run_trace_client(&sock_path, Some(filter), duration);
     }
     // A server started by hand, from a service or from cron gets the login-shell environment
     // here, before the runtime starts any threads (`attach` resolves it for its own daemon).
@@ -466,8 +457,13 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         }
     };
 
-    let (comp_handle, event_rx, comp_exited) =
-        compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
+    let (comp_handle, event_rx, mut comp_exited) =
+        compositor::start_compositor(compositor::Options {
+            command: cli.command,
+            xwayland: !cli.no_xwayland,
+            gpu: cli.gpu.mode(),
+            presence: oriel_proto::config::get().presence,
+        })?;
     info!(
         socket = ?comp_handle.socket_name,
         session_dir = %session_guard.runtime_dir().display(),
@@ -480,9 +476,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         &host_runtime_dir,
         wayland_socket,
     ));
-    // Keep the compositor channel alive across `wallet_mgr.shutdown()` below so any hosted
-    // secrets daemon can lock and flush its collections before the Wayland display closes.
-    let keep_compositor_alive = comp_handle.cmd_tx.clone();
+    let compositor_tx = comp_handle.cmd_tx.clone();
     // The initial command waits for this, so what it starts through D-Bus finds the session.
     let _ = comp_handle
         .cmd_tx
@@ -521,6 +515,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     // session cleanup below.
     let mut sighup = signal(SignalKind::hangup())?;
 
+    let mut compositor_runs = true;
     let server_res = tokio::select! {
         res = quic::run_server(
             endpoint,
@@ -528,7 +523,6 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             comp_handle,
             event_rx,
             xfer_mount.clone(),
-            Arc::clone(&wallet_mgr),
             session_guard.desktop(),
         ) => res,
         _ = sigterm.recv() => {
@@ -543,7 +537,8 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             info!("received SIGHUP; shutting down");
             Ok(())
         }
-        _ = comp_exited => {
+        _ = &mut comp_exited => {
+            compositor_runs = false;
             // Keeping the server up would leave `attach` handing out URIs for a session
             // that can show nothing; shut down so the next `attach` starts a fresh one.
             error!("headless compositor stopped; shutting down");
@@ -551,15 +546,27 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         }
     };
 
-    // Safe shutdown order: lock all collections -> stop hosted secrets daemon -> stop
-    // compositor -> tear down session runtime directory.
+    // The hosted secrets daemon first: it locks and flushes its collections, and is an app of
+    // the session itself.
     wallet_mgr.shutdown().await;
-    drop(keep_compositor_alive);
+    // Then the compositor, and with it the apps' display: the transfer filesystem, which they
+    // may be reading, goes after them, and no thread is left in the GPU driver when the
+    // process's exit handlers take that down. The connections and their encoders end with the
+    // runtime, after this returns; it waits for encodes that have begun.
+    if compositor_runs
+        && compositor_tx
+            .send(compositor::CompositorCommand::Stop)
+            .is_ok()
+        && tokio::time::timeout(COMPOSITOR_STOP_TIMEOUT, comp_exited)
+            .await
+            .is_err()
+    {
+        warn!("the compositor did not stop in time; exiting without it");
+    }
 
     if owns_control_sock.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&control_sock);
     }
-    // Unmounts the transfer filesystem after the session's apps are gone.
     drop(session_guard);
 
     server_res

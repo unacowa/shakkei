@@ -6,7 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent};
+use oriel_proto::config::PresenceMode;
+use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent, Options};
 use oriel_server::gpu::GpuMode;
 use tokio::sync::mpsc::UnboundedReceiver;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -108,8 +109,13 @@ fn names_and_close_requests_need_no_frame() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
-    let (compositor, mut events, _exited) =
-        start_compositor(Vec::new(), false, GpuMode::Disabled).unwrap();
+    let (compositor, mut events, exited) = start_compositor(Options {
+        command: Vec::new(),
+        xwayland: false,
+        gpu: GpuMode::Disabled,
+        presence: PresenceMode::Client,
+    })
+    .unwrap();
 
     let stream = UnixStream::connect(dir.join(&compositor.socket_name)).unwrap();
     let conn = Connection::from_socket(stream).unwrap();
@@ -181,6 +187,18 @@ fn names_and_close_requests_need_no_frame() {
     let close = CompositorCommand::CloseWindow { window_id: *id };
     compositor.cmd_tx.send(close).unwrap();
     dispatch_until(&mut queue, &mut app, |app| app.asked_to_close);
+
+    // Stopping ends the thread and takes the display from the app, while the process goes on.
+    compositor.cmd_tx.send(CompositorCommand::Stop).unwrap();
+    assert!(
+        exited.blocking_recv().is_err(),
+        "it ends by dropping its end"
+    );
+    assert!(queue.roundtrip(&mut app).is_err(), "the app has no display");
+    assert!(
+        compositor.cmd_tx.send(CompositorCommand::Stop).is_err(),
+        "nothing takes commands any more"
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

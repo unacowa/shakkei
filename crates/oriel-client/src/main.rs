@@ -57,8 +57,7 @@ struct Cli {
     #[arg(long)]
     max_scale: Option<String>,
 
-    /// Permit `oriel-client trace` to attach immediately (disabled by default until allowed
-    /// from the Oriel client UI).
+    /// Permit `oriel-client trace` to attach, which is refused otherwise.
     #[arg(long)]
     allow_trace: bool,
 
@@ -118,11 +117,6 @@ enum ClientSubcommand {
         /// Override the live trace Unix socket path.
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
-
-        /// Buffer trailing lines in memory until the user clicks "Mark Issue", then flush them
-        /// with a 2-second post-mark tail and exit.
-        #[arg(long)]
-        until_mark: bool,
     },
 }
 
@@ -133,7 +127,6 @@ fn main() -> Result<()> {
         filter,
         duration,
         socket,
-        until_mark,
     }) = cli.subcommand
     {
         let sock_path = match socket {
@@ -142,12 +135,7 @@ fn main() -> Result<()> {
                 oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
             )?,
         };
-        return oriel_proto::live_trace::run_trace_client(
-            &sock_path,
-            Some(filter),
-            duration,
-            until_mark,
-        );
+        return oriel_proto::live_trace::run_trace_client(&sock_path, Some(filter), duration);
     }
 
     let settings = config::load();
@@ -284,11 +272,7 @@ fn run_gui_session(
         let _ = ctrl_tx.send(message.clone());
     }
     if let Some(exec) = initial_exec {
-        let _ = ctrl_tx.send(ControlMessage::LaunchApp {
-            launch_id: 0,
-            name: None,
-            exec,
-        });
+        let _ = ctrl_tx.send(ControlMessage::LaunchApp { exec });
     }
 
     std::thread::Builder::new()
@@ -311,10 +295,8 @@ fn run_gui_session(
                     token,
                     enable_audio,
                     1.0,
-                    false,
                     ui_tx.clone(),
                     ctrl_rx,
-                    None,
                 )
                 .await
                 {

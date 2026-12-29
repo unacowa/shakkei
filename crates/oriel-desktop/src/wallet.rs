@@ -51,7 +51,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 static UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Current state pushed to connected clients via [`oriel_proto::ControlMessage::SecretsStatus`].
+/// Current state, as `oriel-server secrets` prints it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WalletSnapshot {
     pub state: SecretsServiceState,

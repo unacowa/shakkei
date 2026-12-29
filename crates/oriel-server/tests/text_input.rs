@@ -6,9 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use oriel_proto::config::PresenceMode;
 use oriel_proto::text_input::{Preedit, TextField, TextInputEdit};
 use oriel_server::compositor::{
-    start_compositor, CompositorCommand, CompositorEvent, CompositorHandle,
+    start_compositor, CompositorCommand, CompositorEvent, CompositorHandle, Options,
 };
 use oriel_server::gpu::GpuMode;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -164,8 +165,13 @@ fn an_app_gets_the_edits_for_the_field_it_is_in() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
-    let (compositor, events, _exited) =
-        start_compositor(Vec::new(), false, GpuMode::Disabled).unwrap();
+    let (compositor, events, _exited) = start_compositor(Options {
+        command: Vec::new(),
+        xwayland: false,
+        gpu: GpuMode::Disabled,
+        presence: PresenceMode::Client,
+    })
+    .unwrap();
     let stream = UnixStream::connect(dir.join(&compositor.socket_name)).unwrap();
     let conn = Connection::from_socket(stream).unwrap();
     let (globals, queue) = registry_queue_init::<App>(&conn).unwrap();

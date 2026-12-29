@@ -35,6 +35,20 @@ A part that cannot say in a line what it must not know is a module, not a crate.
 - **No layer for one implementation.** No trait, process or crate without a second user.
 - **No rules for single applications.**
 
+## Inside the server
+
+- `compositor.rs` has the state, `AppState`, and one file under `compositor/` for each role, which
+  has that role's part of the state (a struct), what Smithay asks of it, and what the client's
+  commands do to it. `handle_command` only says whose a command is. `AppState::new` starts
+  nothing: `run.rs` lets apps in and keeps time, and `tests.rs` does without it, with real apps
+  on a socket pair.
+- `quic/` lets clients in (`accept`, `credentials`, `pending`), gives the display to one of them
+  (`display`), and has that one's session: `session` is its loop, `bus` and `forward` are the
+  way out, `inbox` the way in. `messages` is what is the same on both sides.
+- `video/` sends the pictures of windows.
+- At the end the hosted password store goes first, then the compositor with the apps' display,
+  then what the session put on the user's computer, and the connections last.
+
 ## The way of a picture
 
 commit → read back or map → composite → newest per window → encode → QUIC → decode → pace →

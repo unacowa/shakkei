@@ -7,7 +7,6 @@
 //! registers the requested [`Targets`] filter, calls `tracing::callsite::rebuild_interest_cache()`,
 //! and streams matching events straight to the attached terminal without restarting the process.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -15,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,10 +27,7 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::Layer;
 
-static PROCESS_ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
-static PROCESS_ACTIVE_TX: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
 static PROCESS_TRACE_ALLOWED: AtomicBool = AtomicBool::new(false);
-static PROCESS_MARK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `true` when attaching live trace readers to this process is currently permitted.
 pub fn is_allowed() -> bool {
@@ -42,49 +38,6 @@ pub fn is_allowed() -> bool {
 /// one poll interval (`<= 200ms`) and returns callsite interest to `Interest::never()`.
 pub fn set_allowed(allowed: bool) {
     PROCESS_TRACE_ALLOWED.store(allowed, Ordering::Release);
-}
-
-/// Record a user-triggered issue marker across all active live trace streams on this process.
-/// Returns the new monotonic marker sequence number.
-pub fn mark_issue() -> u64 {
-    PROCESS_MARK_SEQ.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-fn process_active_sender() -> &'static tokio::sync::watch::Sender<bool> {
-    PROCESS_ACTIVE_TX.get_or_init(|| {
-        let (tx, _rx) =
-            tokio::sync::watch::channel(PROCESS_ACTIVE_CLIENTS.load(Ordering::Acquire) > 0);
-        tx
-    })
-}
-
-fn update_process_active(prev_len: usize, new_len: usize) {
-    if new_len > prev_len {
-        PROCESS_ACTIVE_CLIENTS.fetch_add(new_len - prev_len, Ordering::AcqRel);
-    } else if prev_len > new_len {
-        PROCESS_ACTIVE_CLIENTS.fetch_sub(prev_len - new_len, Ordering::AcqRel);
-    }
-    let active = PROCESS_ACTIVE_CLIENTS.load(Ordering::Acquire) > 0;
-    if let Some(tx) = PROCESS_ACTIVE_TX.get() {
-        tx.send_if_modified(|cur| {
-            if *cur == active {
-                false
-            } else {
-                *cur = active;
-                true
-            }
-        });
-    }
-}
-
-/// Returns `true` when at least one live trace reader is currently attached to this process.
-pub fn is_active() -> bool {
-    PROCESS_ACTIVE_CLIENTS.load(Ordering::Acquire) > 0
-}
-
-/// Subscribe to instant notifications when live trace readers attach or detach on this process.
-pub fn subscribe_active() -> tokio::sync::watch::Receiver<bool> {
-    process_active_sender().subscribe()
 }
 
 /// Socket filename in the host `XDG_RUNTIME_DIR` for `oriel-server trace`.
@@ -102,10 +55,6 @@ const CLIENT_QUEUE_CAPACITY: usize = 4096;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout waiting on the listener to wake up after `Drop` (self-connect wakes it immediately).
 const MAX_LINE_POLL: Duration = Duration::from_millis(200);
-/// Maximum trailing lines held in memory while waiting for a user-triggered mark (`--until-mark`).
-const MARK_RING_LINES: usize = 4096;
-/// Post-mark capture window streamed after the user clicks "Mark Issue" in `--until-mark` mode.
-const MARK_POST_TAIL: Duration = Duration::from_secs(2);
 
 /// One-line JSON request sent by `oriel-server trace` / `oriel-client trace`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,10 +65,6 @@ pub struct TraceRequest {
     /// Optional capture duration in seconds; streams until disconnect/Ctrl-C if omitted.
     #[serde(default)]
     pub duration_secs: Option<u64>,
-    /// Buffer the trailing lines in memory until the user triggers [`mark_issue`], flush them
-    /// along with a short post-mark tail, and then exit.
-    #[serde(default)]
-    pub until_mark: bool,
 }
 
 /// Resolve the default trace socket path in `XDG_RUNTIME_DIR`, falling back to `/run/user/<uid>`
@@ -179,16 +124,13 @@ impl LiveTraceState {
         let dropped = Arc::new(AtomicUsize::new(0));
         {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_len = clients.len();
             clients.push(TraceClient {
                 id,
                 targets,
                 tx,
                 dropped: Arc::clone(&dropped),
             });
-            let new_len = clients.len();
-            self.active_clients.store(new_len, Ordering::Release);
-            update_process_active(prev_len, new_len);
+            self.active_clients.store(clients.len(), Ordering::Release);
         }
         tracing::callsite::rebuild_interest_cache();
         (id, rx, dropped)
@@ -197,11 +139,8 @@ impl LiveTraceState {
     fn unregister(&self, id: u64) {
         {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_len = clients.len();
             clients.retain(|c| c.id != id);
-            let new_len = clients.len();
-            self.active_clients.store(new_len, Ordering::Release);
-            update_process_active(prev_len, new_len);
+            self.active_clients.store(clients.len(), Ordering::Release);
         }
         tracing::callsite::rebuild_interest_cache();
     }
@@ -237,11 +176,8 @@ impl LiveTraceState {
         }
         if !disconnected.is_empty() {
             let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_len = clients.len();
             clients.retain(|c| !disconnected.contains(&c.id));
-            let new_len = clients.len();
-            self.active_clients.store(new_len, Ordering::Release);
-            update_process_active(prev_len, new_len);
+            self.active_clients.store(clients.len(), Ordering::Release);
             drop(clients);
             tracing::callsite::rebuild_interest_cache();
         }
@@ -431,7 +367,7 @@ fn serve_client(
     if !is_allowed() {
         let _ = writeln!(
             writer,
-            "error: live tracing is disabled (enable \"Allow Live Tracing\" in the Oriel client or start with --allow-trace)"
+            "error: live tracing is disabled (start with --allow-trace)"
         );
         let _ = writer.flush();
         return Ok(());
@@ -455,28 +391,11 @@ fn serve_client(
     let deadline = req
         .duration_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
-    let mut last_mark = PROCESS_MARK_SEQ.load(Ordering::Acquire);
-    let mut post_mark_deadline: Option<Instant> = None;
-    let mut ring: VecDeque<String> = if req.until_mark {
-        VecDeque::with_capacity(MARK_RING_LINES.min(1024))
-    } else {
-        VecDeque::new()
-    };
-    let mut ring_dropped = 0usize;
     let (_guard, rx, dropped) = handle.subscribe(targets);
 
-    let header = if req.until_mark {
-        match req.duration_secs {
-            Some(secs) => format!(
-                "# armed trace (waiting for Mark Issue) filter={filter_str:?} max_duration={secs}s\n"
-            ),
-            None => format!("# armed trace (waiting for Mark Issue) filter={filter_str:?}\n"),
-        }
-    } else {
-        match req.duration_secs {
-            Some(secs) => format!("# attached trace filter={filter_str:?} duration={secs}s\n"),
-            None => format!("# attached trace filter={filter_str:?}\n"),
-        }
+    let header = match req.duration_secs {
+        Some(secs) => format!("# attached trace filter={filter_str:?} duration={secs}s\n"),
+        None => format!("# attached trace filter={filter_str:?}\n"),
     };
     writer.write_all(header.as_bytes())?;
     writer.flush()?;
@@ -490,41 +409,9 @@ fn serve_client(
             let _ = writer.flush();
             break;
         }
-        let cur_mark = PROCESS_MARK_SEQ.load(Ordering::Acquire);
-        if cur_mark != last_mark {
-            last_mark = cur_mark;
-            let mut ts = String::with_capacity(28);
-            format_utc_timestamp(SystemTime::now(), &mut ts);
-            if req.until_mark && post_mark_deadline.is_none() {
-                let lost = dropped.swap(0, Ordering::Relaxed) + ring_dropped;
-                if lost > 0 {
-                    writeln!(
-                        writer,
-                        "# warning: ring trimmed/dropped {lost} older trace lines"
-                    )?;
-                }
-                while let Some(buffered) = ring.pop_front() {
-                    writer.write_all(buffered.as_bytes())?;
-                }
-                writeln!(writer, "# MARK: user flagged issue at {ts}")?;
-                writer.flush()?;
-                post_mark_deadline = Some(Instant::now() + MARK_POST_TAIL);
-            } else {
-                writeln!(writer, "# MARK: user flagged issue at {ts}")?;
-                writer.flush()?;
-            }
-        }
-        let eff_deadline = match (deadline, post_mark_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let wait = match eff_deadline {
+        let wait = match deadline {
             Some(dl) => {
                 let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                    if req.until_mark && post_mark_deadline.is_none() {
-                        let _ = writeln!(writer, "# expired without mark");
-                        let _ = writer.flush();
-                    }
                     break;
                 };
                 rem.min(MAX_LINE_POLL)
@@ -533,25 +420,15 @@ fn serve_client(
         };
         match rx.recv_timeout(wait) {
             Ok(line) => {
-                if req.until_mark && post_mark_deadline.is_none() {
-                    let lost = dropped.swap(0, Ordering::Relaxed);
-                    ring_dropped = ring_dropped.saturating_add(lost);
-                    if ring.len() >= MARK_RING_LINES {
-                        ring.pop_front();
-                        ring_dropped = ring_dropped.saturating_add(1);
-                    }
-                    ring.push_back(line);
-                } else {
-                    let lost = dropped.swap(0, Ordering::Relaxed);
-                    if lost > 0 {
-                        writeln!(
-                            writer,
-                            "# warning: dropped {lost} trace lines (reader too slow)"
-                        )?;
-                    }
-                    writer.write_all(line.as_bytes())?;
-                    writer.flush()?;
+                let lost = dropped.swap(0, Ordering::Relaxed);
+                if lost > 0 {
+                    writeln!(
+                        writer,
+                        "# warning: dropped {lost} trace lines (reader too slow)"
+                    )?;
                 }
+                writer.write_all(line.as_bytes())?;
+                writer.flush()?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -565,7 +442,6 @@ pub fn run_trace_client(
     sock_path: &Path,
     filter: Option<String>,
     duration_secs: Option<u64>,
-    until_mark: bool,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(sock_path).with_context(|| {
         format!(
@@ -576,7 +452,6 @@ pub fn run_trace_client(
     let req = TraceRequest {
         filter,
         duration_secs,
-        until_mark,
     };
     let mut json = serde_json::to_string(&req)?;
     json.push('\n');
@@ -741,10 +616,7 @@ mod tests {
             tracing::debug!(value = 1, "dormant");
 
             let targets = Targets::from_str("oriel_proto::live_trace=debug").unwrap();
-            let mut active_rx = subscribe_active();
             let (guard, rx, _dropped) = handle.subscribe(targets);
-            assert!(is_active());
-            assert!(*active_rx.borrow_and_update());
             tracing::debug!(value = 42, "attached probe");
             let line = rx.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(line.contains("DEBUG"), "got: {line}");
@@ -760,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn live_trace_server_gates_permission_and_supports_until_mark() {
+    fn live_trace_server_gates_permission() {
         static TEST_LOCK: Mutex<()> = Mutex::new(());
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_allowed(false);
@@ -781,7 +653,6 @@ mod tests {
             let req = serde_json::to_string(&TraceRequest {
                 filter: Some("oriel_proto::live_trace=debug".into()),
                 duration_secs: Some(2),
-                until_mark: false,
             })
             .unwrap();
             writeln!(client, "{req}").unwrap();
@@ -802,7 +673,6 @@ mod tests {
             let req = serde_json::to_string(&TraceRequest {
                 filter: Some("oriel_proto::live_trace=debug".into()),
                 duration_secs: Some(2),
-                until_mark: false,
             })
             .unwrap();
             writeln!(client, "{req}").unwrap();
@@ -818,39 +688,8 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("socket event"), "got: {line}");
             assert!(line.contains("window_id=7"), "got: {line}");
-        }
 
-        // `--until-mark`: buffers trailing events and flushes on `mark_issue()`.
-        {
-            let mut client = UnixStream::connect(&sock).unwrap();
-            let req = serde_json::to_string(&TraceRequest {
-                filter: Some("oriel_proto::live_trace=debug".into()),
-                duration_secs: Some(5),
-                until_mark: true,
-            })
-            .unwrap();
-            writeln!(client, "{req}").unwrap();
-            client.flush().unwrap();
-
-            let mut reader = BufReader::new(client);
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            assert!(header.starts_with("# armed trace"), "got: {header}");
-
-            tracing::debug!(seq = 1, "before mark");
-            std::thread::sleep(Duration::from_millis(50));
-            mark_issue();
-
-            let mut buf = String::new();
-            reader.read_line(&mut buf).unwrap();
-            assert!(buf.contains("before mark"), "got: {buf}");
-            let mut mark_line = String::new();
-            reader.read_line(&mut mark_line).unwrap();
-            assert!(
-                mark_line.starts_with("# MARK: user flagged issue"),
-                "got: {mark_line}"
-            );
-            // Revoking permission detaches promptly without waiting for the 2s post-mark tail.
+            // Revoking permission detaches at once.
             set_allowed(false);
             let mut tail = String::new();
             reader.read_line(&mut tail).unwrap();
