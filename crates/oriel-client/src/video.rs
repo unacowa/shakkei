@@ -249,12 +249,21 @@ impl VideoFramePacer {
     }
 }
 
+/// A task that ends with its owner, also when that is itself aborted.
+struct OwnedTask(JoinHandle<()>);
+
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Hands the frames of one window to the UI, each at its time, from a task of its own: waiting
 /// never delays receiving and decoding the next frame.
 struct Presenter {
     window_id: WindowId,
     waiting: Arc<(Mutex<VecDeque<(Instant, Frame)>>, Notify)>,
-    task: JoinHandle<()>,
+    _task: OwnedTask,
 }
 
 impl Presenter {
@@ -297,7 +306,7 @@ impl Presenter {
         Self {
             window_id,
             waiting,
-            task,
+            _task: OwnedTask(task),
         }
     }
 
@@ -327,7 +336,7 @@ fn spawn_receiver(
     mut stream: quinn::RecvStream,
     window_id: WindowId,
     server_tx: mpsc::UnboundedSender<ControlMessage>,
-) -> (mpsc::Receiver<(VideoFrameHeader, Vec<u8>)>, JoinHandle<()>) {
+) -> (mpsc::Receiver<(VideoFrameHeader, Vec<u8>)>, OwnedTask) {
     let (received_tx, received_rx) = mpsc::channel(1);
     let epoch = *RECEIVE_EPOCH;
     let task = tokio::spawn(async move {
@@ -353,7 +362,7 @@ fn spawn_receiver(
             }
         }
     });
-    (received_rx, task)
+    (received_rx, OwnedTask(task))
 }
 
 /// Show a window's video from `stream` until it ends or has to start over on a new one.
@@ -371,7 +380,7 @@ pub(crate) async fn show_window_stream(
     let presenter = Presenter::new(window_id, viewer.ui_tx.clone());
     let mut decoder = Some(WindowVideoDecoder::new(codec));
     let mut pacer = VideoFramePacer::default();
-    let (mut received_rx, receiver) = spawn_receiver(stream, window_id, viewer.server_tx.clone());
+    let (mut received_rx, _receiver) = spawn_receiver(stream, window_id, viewer.server_tx.clone());
     let mut release_frames_at: Option<tokio::time::Instant> = None;
     loop {
         let received = match release_frames_at {
@@ -446,8 +455,6 @@ pub(crate) async fn show_window_stream(
             }
         }
     }
-    receiver.abort();
-    presenter.task.abort();
 }
 
 /// The pictures of popups, which come over the control stream and are shown at once.
@@ -625,5 +632,22 @@ mod tests {
         }
         assert_eq!(waits[1], Duration::from_millis(14));
         assert!(waits[4..].iter().all(|w| w.is_zero()), "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn a_presenter_ends_with_its_stream() {
+        let (ui_tx, _ui_rx) = crate::window::create_ui_channel();
+        let presenter = Presenter::new(7, ui_tx);
+        let waiting = Arc::downgrade(&presenter.waiting);
+        // Lets the task start and wait for a frame.
+        tokio::task::yield_now().await;
+        drop(presenter);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while waiting.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task still waits for frames");
     }
 }
