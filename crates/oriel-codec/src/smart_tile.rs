@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
-use crate::h264;
+use crate::{h264, pool};
 
 #[path = "smart_tile_simd.rs"]
 pub mod simd;
@@ -309,7 +309,7 @@ fn compress_packet_adaptive(raw: &[u8], used_lossy: bool) -> Vec<u8> {
 #[cfg(feature = "gpu-encoder")]
 fn compress_packet_parallel(raw: &[u8], used_lossy: bool) -> Vec<u8> {
     const MIN_PIECE: usize = 48 * 1024;
-    let pieces = (raw.len() / MIN_PIECE).min(rans::codec_pool_threads().min(8));
+    let pieces = (raw.len() / MIN_PIECE).min(pool::codec_pool_threads().min(8));
     if pieces < 2 {
         return compress_packet_adaptive(raw, used_lossy);
     }
@@ -325,7 +325,7 @@ fn compress_packet_parallel(raw: &[u8], used_lossy: bool) -> Vec<u8> {
             }
         })
         .collect();
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
     rans::assemble_chunked_packet(raw.len(), &chunks)
 }
 
@@ -6063,7 +6063,7 @@ impl PendingTiles {
                 }
             })
             .collect();
-        rans::par_run_scoped(jobs);
+        pool::par_run_scoped(jobs);
         self.tiles.clear();
         self.later.clear();
         result.into_inner().unwrap()
@@ -6128,7 +6128,7 @@ pub fn copy_frame(dst: &mut [u8], src: &[u8]) {
         .zip(src.chunks(part))
         .map(|(d, s)| move || d.copy_from_slice(s))
         .collect();
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 }
 
 /// Copy an image whose rows are `src_pitch` bytes apart to one with rows `dst_pitch` apart, on
@@ -6149,7 +6149,7 @@ pub fn copy_rows(dst: &mut [u8], dst_pitch: usize, src: &[u8], src_pitch: usize)
             }
         })
         .collect();
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 }
 
 /// A framebuffer of `len` bytes that nobody else uses. Its contents are arbitrary.
@@ -8655,7 +8655,7 @@ impl SmartTileEncoder {
                         out_buf[1] |= FLAG_PREV_REF;
                     }
                     let hdr_bytes = out_buf.as_slice();
-                    let num_workers = rans::codec_pool_threads().clamp(2, 6);
+                    let num_workers = pool::codec_pool_threads().clamp(2, 6);
                     // Split evenly across distinct tile rows present in `dirty_tiles` so every
                     // band is balanced and maps to a disjoint full-width pixel row band.
                     let mut row_ranges: Vec<(usize, usize, u16)> = Vec::new();
@@ -8668,7 +8668,7 @@ impl SmartTileEncoder {
                         }
                         row_ranges.push((r_start, ri, cur_ty as u16));
                     }
-                    let split = rans::split_balanced(row_ranges.len(), num_workers);
+                    let split = pool::split_balanced(row_ranges.len(), num_workers);
                     let mut bands: Vec<(usize, usize, u16, u16)> = Vec::with_capacity(split.len());
                     for (r0, r1) in split {
                         let s_idx = row_ranges[r0].0;
@@ -8851,7 +8851,7 @@ impl SmartTileEncoder {
                                 }
                             })
                             .collect();
-                        rans::par_run_scoped(jobs);
+                        pool::par_run_scoped(jobs);
                         let mut total_raw = 0usize;
                         let mut chunks = Vec::with_capacity(bands.len());
                         for slot in result_slots {
@@ -10601,7 +10601,7 @@ fn pack_vram_rows(
         .map(|(t, _)| t.1);
     if dirty.len() < MIN_TILES
         || settled.iter().any(|t| Some(t.1) == last_color_row)
-        || rans::codec_pool_threads() < 2
+        || pool::codec_pool_threads() < 2
         || !dirty
             .windows(2)
             .all(|w| (w[0].1, w[0].0) < (w[1].1, w[1].0))
@@ -10672,7 +10672,7 @@ fn pack_vram_rows(
             debug_assert_eq!(unused_cache.num_slots, 0);
         }));
     }
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 
     for ((row, base), slot) in rows.into_iter().zip(slots) {
         let packed = slot.into_inner().unwrap().unwrap();
@@ -15812,7 +15812,7 @@ impl SmartTileDecoder {
                 }
             })
             .collect();
-        rans::par_run_scoped(jobs);
+        pool::par_run_scoped(jobs);
 
         let mut damage = Vec::new();
         for tidx in (0..max_tiles).filter(|&i| is_listed(i)) {
@@ -15970,7 +15970,7 @@ impl SmartTileDecoder {
                     }
                 })
                 .collect();
-            rans::par_run_scoped(jobs);
+            pool::par_run_scoped(jobs);
             for slot in res_slots {
                 slot.into_inner().unwrap().unwrap()?;
             }
@@ -16318,7 +16318,7 @@ impl SmartTileDecoder {
                     }
                 })
                 .collect();
-            rans::par_run_scoped(jobs);
+            pool::par_run_scoped(jobs);
 
             for slot in result_slots {
                 for (tidx, new_video_scale, tile_lmv, dmg_rect) in
@@ -16396,7 +16396,7 @@ impl SmartTileDecoder {
                     }
                 })
                 .collect();
-            rans::par_run_scoped(jobs);
+            pool::par_run_scoped(jobs);
             for slot in res_slots {
                 slot.into_inner().unwrap().unwrap()?;
             }
@@ -19132,7 +19132,7 @@ fn smooth_scaled_chroma_video_tiles(
     }
     let active_scaled = tile_video_scale.iter().filter(|&&s| s >= 2).count();
     let num_workers = if active_scaled >= 48 && rows >= 4 {
-        rans::codec_pool_threads().clamp(1, 6)
+        pool::codec_pool_threads().clamp(1, 6)
     } else {
         1
     };
@@ -19141,7 +19141,7 @@ fn smooth_scaled_chroma_video_tiles(
         return;
     }
     let stride = w * 4;
-    let ranges = rans::split_balanced(rows, num_workers);
+    let ranges = pool::split_balanced(rows, num_workers);
     let mut rem: &mut [u8] = disp;
     let mut jobs = Vec::with_capacity(ranges.len());
     for (ty_start, ty_end) in ranges {
@@ -19164,7 +19164,7 @@ fn smooth_scaled_chroma_video_tiles(
             );
         });
     }
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19284,7 +19284,7 @@ fn deblock_cross_tile_video_seams(
     let q_term = (95i32 - quality as i32).max(0) / 2;
     let active_tiles = tile_video_scale.iter().filter(|&&s| s > 0).count();
     let num_workers = if active_tiles >= 64 && rows >= 6 {
-        rans::codec_pool_threads().clamp(1, 6)
+        pool::codec_pool_threads().clamp(1, 6)
     } else {
         1
     };
@@ -19293,7 +19293,7 @@ fn deblock_cross_tile_video_seams(
         return;
     }
     let stride = w * 4;
-    let ranges = rans::split_balanced(rows, num_workers);
+    let ranges = pool::split_balanced(rows, num_workers);
     let mut cross_seams = Vec::with_capacity(ranges.len());
     let mut rem: &mut [u8] = bgra;
     let mut jobs = Vec::with_capacity(ranges.len());
@@ -19320,7 +19320,7 @@ fn deblock_cross_tile_video_seams(
             );
         });
     }
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
     for ty in cross_seams {
         deblock_horizontal_seam_row(bgra, w, h, cols, ty, 0, tile_video_scale, q_term);
     }
@@ -19563,7 +19563,7 @@ fn apply_obmc_video_seams(
     }
     let active_tiles = tile_video_scale.iter().filter(|&&s| s > 0).count();
     let num_workers = if active_tiles >= 48 && rows >= 4 {
-        rans::codec_pool_threads().clamp(1, 6)
+        pool::codec_pool_threads().clamp(1, 6)
     } else {
         1
     };
@@ -19583,7 +19583,7 @@ fn apply_obmc_video_seams(
         return;
     }
     let stride = w * 4;
-    let ranges = rans::split_balanced(rows, num_workers);
+    let ranges = pool::split_balanced(rows, num_workers);
     let mut cross_seams = Vec::with_capacity(ranges.len());
     let mut rem: &mut [u8] = bgra;
     let mut jobs = Vec::with_capacity(ranges.len());
@@ -19611,7 +19611,7 @@ fn apply_obmc_video_seams(
             );
         });
     }
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
     // Cross-band horizontal seams (3-5 seams total, runs serially on main thread with zero overlap).
     for ty in cross_seams {
         apply_obmc_horizontal_seam_row(
@@ -20145,7 +20145,7 @@ fn apply_cdef_video_tiles(
     let damping = 5i32;
     let active_tiles = tile_video_scale.iter().filter(|&&s| s > 0).count();
     let num_workers = if active_tiles >= 48 && rows >= 4 {
-        rans::codec_pool_threads().clamp(1, 6)
+        pool::codec_pool_threads().clamp(1, 6)
     } else {
         1
     };
@@ -20165,7 +20165,7 @@ fn apply_cdef_video_tiles(
         return;
     }
     let stride = w * 4;
-    let ranges = rans::split_balanced(rows, num_workers);
+    let ranges = pool::split_balanced(rows, num_workers);
     let mut rem: &mut [u8] = bgra;
     let mut jobs = Vec::with_capacity(ranges.len());
     for (ty_start, ty_end) in ranges {
@@ -20189,7 +20189,7 @@ fn apply_cdef_video_tiles(
             );
         });
     }
-    rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 }
 
 #[cfg(test)]

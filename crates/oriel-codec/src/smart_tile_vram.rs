@@ -18,6 +18,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::gpu::SmartTileGpuEngine;
 use super::TILE_SIZE;
+use crate::pool;
 
 pub const SCAN_FLAG_DIRTY: u32 = 1 << 0;
 pub const SCAN_FLAG_OPAQUE: u32 = 1 << 1;
@@ -5056,7 +5057,7 @@ impl VramWindowState {
                 .iter()
                 .zip(mapped.slice(..).into_chunks::<16384>().0)
                 .collect();
-            let per_job = tiles.len().div_ceil(super::rans::codec_pool_threads());
+            let per_job = tiles.len().div_ceil(pool::codec_pool_threads());
             let mut jobs = Vec::new();
             while !tiles.is_empty() {
                 let part = tiles.split_off(tiles.len().saturating_sub(per_job));
@@ -5069,7 +5070,7 @@ impl VramWindowState {
                     }
                 });
             }
-            super::rans::par_run_scoped(jobs);
+            pool::par_run_scoped(jobs);
         }
         upload_buf.unmap();
         if shared {
@@ -5375,7 +5376,7 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)>
                 .collect();
         });
     }
-    super::rans::par_run_scoped(jobs);
+    pool::par_run_scoped(jobs);
 
     let mut combined_mask = 0u8;
     let mut candidate_masks = [0u8; 5];

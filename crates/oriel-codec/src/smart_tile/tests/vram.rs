@@ -120,7 +120,7 @@ fn vram_rows_packed_in_parallel_match_serial_packing_byte_for_byte() {
         eprintln!("Skipping parallel packing test: no wgpu adapter available");
         return;
     };
-    if rans::codec_pool_threads() < 2 {
+    if pool::codec_pool_threads() < 2 {
         eprintln!("Skipping parallel packing test: single-threaded codec pool");
         return;
     }

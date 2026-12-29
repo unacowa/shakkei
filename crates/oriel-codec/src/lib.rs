@@ -5,4 +5,5 @@
 //! live here and share their arithmetic.
 
 mod h264;
+mod pool;
 pub mod smart_tile;
