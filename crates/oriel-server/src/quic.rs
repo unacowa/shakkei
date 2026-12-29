@@ -18,7 +18,7 @@ use oriel_proto::{
     write_stream_header, AudioPacketHeader, BidiStreamHeader, ClientRole, ControlMessage,
     FrameRect, LaunchState, PeerProtocol, PortRange, StreamHeader, VideoCodec, VideoFrameHeader,
     WindowId, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
-    MAX_AUTH_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, PROTOCOL_VERSION, PTY_LAUNCH_ID_BASE,
+    MAX_AUTH_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -701,7 +701,6 @@ struct Shared {
     auth_limits: AuthLimits,
     cmd_tx: calloop::channel::Sender<CompositorCommand>,
     events: Arc<EventBus>,
-    pty_mgr: Arc<crate::pty::PtyManager>,
     display: Arc<Mutex<DisplaySlot>>,
     /// Files this server offered on the clipboard, served to the display client.
     xfer_owner: Arc<XferOwner>,
@@ -757,21 +756,9 @@ pub async fn run_server_with_limits(
 
     let event_bus = EventBus::new(256);
     let bus_for_drain = Arc::clone(&event_bus);
-    let (pty_event_tx, mut pty_event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
     tokio::spawn(async move {
-        let mut comp_open = true;
-        let mut pty_open = true;
-        while comp_open || pty_open {
-            tokio::select! {
-                ev = event_rx.recv(), if comp_open => match ev {
-                    Some(ev) => bus_for_drain.publish(ev),
-                    None => comp_open = false,
-                },
-                ev = pty_event_rx.recv(), if pty_open => match ev {
-                    Some(ev) => bus_for_drain.publish(ev),
-                    None => pty_open = false,
-                },
-            }
+        while let Some(ev) = event_rx.recv().await {
+            bus_for_drain.publish(ev);
         }
     });
 
@@ -780,7 +767,6 @@ pub async fn run_server_with_limits(
         pending_auth: Arc::default(),
         auth_limits,
         cmd_tx: comp_handle.cmd_tx.clone(),
-        pty_mgr: crate::pty::PtyManager::new(pty_event_tx),
         events: event_bus,
         display: Arc::new(Mutex::new(DisplaySlot::default())),
         xfer_owner: Arc::new(XferOwner::new()),
@@ -820,10 +806,8 @@ struct Authenticated {
     conn: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    remote: SocketAddr,
     /// Forgets the connection's cancelled and paused files when it goes.
     _forget_transfers: oriel_proto::transfers::ConnectionGuard,
-    role: ClientRole,
     supported_codecs: Vec<VideoCodec>,
     enable_audio_bridge: bool,
     initial_scale: f64,
@@ -850,9 +834,7 @@ async fn handle_connection(
         conn,
         mut send,
         recv,
-        remote,
         _forget_transfers,
-        role,
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
@@ -887,36 +869,25 @@ async fn handle_connection(
     .await?;
 
     let transfer_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
-    let pty_streams = spawn_bidi_stream_acceptor(
+    let bidi_streams = spawn_bidi_stream_acceptor(
         conn.clone(),
-        Arc::clone(&shared.pty_mgr),
         Arc::clone(&shared.xfer_owner),
         shared.cmd_tx.clone(),
         Arc::clone(&transfer_limiter),
     );
-    let res = match role {
-        ClientRole::PtyOnly => {
-            info!(%remote, "PTY-only client authenticated");
-            // The control stream stays open (and unused) for the connection's lifetime.
-            conn.closed().await;
-            Ok(())
-        }
-        ClientRole::Display => {
-            run_display_session(
-                &conn,
-                send,
-                recv,
-                &shared,
-                selected_codec,
-                enable_audio_bridge,
-                initial_scale,
-                start_detached,
-                transfer_limiter,
-            )
-            .await
-        }
-    };
-    pty_streams.abort();
+    let res = run_display_session(
+        &conn,
+        send,
+        recv,
+        &shared,
+        selected_codec,
+        enable_audio_bridge,
+        initial_scale,
+        start_detached,
+        transfer_limiter,
+    )
+    .await;
+    bidi_streams.abort();
     res
 }
 
@@ -982,18 +953,17 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
     .map_err(timed_out)??
     .context("control stream closed before AuthRequest")?;
 
-    let (token, role, supported_codecs, enable_audio_bridge, initial_scale, start_detached) =
+    let (token, supported_codecs, enable_audio_bridge, initial_scale, start_detached) =
         match auth_msg {
             ControlMessage::AuthRequest {
                 token,
-                role,
+                role: ClientRole::Display,
                 supported_codecs,
                 enable_audio_bridge,
                 initial_scale,
                 start_detached,
             } => (
                 token,
-                role,
                 supported_codecs,
                 enable_audio_bridge,
                 initial_scale,
@@ -1026,9 +996,7 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
         conn,
         send,
         recv,
-        remote,
         _forget_transfers: forget_transfers,
-        role,
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
@@ -1065,18 +1033,15 @@ async fn reject_auth(send: &mut quinn::SendStream, reason: String) -> Result<()>
     Ok(())
 }
 
-/// Accept secondary bidirectional QUIC streams on `conn`: persistent remote PTYs and
-/// reads of files this server offered on the clipboard.
+/// Accept secondary bidirectional QUIC streams on `conn`: reads of files this server offered on the clipboard.
 fn spawn_bidi_stream_acceptor(
     conn: quinn::Connection,
-    pty_mgr: Arc<crate::pty::PtyManager>,
     xfer_owner: Arc<XferOwner>,
     cmd_tx: calloop::channel::Sender<CompositorCommand>,
     transfer_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut send_bi, mut recv_bi)) = conn.accept_bi().await {
-            let pty = Arc::clone(&pty_mgr);
             let xfer_owner = Arc::clone(&xfer_owner);
             let transfer_limiter = Arc::clone(&transfer_limiter);
             let cmd_tx = cmd_tx.clone();
@@ -1114,28 +1079,7 @@ fn spawn_bidi_stream_acceptor(
                         )
                         .await;
                     }
-                    Ok(BidiStreamHeader::Pty {
-                        pty_id,
-                        resume_offset,
-                        cols,
-                        rows,
-                        command,
-                    }) => {
-                        if let Err(err) = pty
-                            .handle_pty_stream(
-                                send_bi,
-                                recv_bi,
-                                pty_id,
-                                resume_offset,
-                                cols,
-                                rows,
-                                command,
-                            )
-                            .await
-                        {
-                            warn!(error = %err, "PTY stream error");
-                        }
-                    }
+                    Ok(BidiStreamHeader::Reserved) => warn!("unknown kind of stream"),
                     Err(err) => warn!(error = %err, "failed to read BidiStreamHeader"),
                 }
             });
@@ -1520,7 +1464,6 @@ async fn run_display_session(
         "display client authenticated; starting compositor/media loop"
     );
     let cmd_tx = shared.cmd_tx.clone();
-    let pty_mgr = &shared.pty_mgr;
     // Subscribe only now: everything before this point is covered by the initial snapshot.
     let mut ev_rx = shared.events.subscribe();
     let _ = cmd_tx.send(CompositorCommand::SetDisplayScale {
@@ -1537,7 +1480,7 @@ async fn run_display_session(
     };
 
     // Serialize and coalesce each client-synced desktop setting onto its own worker so
-    // bursts cannot spawn unbounded blocking tasks or race on isolated portal config files.
+    // bursts cannot spawn unbounded blocking tasks or apply out of order.
     let color_scheme_tx = spawn_latest_applier(crate::session::apply_color_scheme);
     let button_layout_tx = spawn_latest_applier(|layout: Option<String>| {
         crate::session::apply_button_layout(layout.as_deref())
@@ -1603,50 +1546,6 @@ async fn run_display_session(
     };
     let (limits_tx, limits_rx) = watch::channel(oriel_proto::StreamLimits::default());
     let streaming_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
-    let resource_task = {
-        let out_tx = out_tx.clone();
-        tokio::spawn(async move {
-            let mut sampler = Some(oriel_proto::resources::ResourceSampler::new());
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let mut s = sampler.take().unwrap();
-                let Ok((s, usage)) = tokio::task::spawn_blocking(move || {
-                    let u = s.sample();
-                    (s, u)
-                })
-                .await
-                else {
-                    break;
-                };
-                sampler = Some(s);
-                if out_tx.send(ControlMessage::ResourceUsage(usage)).is_err() {
-                    break;
-                }
-            }
-        })
-    };
-    let trace_status_task = {
-        let out_tx = out_tx.clone();
-        let mut trace_rx = oriel_proto::live_trace::subscribe_active();
-        tokio::spawn(async move {
-            let initial = *trace_rx.borrow_and_update();
-            if initial
-                && out_tx
-                    .send(ControlMessage::TraceStatus { active: true })
-                    .is_err()
-            {
-                return;
-            }
-            while trace_rx.changed().await.is_ok() {
-                let active = *trace_rx.borrow_and_update();
-                if out_tx.send(ControlMessage::TraceStatus { active }).is_err() {
-                    break;
-                }
-            }
-        })
-    };
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1699,15 +1598,10 @@ async fn run_display_session(
                         let Some(pending) = pending_snapshot.take() else {
                             continue;
                         };
-                        let mut events = pending
+                        let events = pending
                             .reply
                             .await
                             .context("compositor dropped a snapshot request")?;
-                        // PTY events reach the stream directly rather than through the
-                        // compositor, so their snapshot is taken now: any PTY event still
-                        // queued behind the marker is newer than the compositor snapshot
-                        // and is applied after this one.
-                        events.extend(pty_mgr.state_events());
                         fwd.apply_snapshot(&mut send, events).await?;
                     }
                     // A one-off request, not session state: no snapshot carries it.
@@ -1917,11 +1811,7 @@ async fn run_display_session(
                         oriel_proto::transfers::set_paused_file(conn.stable_id(), &file, paused);
                     }
                     Some(ControlMessage::TerminateApp { launch_id, force }) => {
-                        if (launch_id & PTY_LAUNCH_ID_BASE) != 0 {
-                            pty_mgr.terminate(launch_id & !PTY_LAUNCH_ID_BASE, force);
-                        } else {
-                            let _ = cmd_tx.send(CompositorCommand::TerminateApp { launch_id, force });
-                        }
+                        let _ = cmd_tx.send(CompositorCommand::TerminateApp { launch_id, force });
                     }
                     Some(ControlMessage::ColorScheme { scheme }) => {
                         let _ = color_scheme_tx.send(Some(scheme));
@@ -1982,9 +1872,6 @@ async fn run_display_session(
                     Some(ControlMessage::ResendWindow { window_id }) => {
                         fwd.resend_window(&mut send, &cmd_tx, window_id).await?;
                     }
-                    Some(ControlMessage::DetachPty { pty_id }) => {
-                        pty_mgr.detach(pty_id);
-                    }
                     Some(other) => {
                         info!(?other, "received control message");
                     }
@@ -1999,8 +1886,6 @@ async fn run_display_session(
 
     // Stop sending notifications here first: ones posted from now on wait for the next client.
     wallet_status_task.abort();
-    resource_task.abort();
-    trace_status_task.abort();
     if client_enabled_tracing {
         oriel_proto::live_trace::set_allowed(false);
     }
@@ -2201,7 +2086,7 @@ struct EventForwarder {
     detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
     /// When `true`, all existing toplevels in the initial snapshot are marked detached.
     detach_initial_snapshot: bool,
-    /// Programs (launched apps, window entries, PTYs) the client shows as live, by launch id.
+    /// Programs (launched apps, window entries) the client shows as live, by launch id.
     live_programs: HashMap<u64, String>,
     /// Clipboard changes, applied in order by [`spawn_clipboard_worker`].
     clipboard_tx: mpsc::UnboundedSender<CompositorEvent>,

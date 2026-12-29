@@ -1,10 +1,10 @@
-//! `org.freedesktop.Notifications` on the isolated session bus, forwarded to the client.
+//! `org.freedesktop.Notifications` on the session bus, forwarded to the client.
 //!
 //! Remote apps post desktop notifications here; the display client shows them with its
 //! own desktop's notification service and reports back when one closes or the user picks
 //! one of its actions, which we pass on to the app as the spec's signals.
 //!
-//! Every call answers at once. Without a notification service, the private bus would
+//! Every call answers at once. Without a notification service, the bus would
 //! D-Bus-activate the host's, which may never come up there (Plasma's waits for
 //! plasmashell), and apps that notify synchronously (Electron's libnotify calls run on its
 //! UI thread) would freeze for the D-Bus timeout on each notification.
@@ -602,14 +602,14 @@ fn connection_pid(conn: &zbus::blocking::Connection, sender: &str) -> Option<u32
         .ok()
 }
 
-/// Claim `org.freedesktop.Notifications` on the isolated session bus. Must run before
+/// Claim `org.freedesktop.Notifications` on the session bus. Must run before
 /// apps start, or one could D-Bus-activate the host's notification service first.
 pub fn start(dbus_address: &str) -> Result<()> {
     if CONNECTION.get().is_some() {
         return Ok(());
     }
     let conn = zbus::blocking::connection::Builder::address(dbus_address)
-        .context("invalid isolated D-Bus address")?
+        .context("invalid D-Bus address")?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, NotificationServer)?
         .build()
@@ -632,7 +632,7 @@ pub fn start(dbus_address: &str) -> Result<()> {
         .name("notify-worker".into())
         .spawn(move || run_notify_worker(worker_conn, job_rx))
         .context("failed to spawn the notification worker thread")?;
-    info!(bus_name = BUS_NAME, "isolated notification service started");
+    info!(bus_name = BUS_NAME, "notification service started");
     Ok(())
 }
 

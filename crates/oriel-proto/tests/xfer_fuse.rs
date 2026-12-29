@@ -661,7 +661,7 @@ async fn paused_transfers_hold_reads_and_stop_the_sender() {
     drop(mount);
 }
 
-/// The owner cancels a transfer that its peer holds paused (what the launcher does for an
+/// The owner cancels a transfer that its peer holds paused (as for an
 /// outgoing transfer): once the peer resumes, its waiting read fails instead of hanging,
 /// and reopening the file fails too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

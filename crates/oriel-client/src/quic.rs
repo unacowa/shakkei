@@ -1,8 +1,6 @@
 //! QUIC client transport with SHA-256 certificate fingerprint pinning.
 
-use std::fs::{self, Permissions};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -15,8 +13,8 @@ use oriel_proto::{
     is_valid_accent_color, is_valid_button_layout, read_audio_packet, read_control_message,
     read_stream_header, read_video_frame_timed, write_audio_packet, write_control_message,
     write_protocol_preamble, write_stream_header, AudioPacketHeader, ClientRole, ControlMessage,
-    LaunchState, RemoteAppEntry, StreamHeader, VideoCodec, WindowId, AUTH_REASON_TAKEN,
-    CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
+    StreamHeader, VideoCodec, WindowId, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH,
+    CLOSE_CODE_SUPERSEDED,
 };
 use quinn::{ClientConfig, ConnectionError, Endpoint, TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -222,13 +220,11 @@ pub async fn connect_raw(
 }
 
 /// Establish a pinned QUIC connection and perform the `AuthRequest`/`AuthResponse` handshake.
-/// A [`ClientRole::Display`] connection takes over the server's session from any other
-/// display client; a [`ClientRole::PtyOnly`] one coexists with it.
+/// It takes over the server's session from any other client.
 pub async fn connect_and_auth(
     server_addr: SocketAddr,
     fingerprint_sha256: String,
     token: String,
-    role: ClientRole,
     enable_audio_bridge: bool,
     initial_scale: f64,
     start_detached: bool,
@@ -246,7 +242,7 @@ pub async fn connect_and_auth(
         &mut send,
         &ControlMessage::AuthRequest {
             token,
-            role,
+            role: ClientRole::Display,
             supported_codecs: vec![VideoCodec::SmartTile, VideoCodec::Lz4Delta],
             enable_audio_bridge,
             initial_scale,
@@ -311,130 +307,6 @@ fn auth_read_error(conn: &quinn::Connection, err: anyhow::Error) -> anyhow::Erro
              it may be running an older, incompatible version",
         ),
         _ => err.context("failed to read authentication response"),
-    }
-}
-
-/// Events sent from the QUIC client to the launcher UI.
-#[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "gtk4"), allow(dead_code))]
-pub enum LauncherNetEvent {
-    /// The QUIC handshake and authentication succeeded. Always the first event.
-    Connected,
-    AppList(Vec<RemoteAppEntry>),
-    AppState {
-        launch_id: u64,
-        name: String,
-        state: LaunchState,
-    },
-    /// See [`ControlMessage::AppWindow`].
-    AppWindow {
-        launch_id: u64,
-        window_id: oriel_proto::WindowId,
-    },
-    /// See [`ControlMessage::WindowDetached`].
-    WindowDetached {
-        window_id: oriel_proto::WindowId,
-        detached: bool,
-    },
-    /// Sent every second.
-    NetStats {
-        rtt_ms: u32,
-        congested: bool,
-        /// Bytes per second received and sent over the connection, everything included.
-        rx_rate: u64,
-        tx_rate: u64,
-        /// File transfers over the connection, oldest first.
-        transfers: Vec<TransferStatus>,
-        /// Windows and app audio streams receiving at least [`MIN_LISTED_RATE`], busiest
-        /// first.
-        sources: Vec<SourceRate>,
-        /// Client process CPU/RAM/GPU/VRAM usage sampled this tick.
-        client_usage: oriel_proto::resources::ResourceUsage,
-    },
-    /// Server process CPU/RAM/GPU/VRAM usage pushed by `oriel-server`.
-    ServerResources(oriel_proto::resources::ResourceUsage),
-    /// Whether a live trace reader is currently attached to `oriel-server`.
-    ServerTraceStatus {
-        active: bool,
-    },
-    Disconnected(Option<String>),
-    /// The server closed the session because another display client took it over.
-    TakenOver,
-    /// Host `org.freedesktop.secrets` service status update.
-    SecretsStatus {
-        state: oriel_proto::SecretsServiceState,
-        error: Option<String>,
-    },
-}
-
-/// Received traffic slower than this (bytes per second) is not listed per window: an idle
-/// window still gets the odd cursor blink or clock tick.
-pub const MIN_LISTED_RATE: u64 = 1000;
-/// Most windows and audio streams listed in [`LauncherNetEvent::NetStats`].
-const MAX_LISTED_SOURCES: usize = 8;
-
-/// A window's or app audio stream's received traffic in [`LauncherNetEvent::NetStats`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceRate {
-    pub source: crate::traffic::Source,
-    /// The window title or the audio stream's app.
-    pub name: String,
-    /// The window's app id, or what the audio stream plays.
-    pub detail: String,
-    /// Bytes per second received over the last second.
-    pub rate: u64,
-}
-
-/// One file transfer in [`LauncherNetEvent::NetStats`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferStatus {
-    pub info: oriel_proto::transfers::TransferInfo,
-    /// Bytes per second it moved over the last second.
-    pub rate: u64,
-}
-
-/// Listen on the local 0600 Unix socket `sock_path` and tunnel each `oriel-client pty-attach
-/// --socket` connection over its own QUIC bidirectional stream on `conn`.
-fn spawn_pty_tunnel(
-    conn: &quinn::Connection,
-    sock_path: PathBuf,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let _ = fs::remove_file(&sock_path);
-    match tokio::net::UnixListener::bind(&sock_path) {
-        Ok(listener) => {
-            if let Err(err) = fs::set_permissions(&sock_path, Permissions::from_mode(0o600)) {
-                warn!(path = %sock_path.display(), error = %err, "failed to chmod 0600 PTY tunnel socket");
-            }
-            info!(path = %sock_path.display(), "local PTY Unix tunnel listening (mode 0600)");
-            let tunnel_conn = conn.clone();
-            Some(tokio::spawn(async move {
-                let mut streams = tokio::task::JoinSet::new();
-                while let Ok((unix_stream, _)) = listener.accept().await {
-                    while streams.try_join_next().is_some() {}
-                    let c = tunnel_conn.clone();
-                    streams.spawn(async move {
-                        let Ok((mut quic_send, mut quic_recv)) = c.open_bi().await else {
-                            warn!("failed to open QUIC bidi stream for tunneled PTY");
-                            return;
-                        };
-                        let _ = quic_send.set_priority(40);
-                        let (mut unix_read, mut unix_write) = unix_stream.into_split();
-                        let up = async {
-                            let _ = tokio::io::copy(&mut unix_read, &mut quic_send).await;
-                            let _ = quic_send.finish();
-                        };
-                        let down = async {
-                            let _ = tokio::io::copy(&mut quic_recv, &mut unix_write).await;
-                        };
-                        tokio::join!(up, down);
-                    });
-                }
-            }))
-        }
-        Err(err) => {
-            warn!(path = %sock_path.display(), error = %err, "failed to bind local PTY tunnel socket");
-            None
-        }
     }
 }
 
@@ -526,103 +398,6 @@ async fn receive_files(
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Report the connection's round trip, loss, rates, file transfers and busiest traffic
-/// sources to the launcher once a second, until it goes away.
-fn spawn_stats_reporter(
-    stats_conn: quinn::Connection,
-    tx: mpsc::UnboundedSender<LauncherNetEvent>,
-    traffic: Arc<crate::traffic::TrafficMeter>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // Count from now: what connecting sent (the handshake, the first window images)
-        // is not one second's traffic.
-        let start = stats_conn.stats();
-        let mut prev_lost = start.path.lost_packets;
-        let mut prev_source_bytes = std::collections::HashMap::<crate::traffic::Source, u64>::new();
-        let mut prev_bytes = (start.udp_rx.bytes, start.udp_tx.bytes);
-        let mut prev_moved = std::collections::HashMap::<u64, u64>::new();
-        let mut prev_at = std::time::Instant::now();
-        let mut res_sampler = Some(oriel_proto::resources::ResourceSampler::new());
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            let secs = prev_at.elapsed().as_secs_f64().max(0.001);
-            prev_at = std::time::Instant::now();
-            let per_sec = |delta: u64| (delta as f64 / secs) as u64;
-            let rtt_ms = stats_conn.rtt().as_millis() as u32;
-            let stats = stats_conn.stats();
-            let lost = stats.path.lost_packets;
-            let loss_delta = lost.saturating_sub(prev_lost);
-            prev_lost = lost;
-            let congested = rtt_ms > 150 || loss_delta > 5;
-            let bytes = (stats.udp_rx.bytes, stats.udp_tx.bytes);
-            let rx_rate = per_sec(bytes.0.saturating_sub(prev_bytes.0));
-            let tx_rate = per_sec(bytes.1.saturating_sub(prev_bytes.1));
-            prev_bytes = bytes;
-            let transfers: Vec<TransferStatus> =
-                oriel_proto::transfers::list(stats_conn.stable_id())
-                    .into_iter()
-                    .map(|info| {
-                        // A transfer listed for the first time has moved what it has
-                        // since it started, more than one tick ago.
-                        let rate = match prev_moved.get(&info.id) {
-                            Some(&before) => per_sec(info.moved.saturating_sub(before)),
-                            None => (info.moved as f64 / info.age.as_secs_f64().max(secs)) as u64,
-                        };
-                        TransferStatus { info, rate }
-                    })
-                    .collect();
-            prev_moved = transfers
-                .iter()
-                .map(|t| (t.info.id, t.info.moved))
-                .collect();
-            let totals = traffic.totals();
-            let mut sources: Vec<SourceRate> = totals
-                .iter()
-                .filter_map(|t| {
-                    // A source seen for the first time is listed from its second
-                    // tick: what it received before is not from one tick.
-                    let before = prev_source_bytes.get(&t.source).copied()?;
-                    let rate = per_sec(t.bytes.saturating_sub(before));
-                    (rate >= MIN_LISTED_RATE).then(|| SourceRate {
-                        source: t.source,
-                        name: t.name.clone(),
-                        detail: t.detail.clone(),
-                        rate,
-                    })
-                })
-                .collect();
-            prev_source_bytes = totals.iter().map(|t| (t.source, t.bytes)).collect();
-            sources.sort_by(|a, b| b.rate.cmp(&a.rate).then_with(|| a.name.cmp(&b.name)));
-            sources.truncate(MAX_LISTED_SOURCES);
-            let mut s = res_sampler.take().unwrap();
-            let Ok((s, client_usage)) = tokio::task::spawn_blocking(move || {
-                let u = s.sample();
-                (s, u)
-            })
-            .await
-            else {
-                break;
-            };
-            res_sampler = Some(s);
-            let event = LauncherNetEvent::NetStats {
-                rtt_ms,
-                congested,
-                rx_rate,
-                tx_rate,
-                transfers,
-                sources,
-                client_usage,
-            };
-            if tx.send(event).is_err() {
-                break;
-            }
-        }
-    })
-}
-
 type AudioSinkMap = Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<AudioPlaybackSink>>>>;
 
 /// Receive unreliable QUIC audio playback datagrams and dispatch each to its per-app sink
@@ -630,7 +405,6 @@ type AudioSinkMap = Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<Audi
 fn spawn_audio_datagram_reader(
     conn: quinn::Connection,
     sinks: AudioSinkMap,
-    traffic: Arc<crate::traffic::TrafficMeter>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(bytes) = conn.read_datagram().await {
@@ -639,7 +413,6 @@ fn spawn_audio_datagram_reader(
             };
             let sink = sinks.lock().unwrap().get(&dgram.stream_id).cloned();
             if let Some(sink) = sink {
-                traffic.add_audio(dgram.stream_id, dgram.cur.len());
                 if let Err(err) =
                     sink.push_audio_datagram(dgram.seq, dgram.cur, dgram.prev, dgram.prev2)
                 {
@@ -707,7 +480,6 @@ fn spawn_uni_stream_acceptor(
     ui_tx: UiSender,
     frame_ack_tx: mpsc::UnboundedSender<ControlMessage>,
     resend_requests: SharedResendRequests,
-    traffic: Arc<crate::traffic::TrafficMeter>,
     audio_sinks: AudioSinkMap,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -720,7 +492,6 @@ fn spawn_uni_stream_acceptor(
                 ui_tx.clone(),
                 frame_ack_tx.clone(),
                 Arc::clone(&resend_requests),
-                Arc::clone(&traffic),
                 Arc::clone(&audio_sinks),
             ));
         }
@@ -779,7 +550,6 @@ async fn serve_uni_stream(
     tx: UiSender,
     ack_tx: mpsc::UnboundedSender<ControlMessage>,
     resend_requests: SharedResendRequests,
-    traffic: Arc<crate::traffic::TrafficMeter>,
     audio_sinks: AudioSinkMap,
 ) {
     match read_stream_header(&mut recv_uni).await {
@@ -900,7 +670,6 @@ async fn serve_uni_stream(
                 let Some((hdr, payload)) = received else {
                     break;
                 };
-                traffic.add_window(window_id, payload.len());
                 if stats::visible() {
                     let codec = match codec {
                         VideoCodec::SmartTile => packet_codec(hdr.width, hdr.height, &payload),
@@ -1039,20 +808,17 @@ async fn serve_uni_stream(
             Ok(sink) => {
                 let sink = Arc::new(sink);
                 info!(stream_id, %app_name, %media_name, "opened per-app host audio stream");
-                traffic.audio_opened(stream_id, &app_name, &media_name);
                 audio_sinks
                     .lock()
                     .unwrap()
                     .insert(stream_id, Arc::clone(&sink));
                 while let Ok(Some((hdr, payload))) = read_audio_packet(&mut recv_uni).await {
-                    traffic.add_audio(stream_id, payload.len());
                     if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
                         warn!(stream_id, error = %err, "audio playback push error");
                         break;
                     }
                 }
                 audio_sinks.lock().unwrap().remove(&stream_id);
-                traffic.audio_closed(stream_id);
             }
             Err(err) => {
                 warn!(stream_id, %app_name, error = %err, "client per-app audio playback unavailable")
@@ -1075,14 +841,12 @@ pub async fn run_client(
     start_detached: bool,
     ui_tx: UiSender,
     ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    launcher_tx: Option<mpsc::UnboundedSender<LauncherNetEvent>>,
-    pty_socket_path: Option<PathBuf>,
+    detached_tx: Option<mpsc::UnboundedSender<(WindowId, bool)>>,
 ) -> Result<()> {
     let connected = connect_and_auth(
         server_addr,
         fingerprint_sha256,
         token,
-        ClientRole::Display,
         enable_audio_bridge,
         initial_scale,
         start_detached,
@@ -1093,8 +857,7 @@ pub async fn run_client(
         enable_audio_bridge,
         ui_tx.clone(),
         ctrl_rx,
-        launcher_tx,
-        pty_socket_path,
+        detached_tx,
     )
     .await;
     let _ = ui_tx.send(ClientUiEvent::Disconnected);
@@ -1107,16 +870,7 @@ pub(crate) async fn connect_display(
     fingerprint_sha256: String,
     token: String,
 ) -> Result<Connected> {
-    connect_and_auth(
-        server_addr,
-        fingerprint_sha256,
-        token,
-        ClientRole::Display,
-        true,
-        1.0,
-        false,
-    )
-    .await
+    connect_and_auth(server_addr, fingerprint_sha256, token, true, 1.0, false).await
 }
 
 /// Run the session on a connection until it ends.
@@ -1125,24 +879,14 @@ pub(crate) async fn run_session(
     enable_audio_bridge: bool,
     ui_tx: UiSender,
     mut ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    launcher_tx: Option<mpsc::UnboundedSender<LauncherNetEvent>>,
-    pty_socket_path: Option<PathBuf>,
+    detached_tx: Option<mpsc::UnboundedSender<(WindowId, bool)>>,
 ) -> Result<()> {
     // Forget the connection's cancelled and paused files however this returns.
     let _forget_transfers = oriel_proto::transfers::ConnectionGuard::new(conn.stable_id());
-    if let Some(tx) = &launcher_tx {
-        let _ = tx.send(LauncherNetEvent::Connected);
-    }
 
     // Per-stream tasks live in `JoinSet`s owned by their accept loops, so aborting an accept
     // loop on shutdown also aborts every stream it spawned (the runtime may be shared with
     // other connections and outlive this one).
-
-    // Optional local 0600 Unix socket that tunnels `oriel-client pty-attach --socket <path>`
-    // directly over multiplexed QUIC bidirectional streams on this authenticated connection.
-    let pty_tunnel_task = pty_socket_path
-        .clone()
-        .and_then(|sock_path| spawn_pty_tunnel(&conn, sock_path));
 
     // Serves the server's reads of files this client put on the clipboard.
     let transfer_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
@@ -1152,11 +896,6 @@ pub(crate) async fn run_session(
     // set up (the first one mounts the transfer filesystem), and text copied after it must
     // not be overtaken.
     let (clipboard_tx, clipboard_task) = spawn_clipboard_applier(conn.clone(), ui_tx.clone());
-
-    let traffic = Arc::new(crate::traffic::TrafficMeter::default());
-    let stats_task = launcher_tx
-        .as_ref()
-        .map(|tx| spawn_stats_reporter(conn.clone(), tx.clone(), Arc::clone(&traffic)));
 
     // Task: query and monitor local desktop settings (`color-scheme`, titlebar `button-layout`)
     // and forward changes to the server.
@@ -1232,15 +971,13 @@ pub(crate) async fn run_session(
     // plus unreliable QUIC audio datagrams (zero head-of-line blocking).
     let audio_sinks: AudioSinkMap =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let audio_dgram_task =
-        spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks), Arc::clone(&traffic));
+    let audio_dgram_task = spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks));
     let resend_requests = SharedResendRequests::default();
     let uni_task = spawn_uni_stream_acceptor(
         conn.clone(),
         ui_tx.clone(),
         frame_ack_tx.clone(),
         Arc::clone(&resend_requests),
-        Arc::clone(&traffic),
         audio_sinks,
     );
 
@@ -1258,7 +995,7 @@ pub(crate) async fn run_session(
         crate::audio::MicCaptureHandle,
         tokio::task::JoinHandle<()>,
     )>| {
-        let should_run = enable_audio_bridge && wanted && !cfg.muted;
+        let should_run = enable_audio_bridge && wanted;
         if !should_run {
             if let Some((handle, task)) = active_mic.take() {
                 task.abort();
@@ -1357,7 +1094,6 @@ pub(crate) async fn run_session(
                     width,
                     height,
                 } => {
-                    traffic.window_named(window_id, &title, &app_id);
                     let _ = ui_tx.send(ClientUiEvent::WindowCreated {
                         window_id,
                         title,
@@ -1374,7 +1110,6 @@ pub(crate) async fn run_session(
                     width,
                     height,
                 } => {
-                    traffic.popup_created(window_id, parent_id);
                     let _ = ui_tx.send(ClientUiEvent::PopupCreated {
                         window_id,
                         parent_id,
@@ -1411,7 +1146,6 @@ pub(crate) async fn run_session(
                     is_keyframe,
                     bgra,
                 } => {
-                    traffic.add_window(window_id, bgra.len());
                     if lost_popups.contains(&window_id) {
                         if !is_keyframe {
                             continue;
@@ -1502,18 +1236,7 @@ pub(crate) async fn run_session(
                 ControlMessage::WindowClosed { window_id } => {
                     popup_decoders.remove(&window_id);
                     lost_popups.remove(&window_id);
-                    traffic.window_closed(window_id);
                     let _ = ui_tx.send(ClientUiEvent::WindowClosed { window_id });
-                }
-                ControlMessage::ResourceUsage(usage) => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::ServerResources(usage));
-                    }
-                }
-                ControlMessage::TraceStatus { active } => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::ServerTraceStatus { active });
-                    }
                 }
                 ControlMessage::CursorUpdate {
                     window_id,
@@ -1607,78 +1330,35 @@ pub(crate) async fn run_session(
                     let cfg = mic_cfg_rx.borrow().clone();
                     sync_mic(server_mic_wanted, &cfg, &mut active_mic);
                 }
-                ControlMessage::SecretsStatus { state, error } => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::SecretsStatus { state, error });
-                    }
-                }
                 ControlMessage::AppList { apps } => {
-                    if let Some(tx) = &launcher_tx {
-                        let icon_entries: Vec<crate::icon::AppIconEntry> = apps
-                            .iter()
-                            .filter(|a| !a.icon_data.is_empty())
-                            .map(|a| crate::icon::AppIconEntry {
-                                id: a.id.clone(),
-                                name: a.name.clone(),
-                                exec: a.exec.clone(),
-                                icon_data: a.icon_data.clone(),
-                            })
-                            .collect();
-                        let _ = ui_tx.send(ClientUiEvent::AppIconsUpdated {
-                            entries: icon_entries,
-                        });
-                        let _ = tx.send(LauncherNetEvent::AppList(apps));
-                    } else {
-                        let icon_entries: Vec<crate::icon::AppIconEntry> = apps
-                            .into_iter()
-                            .filter(|a| !a.icon_data.is_empty())
-                            .map(|a| crate::icon::AppIconEntry {
-                                id: a.id,
-                                name: a.name,
-                                exec: a.exec,
-                                icon_data: a.icon_data,
-                            })
-                            .collect();
-                        let _ = ui_tx.send(ClientUiEvent::AppIconsUpdated {
-                            entries: icon_entries,
-                        });
-                    }
-                }
-                ControlMessage::AppWindow {
-                    launch_id,
-                    window_id,
-                } => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::AppWindow {
-                            launch_id,
-                            window_id,
-                        });
-                    }
+                    let icon_entries: Vec<crate::icon::AppIconEntry> = apps
+                        .into_iter()
+                        .filter(|a| !a.icon_data.is_empty())
+                        .map(|a| crate::icon::AppIconEntry {
+                            id: a.id,
+                            name: a.name,
+                            exec: a.exec,
+                            icon_data: a.icon_data,
+                        })
+                        .collect();
+                    let _ = ui_tx.send(ClientUiEvent::AppIconsUpdated {
+                        entries: icon_entries,
+                    });
                 }
                 ControlMessage::WindowDetached {
                     window_id,
                     detached,
                 } => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::WindowDetached {
-                            window_id,
-                            detached,
-                        });
+                    if let Some(tx) = &detached_tx {
+                        let _ = tx.send((window_id, detached));
                     }
                 }
-                ControlMessage::AppState {
-                    launch_id,
-                    name,
-                    state,
-                } => {
-                    if let Some(tx) = &launcher_tx {
-                        let _ = tx.send(LauncherNetEvent::AppState {
-                            launch_id,
-                            name,
-                            state,
-                        });
-                    }
-                }
+                // What a list of the server's apps would show.
+                ControlMessage::AppState { .. }
+                | ControlMessage::AppWindow { .. }
+                | ControlMessage::SecretsStatus { .. }
+                | ControlMessage::ResourceUsage(_)
+                | ControlMessage::TraceStatus { .. } => {}
                 other => {
                     info!(?other, "received control event from server");
                 }
@@ -1690,18 +1370,6 @@ pub(crate) async fn run_session(
 
     let taken_over = closed_as_superseded(&conn);
     conn.close(0u32.into(), b"client disconnect");
-    if let Some(tx) = &launcher_tx {
-        let _ = tx.send(LauncherNetEvent::Disconnected(None));
-    }
-    if let Some(t) = pty_tunnel_task {
-        t.abort();
-    }
-    if let Some(sock_path) = pty_socket_path {
-        let _ = fs::remove_file(&sock_path);
-    }
-    if let Some(t) = stats_task {
-        t.abort();
-    }
     color_scheme_task.abort();
     xfer_task.abort();
     clipboard_task.abort();

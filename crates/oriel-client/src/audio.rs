@@ -4,15 +4,13 @@
 //! low-latency 48kHz stereo speaker playback and 48kHz mono microphone capture,
 //! compressed with 20ms Opus frames.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pipewire as pw;
-use pw::{properties::properties, spa, types::ObjectType};
+use pw::{properties::properties, spa};
 use spa::pod::Pod;
 use tokio::sync::{mpsc, watch};
 
@@ -505,7 +503,6 @@ fn run_playback_loop(
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MicConfig {
     pub target: Option<String>,
-    pub muted: bool,
 }
 
 static MIC_CONFIG_TX: OnceLock<watch::Sender<MicConfig>> = OnceLock::new();
@@ -531,105 +528,8 @@ pub fn set_mic_target(target: Option<String>) {
     });
 }
 
-/// Mutes or unmutes host microphone capture for remote applications.
-pub fn set_mic_muted(muted: bool) {
-    mic_config_sender().send_modify(|cfg| {
-        cfg.muted = muted;
-    });
-}
-
 fn default_mic_target() -> Option<String> {
     mic_config_sender().borrow().target.clone()
-}
-
-/// A host PipeWire microphone / audio input source discovered via the registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostMicSource {
-    pub node_name: String,
-    pub description: String,
-}
-
-/// Enumerates available host PipeWire input sources (`Audio/Source` / `Audio/Source/Virtual`).
-pub fn list_host_mic_sources() -> Vec<HostMicSource> {
-    std::thread::Builder::new()
-        .name("pw-list-mics".to_string())
-        .spawn(list_host_mic_sources_sync)
-        .ok()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default()
-}
-
-fn list_host_mic_sources_sync() -> Vec<HostMicSource> {
-    pw::init();
-    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
-        return Vec::new();
-    };
-    let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else {
-        return Vec::new();
-    };
-    let Ok(core) = context.connect_rc(None) else {
-        return Vec::new();
-    };
-    let Ok(registry) = core.get_registry_rc() else {
-        return Vec::new();
-    };
-    let Ok(pending) = core.sync(0) else {
-        return Vec::new();
-    };
-
-    let sources: Rc<RefCell<Vec<HostMicSource>>> = Rc::new(RefCell::new(Vec::new()));
-    let sources_reg = Rc::clone(&sources);
-    let ml_quit = mainloop.clone();
-    let ml_timeout = mainloop.clone();
-
-    let _timer = mainloop.loop_().add_timer(move |_| {
-        ml_timeout.quit();
-    });
-    let _ = _timer.update_timer(Some(Duration::from_secs(1)), None);
-
-    let _core_listener = core
-        .add_listener_local()
-        .done(move |id, seq| {
-            if id == pw::core::PW_ID_CORE && seq == pending {
-                ml_quit.quit();
-            }
-        })
-        .register();
-
-    let _reg_listener = registry
-        .add_listener_local()
-        .global(move |obj| {
-            if obj.type_ != ObjectType::Node {
-                return;
-            }
-            let Some(props) = obj.props else {
-                return;
-            };
-            let media_class = props.get("media.class").unwrap_or("");
-            if media_class != "Audio/Source" && media_class != "Audio/Source/Virtual" {
-                return;
-            }
-            let Some(node_name) = props.get("node.name").filter(|s| !s.is_empty()) else {
-                return;
-            };
-            let description = props
-                .get("node.description")
-                .filter(|s| !s.is_empty())
-                .or_else(|| props.get("node.nick").filter(|s| !s.is_empty()))
-                .unwrap_or(node_name)
-                .to_string();
-            sources_reg.borrow_mut().push(HostMicSource {
-                node_name: node_name.to_string(),
-                description,
-            });
-        })
-        .register();
-
-    mainloop.run();
-
-    let mut out = sources.borrow().clone();
-    out.sort_by(|a, b| a.description.cmp(&b.description));
-    out
 }
 
 /// Handle keeping the client's PipeWire microphone capture stream alive.

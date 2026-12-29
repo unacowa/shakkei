@@ -119,7 +119,6 @@
             buildInputs = [
               pkgs.glib
               pkgs.gtk4
-              pkgs.libadwaita
               pkgs.libxkbcommon
               pkgs.pipewire
               pkgs.wayland
@@ -141,18 +140,8 @@
             doCheck = !isCross;
 
             postInstall = ''
-              install -Dm644 ${./packaging/dev.knoll.Oriel.desktop} \
-                $out/share/applications/dev.knoll.Oriel.desktop
-              install -Dm644 ${./packaging/dev.knoll.Oriel.metainfo.xml} \
-                $out/share/metainfo/dev.knoll.Oriel.metainfo.xml
               install -Dm644 ${./packaging/dev.knoll.Oriel.svg} \
                 $out/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg
-            '';
-
-            # Default GTK4's launcher window to Cairo so it runs on non-NixOS hosts
-            # (such as SteamOS) without needing nixGL; video still goes over Wayland.
-            preFixup = ''
-              gappsWrapperArgs+=(--set-default GSK_RENDERER cairo)
             '';
 
             meta = with lib; {
@@ -211,11 +200,6 @@
             # Server tests spawn isolated PipeWire/WirePlumber/Xwayland daemons;
             # run them via CI / `nix develop` rather than inside the build sandbox.
             doCheck = false;
-
-            postInstall = ''
-              install -Dm644 ${./packaging/oriel-server.desktop} \
-                $out/share/applications/oriel-server.desktop
-            '';
 
             # Give oriel-server Nix's EGL/Vulkan/Mesa drivers via RUNPATH (never
             # LD_LIBRARY_PATH, so child host apps keep their native libc/GPU libs).

@@ -1,7 +1,7 @@
 //! Headless Smithay Wayland compositor for Oriel.
 //!
 //! Runs on a dedicated `calloop` thread, accepts Wayland client connections on an
-//! isolated `WAYLAND_DISPLAY` socket, tracks `xdg_toplevel` and `xdg_popup`
+//! `WAYLAND_DISPLAY` socket, tracks `xdg_toplevel` and `xdg_popup`
 //! windows, extracts committed SHM and GPU (dmabuf) frames, and forwards input/configure events.
 
 use std::cell::Cell;
@@ -336,7 +336,7 @@ impl std::fmt::Debug for SelectionFetcher {
 /// Commands sent from the QUIC server loop to the headless compositor.
 #[derive(Debug)]
 pub enum CompositorCommand {
-    /// The isolated session (D-Bus, settings portal, xdg-desktop-portal) is up, so the
+    /// The session (its settings portal, its announcement to the services) is up, so the
     /// initial command can launch without racing the portals it reads settings from.
     SessionReady,
     ConfigureWindow {
@@ -8035,7 +8035,7 @@ pub type CommandSender = CalloopSender<CompositorCommand>;
 pub type CompositorExited = tokio::sync::oneshot::Receiver<()>;
 
 /// Start the headless Smithay Wayland compositor on a background OS thread
-/// and optionally launch `command` inside the isolated session.
+/// and optionally launch `command` in the session.
 pub fn start_compositor(
     command: Vec<String>,
     enable_xwayland: bool,
@@ -8667,10 +8667,8 @@ fn present_surface_tree(
 
 fn spawn_gui_command(socket_name: &OsString, command: &[String]) {
     if let Err(err) = crate::audio::ensure_virtual_audio_devices() {
-        tracing::warn!(error = %err, "failed to initialize isolated PipeWire audio session");
+        tracing::warn!(error = %err, "no virtual audio devices; apps cannot be heard");
     }
-    let command =
-        crate::session::with_flatpak_run_options(command, crate::session::flatpak_run_options);
     let mut proc = Command::new(&command[0]);
     proc.args(&command[1..]);
     apply_gui_env(&mut proc, socket_name);
@@ -8708,11 +8706,8 @@ fn spawn_gui_shell(
     cmd_tx: CalloopSender<CompositorCommand>,
 ) -> Result<i32> {
     if let Err(err) = crate::audio::ensure_virtual_audio_devices() {
-        tracing::warn!(error = %err, "failed to initialize isolated PipeWire audio session");
+        tracing::warn!(error = %err, "no virtual audio devices; apps cannot be heard");
     }
-    let exec =
-        crate::session::shell_with_flatpak_run_options(exec, crate::session::flatpak_run_options);
-    let exec = exec.as_str();
     let mut proc = Command::new("/bin/sh");
     proc.arg("-c").arg(exec);
     apply_gui_env(&mut proc, socket_name);
@@ -8805,7 +8800,8 @@ fn parse_stat_ppid(stat: &str) -> Option<i32> {
 }
 
 fn apply_gui_env(proc: &mut Command, socket_name: &OsString) {
-    crate::session::apply_session_env(proc, Some(socket_name.as_os_str()));
+    crate::session::apply_session_env(proc);
+    proc.env("WAYLAND_DISPLAY", socket_name);
 }
 
 fn sync_keyboard_enter<D: SeatHandler + 'static>(

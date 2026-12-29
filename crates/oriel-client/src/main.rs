@@ -2,14 +2,14 @@
 //!
 //! Connects to a Oriel server over QUIC (directly or SSH-bootstrapped),
 //! renders rootless remote windows & native `xdg_popup`s via `smithay-client-toolkit`,
-//! bridges local PipeWire audio, and supports remote PTYs + GTK4/libadwaita launcher.
+//! and bridges local PipeWire audio.
 
-use oriel_client::{audio, launcher, link, pty, quic, window, xfer};
+use oriel_client::{audio, link, quic, window, xfer};
 
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use oriel_proto::{config, ControlMessage};
 use tokio::sync::mpsc;
 use tracing::error;
@@ -75,10 +75,6 @@ enum ClientSubcommand {
         /// SSH target (`user@host`, `otheruser@localhost`, etc.).
         target: String,
 
-        /// Open a remote terminal (PTY over QUIC, no Wayland/PipeWire needed) instead of GUI session.
-        #[arg(long)]
-        terminal: bool,
-
         /// Remote path to `oriel-server` binary.
         #[arg(long)]
         server_bin: Option<String>,
@@ -103,39 +99,6 @@ enum ClientSubcommand {
         /// Optional remote GUI application command to launch immediately upon connecting.
         #[arg(last = true)]
         command: Vec<String>,
-    },
-
-    /// Attach current terminal's stdin/stdout to a remote PTY over a local Unix tunnel or QUIC.
-    PtyAttach {
-        /// Local Unix socket path exposed by a connected Oriel client session.
-        #[arg(long)]
-        socket: Option<std::path::PathBuf>,
-
-        /// Read the connection URI from stdin (direct QUIC mode); only `-` is accepted. The
-        /// URI can also be given in $ORIEL_URI.
-        #[arg(long, value_name = "-", conflicts_with_all = ["socket", "ssh"])]
-        uri: Option<String>,
-
-        /// Get a connection URI by running `oriel-server attach` over SSH on this
-        /// target (direct QUIC mode).
-        #[arg(long, value_name = "TARGET", conflicts_with = "socket")]
-        ssh: Option<String>,
-
-        /// Remote path to `oriel-server` binary (with --ssh).
-        #[arg(long, requires = "ssh")]
-        server_bin: Option<String>,
-
-        /// UDP port or inclusive port range the remote server must listen on (with --ssh).
-        #[arg(long, value_name = "PORT[-END]", requires = "ssh")]
-        port: Option<oriel_proto::PortRange>,
-
-        /// Reattach to an existing persistent server PTY by ID instead of starting a new shell.
-        #[arg(long)]
-        pty_id: Option<u64>,
-
-        /// Optional command to run instead of interactive `$SHELL`.
-        #[arg(long)]
-        command: Option<String>,
     },
 
     /// Show the settings in effect (from `~/.config/oriel/config.toml`) and any mistakes in
@@ -204,86 +167,31 @@ fn main() -> Result<()> {
         .init();
     settings.install();
 
-    let is_long_lived_session = !matches!(
-        cli.subcommand,
-        Some(ClientSubcommand::PtyAttach { .. })
-            | Some(ClientSubcommand::Connect { terminal: true, .. })
-    );
-    let _live_trace_server = if is_long_lived_session {
-        oriel_proto::live_trace::default_trace_socket_path(
-            oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
+    let _live_trace_server = oriel_proto::live_trace::default_trace_socket_path(
+        oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
+    )
+    .and_then(|sock_path| {
+        oriel_proto::live_trace::LiveTraceServer::start(
+            sock_path,
+            live_handle,
+            oriel_proto::live_trace::DEFAULT_CLIENT_FILTER,
         )
-        .and_then(|sock_path| {
-            oriel_proto::live_trace::LiveTraceServer::start(
-                sock_path,
-                live_handle,
-                oriel_proto::live_trace::DEFAULT_CLIENT_FILTER,
-            )
-        })
-        .map_err(|err| tracing::warn!(error = %err, "live trace socket unavailable"))
-        .ok()
-    } else {
-        None
-    };
+    })
+    .map_err(|err| tracing::warn!(error = %err, "live trace socket unavailable"))
+    .ok();
 
     // Taken before any threads start, and removed so nothing this client starts inherits them.
     let env_uri = take_env_secret(URI_ENV);
     let env_token = take_env_secret(TOKEN_ENV);
 
-    if !matches!(cli.subcommand, Some(ClientSubcommand::PtyAttach { .. })) {
-        xfer::cleanup_stale_in_background();
-        xfer::unmount_on_termination_signals();
-    }
+    xfer::cleanup_stale_in_background();
+    xfer::unmount_on_termination_signals();
     let result = match cli.subcommand {
         Some(ClientSubcommand::Trace { .. } | ClientSubcommand::Config) => {
             unreachable!("handled above")
         }
-        Some(ClientSubcommand::PtyAttach {
-            socket,
-            uri,
-            ssh,
-            server_bin,
-            port,
-            pty_id,
-            command,
-        }) => {
-            let uri = match ssh {
-                Some(target) => match ssh_bootstrap(&target, server_bin.as_deref(), port) {
-                    Ok(uri) => Some(uri),
-                    Err(err) => {
-                        // Usually running in a terminal window that closes when this exits.
-                        pty::report_error_and_wait(&err);
-                        std::process::exit(1);
-                    }
-                },
-                None if socket.is_none() => resolve_uri(uri.as_deref(), env_uri)?,
-                None => None,
-            };
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("failed to build tokio runtime")?;
-            let code = if let Some(sock_path) = socket {
-                rt.block_on(pty::run_pty_attach_socket(&sock_path, pty_id, command))?
-            } else if let Some(uri) = uri {
-                let (server, fingerprint, token) = parse_uri(&uri)?;
-                rt.block_on(pty::run_pty_attach(
-                    server,
-                    fingerprint,
-                    token,
-                    pty_id,
-                    command,
-                ))?
-            } else {
-                anyhow::bail!(
-                    "pty-attach requires --socket <path>, --ssh <target>, --uri -, or {URI_ENV}"
-                );
-            };
-            std::process::exit(code);
-        }
         Some(ClientSubcommand::Connect {
             target,
-            terminal,
             server_bin,
             port,
             no_audio,
@@ -296,22 +204,6 @@ fn main() -> Result<()> {
                 Some(s) => RenderScaleCap::parse_cli(&s)?,
                 None => load_client_settings().max_scale,
             };
-            if terminal {
-                let cmd_str = if command.is_empty() {
-                    None
-                } else {
-                    Some(command.join(" "))
-                };
-                // The terminal bootstraps over SSH itself, so the session token never has to
-                // pass through its arguments or environment.
-                pty::spawn_local_terminal_pty_ssh(
-                    &target,
-                    server_bin.as_deref(),
-                    port,
-                    cmd_str.as_deref(),
-                )?;
-                return Ok(());
-            }
             let uri = ssh_bootstrap(&target, server_bin.as_deref(), port)?;
             let (server, fingerprint, token) = parse_uri(&uri)?;
             let initial_exec = if command.is_empty() {
@@ -319,7 +211,6 @@ fn main() -> Result<()> {
             } else {
                 Some(command.join(" "))
             };
-            let pty_sock = pty::pty_tunnel_socket_path(&target).ok();
             run_gui_session(
                 server,
                 fingerprint,
@@ -327,7 +218,6 @@ fn main() -> Result<()> {
                 !no_audio,
                 scale_cap,
                 initial_exec,
-                pty_sock,
                 None,
             )
         }
@@ -349,16 +239,20 @@ fn main() -> Result<()> {
                     true,
                     effective_scale_cap,
                     None,
-                    None,
                     cli.reconnect,
                 )
             } else if let (Some(server), Some(fp)) = (cli.server, cli.fingerprint) {
                 let token = env_token
                     .with_context(|| format!("--server/--fingerprint need {TOKEN_ENV} set"))?;
                 let scale_cap = effective_scale_cap;
-                run_gui_session(server, fp, token, true, scale_cap, None, None, None)
+                run_gui_session(server, fp, token, true, scale_cap, None, None)
             } else {
-                launcher::run_launcher(cli_max_scale)
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::MissingRequiredArgument,
+                        format!("nothing to connect to: give --uri - (or {URI_ENV}) or connect"),
+                    )
+                    .exit()
             }
         }
     };
@@ -374,7 +268,6 @@ fn run_gui_session(
     enable_audio: bool,
     max_scale: RenderScaleCap,
     initial_exec: Option<String>,
-    pty_socket_path: Option<std::path::PathBuf>,
     reconnect: Option<String>,
 ) -> Result<()> {
     let (ui_tx, ui_rx) = window::create_ui_channel();
@@ -385,7 +278,7 @@ fn run_gui_session(
         ControlMessage::ServerDownscale {
             enabled: settings.downscale_hidpi,
         },
-        ControlMessage::StreamLimits(settings.effective_stream_limits(None)),
+        ControlMessage::StreamLimits(settings.stream_limits()),
     ];
     for message in &greeting {
         let _ = ctrl_tx.send(message.clone());
@@ -422,7 +315,6 @@ fn run_gui_session(
                     ui_tx.clone(),
                     ctrl_rx,
                     None,
-                    pty_socket_path,
                 )
                 .await
                 {

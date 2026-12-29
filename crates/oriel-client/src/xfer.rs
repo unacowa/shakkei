@@ -1,9 +1,12 @@
 //! Client side of streamed clipboard file transfer (see `oriel_proto::xfer`).
 
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::{bail, Context, Result};
 use oriel_proto::xfer::{FileEntry, OfferSlot, XferOwner};
 use oriel_proto::xfer_fuse::{cleanup_stale_mounts, XferMount};
 use oriel_proto::{read_bidi_stream_header, BidiStreamHeader};
@@ -63,9 +66,60 @@ fn mount() -> Option<Arc<XferMount>> {
     mounted
 }
 
+fn verify_private_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("directory {} cannot be inspected", path.display()))?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0
+    {
+        bail!(
+            "{} must be a 0700 directory owned by current uid (symlinks are not allowed)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_err() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+    }
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || meta.uid() != euid {
+        bail!(
+            "{} must be a directory owned by current uid (symlinks are not allowed)",
+            path.display()
+        );
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        fs::set_permissions(path, Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to chmod 0700 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn oriel_runtime_dir_with(runtime_dir: &Path) -> Result<PathBuf> {
+    verify_private_dir(runtime_dir)?;
+    let dir = runtime_dir.join("oriel");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// This client's private `0700` runtime directory: `$XDG_RUNTIME_DIR/oriel`.
+fn oriel_runtime_dir() -> Result<PathBuf> {
+    let raw = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    oriel_runtime_dir_with(Path::new(&raw))
+}
+
 fn try_mount() -> Option<Arc<XferMount>> {
     let rt = FUSE_RUNTIME.as_ref()?;
-    let dir = crate::pty::oriel_runtime_dir()
+    let dir = oriel_runtime_dir()
         .inspect_err(|err| warn!(error = %format!("{err:#}"), "file transfer unavailable"))
         .ok()?;
     cleanup_stale_mounts(&dir, MOUNT_PREFIX);
@@ -94,7 +148,7 @@ fn rand_suffix() -> u64 {
 /// background: unmounting goes through `fusermount3`.
 pub fn cleanup_stale_in_background() {
     std::thread::spawn(|| {
-        if let Ok(dir) = crate::pty::oriel_runtime_dir() {
+        if let Ok(dir) = oriel_runtime_dir() {
             cleanup_stale_mounts(&dir, MOUNT_PREFIX);
         }
     });
@@ -378,6 +432,24 @@ pub fn spawn_stream_acceptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_dir_is_private_and_needs_a_private_parent() {
+        let dir = std::env::temp_dir().join(format!("oriel-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+
+        let ours = oriel_runtime_dir_with(&dir).unwrap();
+        assert_eq!(ours, dir.join("oriel"));
+        assert_eq!(
+            fs::metadata(&ours).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(oriel_runtime_dir_with(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unregister_live_sources_releases_wayland_socket_for_closed_session() {

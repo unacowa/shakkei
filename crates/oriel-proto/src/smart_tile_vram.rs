@@ -3459,11 +3459,6 @@ impl VramWindowState {
         }
     }
 
-    #[inline]
-    pub fn engine(&self) -> &Arc<SmartTileGpuEngine> {
-        &self.engine
-    }
-
     pub fn ensure_dimensions(&mut self, width: u32, height: u32) -> bool {
         let Some(frame_bytes) = (width as usize)
             .checked_mul(height as usize)

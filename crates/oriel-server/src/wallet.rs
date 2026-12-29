@@ -1,9 +1,6 @@
-//! On-demand hosted `org.freedesktop.secrets` daemon for guest sessions.
+//! On-demand hosted `org.freedesktop.secrets` daemon.
 //!
-//! By default Oriel forwards wallet D-Bus names to whatever wallet is already running on the
-//! host user bus and never auto-activates one (see [`crate::dbus_forward`]). On hosts with no
-//! desktop login — or on Steam Frame game mode, where gamescope runs without a wallet —
-//! remote apps therefore see no wallet.
+//! Where D-Bus starts no password store by itself, remote apps would see none.
 //!
 //! This module lets a connected client explicitly start and stop a hosted secrets daemon
 //! (`ksecretd`, or `kwalletd6` on older Plasma 6) on the host user bus, pointed at Oriel's
@@ -67,7 +64,7 @@ pub struct WalletConfig {
     /// Host user bus address (`unix:path=$XDG_RUNTIME_DIR/bus`), if present.
     pub user_bus_address: Option<String>,
     /// Host `XDG_RUNTIME_DIR` (passed to the hosted daemon so it shares host runtime state
-    /// and is not killed as part of Oriel's private session runtime dir).
+    /// and is not killed with Oriel).
     pub host_runtime_dir: PathBuf,
     /// Absolute path to Oriel's Wayland compositor socket (`<session_runtime_dir>/<socket>`).
     pub wayland_socket: PathBuf,
@@ -86,7 +83,7 @@ impl WalletConfig {
     /// Detect the host user bus and installed secrets daemon for a live Oriel session.
     pub fn detect(host_runtime_dir: &Path, wayland_socket: PathBuf) -> Self {
         Self {
-            user_bus_address: crate::dbus_forward::user_bus_address(host_runtime_dir),
+            user_bus_address: crate::login_session::user_bus_address(host_runtime_dir),
             host_runtime_dir: host_runtime_dir.to_path_buf(),
             wayland_socket,
             daemon_bin: find_wallet_daemon(),
@@ -366,17 +363,16 @@ impl WalletManager {
     ///
     /// Also unlocks it, waiting for the user to answer its prompt, as a desktop login unlocks its
     /// own before any app runs: an app whose own request is dismissed goes on without its
-    /// secrets. One that another desktop session runs is left to that session.
+    /// secrets.
     pub async fn keep_running(&self) -> WalletSnapshot {
         self.keep.store(true, Ordering::Relaxed);
         self.start().await;
         let mut status = self.snapshot();
-        let ours = match status.state {
-            SecretsServiceState::RunningHosted => true,
-            // There is no other session next to a login session: D-Bus started it for this one.
-            SecretsServiceState::RunningExternal => crate::session::is_login_session(),
-            _ => false,
-        };
+        // D-Bus starts one for this session too, as the user has no other session next to it.
+        let ours = matches!(
+            status.state,
+            SecretsServiceState::RunningHosted | SecretsServiceState::RunningExternal
+        );
         if ours && status.error.is_none() {
             // One prompt at a time; later callers find it unlocked.
             let _unlock = self.unlock_lock.lock().await;
@@ -670,7 +666,7 @@ impl WalletManager {
             .arg("--")
             .arg(daemon_bin)
             .args(&self.config.daemon_args)
-            // Reach the host user systemd instance, not Oriel's private session dir.
+            // Reach the user's systemd instance.
             .env("XDG_RUNTIME_DIR", &self.config.host_runtime_dir)
             .env("DBUS_SESSION_BUS_ADDRESS", user_bus_addr)
             .stdin(Stdio::null())
@@ -899,7 +895,7 @@ async fn stop_process(
         HostedProcess::SystemdUnit(unit) => {
             let mut cmd = Command::new("systemctl");
             cmd.args(["--user", "stop", unit.as_str()])
-                // Reach the host user manager rather than Oriel's private session dir.
+                // Reach the user's systemd instance.
                 .env("XDG_RUNTIME_DIR", host_runtime_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1260,6 +1256,8 @@ log("EXITED")
             .build()
             .await
             .unwrap();
+        // Like any store, it answers when asked to unlock (here, that it has nothing to unlock).
+        let _answers = ext_conn.object_server();
         let mgr = WalletManager::start_manager(WalletConfig {
             user_bus_address: Some(bus.address.clone()),
             host_runtime_dir: dir.path().to_path_buf(),

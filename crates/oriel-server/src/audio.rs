@@ -1,20 +1,14 @@
-//! Server-side isolated PipeWire + Opus audio bridge.
+//! Server-side PipeWire + Opus audio bridge.
 //!
-//! Spawns a private, session-scoped `pipewire` + virtual-only `wireplumber` +
-//! `pipewire-pulse` stack directly inside the isolated session `XDG_RUNTIME_DIR`
-//! so remote GUI applications (including Flatpaks) never touch the host user's
-//! desktop audio or physical ALSA/Bluetooth/camera hardware. Exposes native
-//! `pipewire-rs` virtual `Audio/Sink` and `Audio/Source` nodes compressed with
-//! 48kHz Opus.
+//! Puts a virtual `Audio/Sink` and `Audio/Source` into the user's own PipeWire, where they are
+//! next to the hardware's (as gnome-remote-desktop's are), and streams what each remote
+//! application plays as 48kHz Opus.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use pipewire as pw;
@@ -22,9 +16,9 @@ use pw::{properties::properties, spa, types::ObjectType};
 use spa::pod::Pod;
 use tokio::sync::mpsc;
 
-/// Name of the isolated virtual sink created for remote application speaker output.
+/// Name of the virtual sink created for remote application speaker output.
 pub const VIRTUAL_SINK_NAME: &str = "oriel_sink";
-/// Name of the isolated virtual source created for remote application microphone input.
+/// Name of the virtual source created for remote application microphone input.
 pub const VIRTUAL_MIC_NAME: &str = "oriel_mic";
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -41,237 +35,28 @@ fn shared_mic_ringbuf() -> &'static Arc<Mutex<VecDeque<u8>>> {
     MIC_RINGBUF.get_or_init(|| Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MIC_RINGBUF_BYTES))))
 }
 
-struct IsolatedPwEnv {
-    /// `None` when the devices are in the user's own PipeWire.
-    runtime_dir: Option<PathBuf>,
-    devices_quit_tx: Mutex<Option<pw::channel::Sender<()>>>,
-    daemons: Mutex<Vec<Child>>,
-}
+/// Removes the virtual devices when used; the error if they could not be made.
+type VirtualDevices = std::result::Result<Mutex<Option<pw::channel::Sender<()>>>, String>;
 
-static ISOLATED_PW: OnceLock<std::result::Result<IsolatedPwEnv, String>> = OnceLock::new();
+static VIRTUAL_DEVICES: OnceLock<VirtualDevices> = OnceLock::new();
 
-/// Virtual-only WirePlumber 0.5 profile override: disables ALSA, Bluetooth,
-/// V4L2/libcamera, D-Bus device reservation, portal permissionstore, and
-/// persistent state files so the private session never touches host hardware.
-const WIREPLUMBER_VIRTUAL_CONF: &str = r#"wireplumber.profiles = {
-  main = {
-    inherits = [ base, mixin.systemwide-session, mixin.stateless ]
-    metadata.sm-settings = required
-    metadata.sm-objects = required
-    policy.standard = required
-    hardware.audio = disabled
-    hardware.bluetooth = disabled
-    hardware.video-capture = disabled
-    support.dbus = disabled
-    support.system-dbus = disabled
-    script.client.access-flatpak = disabled
-    script.client.access-snap = disabled
-  }
-}
-"#;
-
-/// Returns the isolated `PIPEWIRE_RUNTIME_DIR` path once initialized.
-pub fn isolated_pw_runtime_dir() -> Option<&'static Path> {
-    ISOLATED_PW
-        .get()
-        .and_then(|res| res.as_ref().ok())
-        .and_then(|env| env.runtime_dir.as_deref())
-}
-
-/// Ensures the isolated private PipeWire + WirePlumber + pipewire-pulse stack is running
-/// inside the current isolated session `XDG_RUNTIME_DIR`. A login session uses the user's own
-/// stack, where Oriel's devices are next to the hardware's (as gnome-remote-desktop's are).
+/// Ensures the virtual devices exist.
 pub fn ensure_virtual_audio_devices() -> Result<()> {
-    let res = ISOLATED_PW.get_or_init(init_isolated_pipewire);
-    match res {
+    let devices =
+        VIRTUAL_DEVICES.get_or_init(|| start_virtual_devices().map(|quit| Mutex::new(Some(quit))));
+    match devices {
         Ok(_) => Ok(()),
         Err(err) => Err(anyhow::anyhow!("{err}")),
     }
 }
 
-/// Terminate the isolated PipeWire/WirePlumber/pipewire-pulse child daemons on shutdown.
-pub fn shutdown_isolated_pipewire() {
-    if let Some(Ok(env)) = ISOLATED_PW.get() {
-        if let Ok(mut quit_guard) = env.devices_quit_tx.lock() {
-            if let Some(quit_tx) = quit_guard.take() {
-                let _ = quit_tx.send(());
-            }
-        }
-        if let Ok(mut guard) = env.daemons.lock() {
-            for child in guard.iter_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            guard.clear();
+/// Remove the virtual devices on shutdown.
+pub fn remove_virtual_audio_devices() {
+    if let Some(Ok(devices)) = VIRTUAL_DEVICES.get() {
+        if let Some(quit_tx) = devices.lock().ok().and_then(|mut quit| quit.take()) {
+            let _ = quit_tx.send(());
         }
     }
-}
-
-fn spawn_audio_daemon(
-    bin: &str,
-    runtime_dir: &Path,
-    pulse_dir: &Path,
-    wp_dirs: Option<(&Path, &Path)>,
-) -> std::result::Result<Child, String> {
-    let mut cmd = Command::new(bin);
-    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("PIPEWIRE_RUNTIME_DIR", runtime_dir)
-        .env("PULSE_RUNTIME_PATH", pulse_dir)
-        .env_remove("WIREPLUMBER_CONFIG_DIR")
-        .env_remove("WIREPLUMBER_DATA_DIR")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .env_remove("DISPLAY")
-        .env_remove("XAUTHORITY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some((wp_config_home, wp_state_home)) = wp_dirs {
-        cmd.env("XDG_CONFIG_HOME", wp_config_home)
-            .env("XDG_STATE_HOME", wp_state_home);
-    }
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn isolated {bin}: {e}"))
-}
-
-fn init_isolated_pipewire() -> std::result::Result<IsolatedPwEnv, String> {
-    if crate::session::is_login_session() {
-        return Ok(IsolatedPwEnv {
-            runtime_dir: None,
-            devices_quit_tx: Mutex::new(Some(start_virtual_devices()?)),
-            daemons: Mutex::new(Vec::new()),
-        });
-    }
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "XDG_RUNTIME_DIR is not set for isolated PipeWire session".to_string())?;
-    let pulse_dir = runtime_dir.join("pulse");
-    let wp_config_home = runtime_dir.join("wp-config");
-    let wp_conf_d = wp_config_home
-        .join("wireplumber")
-        .join("wireplumber.conf.d");
-    let wp_state_home = runtime_dir.join("wp-state");
-
-    crate::session::create_private_dir(&pulse_dir)
-        .map_err(|e| format!("failed to create {}: {e}", pulse_dir.display()))?;
-    crate::session::create_private_dir(&wp_conf_d)
-        .map_err(|e| format!("failed to create {}: {e}", wp_conf_d.display()))?;
-    crate::session::create_private_dir(&wp_state_home)
-        .map_err(|e| format!("failed to create {}: {e}", wp_state_home.display()))?;
-
-    let wp_conf_path = wp_conf_d.join("99-oriel-virtual.conf");
-    std::fs::write(&wp_conf_path, WIREPLUMBER_VIRTUAL_CONF)
-        .map_err(|e| format!("failed to write {}: {e}", wp_conf_path.display()))?;
-
-    // Point this process's libpipewire client connections at the isolated daemon.
-    std::env::set_var("PIPEWIRE_RUNTIME_DIR", &runtime_dir);
-    std::env::set_var("PULSE_RUNTIME_PATH", &pulse_dir);
-
-    let mut daemons = Vec::new();
-
-    // 1. Start PipeWire first and wait for `pipewire-0` before launching
-    //    WirePlumber and pipewire-pulse to avoid startup races.
-    let mut pw_child = spawn_audio_daemon("pipewire", &runtime_dir, &pulse_dir, None)?;
-    let pw_socket = runtime_dir.join("pipewire-0");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !pw_socket.exists() {
-        if let Ok(Some(status)) = pw_child.try_wait() {
-            return Err(format!(
-                "isolated pipewire exited prematurely with {status}"
-            ));
-        }
-        if Instant::now() >= deadline {
-            let _ = pw_child.kill();
-            let _ = pw_child.wait();
-            return Err(format!(
-                "timed out waiting for isolated PipeWire socket at {}",
-                pw_socket.display()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    daemons.push(pw_child);
-
-    // 2. Register persistent virtual Audio/Sink (`oriel_sink`) and
-    //    Audio/Source (`oriel_mic`) before starting WirePlumber so
-    //    they are immediately selected as default devices (and never replaced
-    //    by WirePlumber's fallback `auto_null` sink or torn down across client
-    //    reconnects).
-    let dev_quit_tx = match start_virtual_devices() {
-        Ok(quit_tx) => quit_tx,
-        Err(err) => {
-            for child in &mut daemons {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(err);
-        }
-    };
-
-    // 3. Start virtual-only WirePlumber and pipewire-pulse.
-    match spawn_audio_daemon(
-        "wireplumber",
-        &runtime_dir,
-        &pulse_dir,
-        Some((&wp_config_home, &wp_state_home)),
-    ) {
-        Ok(child) => daemons.push(child),
-        Err(err) => {
-            let _ = dev_quit_tx.send(());
-            for child in &mut daemons {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(err);
-        }
-    }
-    match spawn_audio_daemon("pipewire-pulse", &runtime_dir, &pulse_dir, None) {
-        Ok(child) => daemons.push(child),
-        Err(err) => {
-            let _ = dev_quit_tx.send(());
-            for child in &mut daemons {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(err);
-        }
-    }
-
-    // Best-effort wait for PulseAudio compat socket so apps launched immediately see it,
-    // and verify none of the audio daemons (especially wireplumber) exited prematurely.
-    let pulse_socket = pulse_dir.join("native");
-    let pulse_deadline = Instant::now() + Duration::from_secs(2);
-    while !pulse_socket.exists() && Instant::now() < pulse_deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    for child in &mut daemons {
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = dev_quit_tx.send(());
-            for c in &mut daemons {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            return Err(format!(
-                "isolated audio daemon exited prematurely with {status}"
-            ));
-        }
-    }
-
-    tracing::info!(
-        runtime_dir = %runtime_dir.display(),
-        "isolated virtual-only PipeWire + WirePlumber + pipewire-pulse session started"
-    );
-
-    Ok(IsolatedPwEnv {
-        runtime_dir: Some(runtime_dir),
-        devices_quit_tx: Mutex::new(Some(dev_quit_tx)),
-        daemons: Mutex::new(daemons),
-    })
 }
 
 /// Register the virtual sink and source on a thread of their own, until the sender is used.
@@ -502,7 +287,7 @@ pub struct PlaybackBridgeChannels {
     pub guard: PlaybackBridgeGuard,
 }
 
-/// Starts the isolated default virtual speaker sink and watches the PipeWire registry
+/// Starts the default virtual speaker sink and watches the PipeWire registry
 /// for per-application `Stream/Output/Audio` nodes (playback) and `Stream/Input/Audio`
 /// nodes (microphone demand).
 pub fn start_per_app_playback_capture() -> Result<PlaybackBridgeChannels> {
@@ -930,7 +715,7 @@ fn run_per_app_playback_loop(
 }
 
 /// Receives Opus-encoded microphone audio packets from the client and feeds them
-/// into the isolated PipeWire `Audio/Source` node (`oriel_mic`).
+/// into the PipeWire `Audio/Source` node (`oriel_mic`).
 pub struct AudioMicInjector {
     ringbuf: Arc<Mutex<VecDeque<u8>>>,
     decoder: Mutex<opus::Decoder>,
@@ -981,18 +766,95 @@ impl AudioMicInjector {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
     use super::*;
 
+    /// Virtual-only WirePlumber 0.5 profile override: no hardware, D-Bus or saved state.
+    const WIREPLUMBER_VIRTUAL_CONF: &str = r#"wireplumber.profiles = {
+  main = {
+    inherits = [ base, mixin.systemwide-session, mixin.stateless ]
+    metadata.sm-settings = required
+    metadata.sm-objects = required
+    policy.standard = required
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+    support.dbus = disabled
+    support.system-dbus = disabled
+    script.client.access-flatpak = disabled
+    script.client.access-snap = disabled
+  }
+}
+"#;
+
+    /// A PipeWire of the test's own in `dir`, stopped on drop.
+    struct PrivatePipeWire(Vec<Child>);
+
+    impl PrivatePipeWire {
+        /// Start one, make Oriel's devices in it and then start its session manager, so they
+        /// are the default ones.
+        fn start(dir: &Path) -> Self {
+            let wp_config = dir.join("wp-config");
+            let wp_conf_d = wp_config.join("wireplumber/wireplumber.conf.d");
+            crate::session::create_private_dir(&wp_conf_d).unwrap();
+            std::fs::write(
+                wp_conf_d.join("99-oriel-virtual.conf"),
+                WIREPLUMBER_VIRTUAL_CONF,
+            )
+            .unwrap();
+            let spawn = |bin: &str| {
+                Command::new(bin)
+                    .env("XDG_RUNTIME_DIR", dir)
+                    .env("PIPEWIRE_RUNTIME_DIR", dir)
+                    .env("XDG_CONFIG_HOME", &wp_config)
+                    .env("XDG_STATE_HOME", dir.join("wp-state"))
+                    .env_remove("WIREPLUMBER_CONFIG_DIR")
+                    .env_remove("WIREPLUMBER_DATA_DIR")
+                    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                    .env_remove("DISPLAY")
+                    .env_remove("XAUTHORITY")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            };
+            std::env::set_var("PIPEWIRE_RUNTIME_DIR", dir);
+            let mut this = Self(vec![spawn("pipewire")]);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !dir.join("pipewire-0").exists() {
+                assert!(Instant::now() < deadline, "pipewire did not start");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            ensure_virtual_audio_devices().unwrap();
+            this.0.push(spawn("wireplumber"));
+            this
+        }
+    }
+
+    impl Drop for PrivatePipeWire {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     #[test]
-    fn isolated_pipewire_captures_per_app_playback() {
+    fn per_app_playback_is_captured() {
         let dir = std::env::temp_dir().join(format!("oriel-audio-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::session::create_private_dir(&dir).unwrap();
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let pipewire = PrivatePipeWire::start(&dir);
 
         let mut bridge = start_per_app_playback_capture().expect("start_per_app_playback_capture");
 
-        // Spawn a test application playback stream inside the isolated PipeWire session
+        // Spawn a test application playback stream
         // that outputs a 440 Hz stereo sine wave.
         let (app_quit_tx, app_quit_rx) = pw::channel::channel::<()>();
         let app_thread = std::thread::spawn(move || {
@@ -1190,7 +1052,8 @@ mod tests {
         let _ = app2_quit_tx.send(());
         let _ = app2_thread.join();
         drop(bridge2);
-        shutdown_isolated_pipewire();
+        remove_virtual_audio_devices();
+        drop(pipewire);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

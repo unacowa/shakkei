@@ -77,7 +77,7 @@ requires = ["artifact:oriel-client:nix-aarch64"]
 [[workflows.install-oriel-client-nix-remote-frame.steps]]
 id = "install:oriel-client:nix-aarch64"
 label = "Switch remote oriel Nix profile and refresh symlinks"
-cmd = "OUT=$(nix path-info --offline .#oriel-client-aarch64) && ssh -- '{host}' \"mkdir -p ~/.local/state/nix/profiles ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps && /nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/oriel --set '$OUT' && ln -sf ~/.local/state/nix/profiles/oriel/bin/oriel-client ~/.local/bin/oriel-client && ln -sf ~/.local/state/nix/profiles/oriel/share/applications/dev.knoll.Oriel.desktop ~/.local/share/applications/dev.knoll.Oriel.desktop && ln -sf ~/.local/state/nix/profiles/oriel/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg ~/.local/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg\""
+cmd = "OUT=$(nix path-info --offline .#oriel-client-aarch64) && ssh -- '{host}' \"mkdir -p ~/.local/state/nix/profiles ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps && /nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/oriel --set '$OUT' && ln -sf ~/.local/state/nix/profiles/oriel/bin/oriel-client ~/.local/bin/oriel-client && ln -sf ~/.local/state/nix/profiles/oriel/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg ~/.local/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg\""
 needs = ["copy:oriel-client:nix-aarch64"]
 requires = ["artifact:oriel-client:nix-aarch64"]
 approval = "before_run"

@@ -1,13 +1,9 @@
 //! Oriel server entrypoint.
 //!
-//! Launches an isolated headless Wayland session + private D-Bus + virtual-only
-//! PipeWire/WirePlumber audio bridge inside a private session `XDG_RUNTIME_DIR`
-//! and streams rootless windows, audio, and remote PTYs over QUIC.
+//! Runs a headless Wayland compositor as the user's graphical session and streams its windows
+//! and audio over QUIC.
 
-use oriel_server::{
-    attach_kwin, audio, compositor, flatpak_bwrap, gpu, login_session, quic, session, shell_env,
-    wallet,
-};
+use oriel_server::{audio, compositor, gpu, login_session, quic, session, shell_env, wallet};
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -39,7 +35,7 @@ const FOREGROUND_TOKEN_TTL: Duration = Duration::from_secs(300);
 #[derive(Debug, Parser)]
 #[command(
     name = "oriel-server",
-    about = "Oriel headless app & PTY server",
+    about = "Oriel headless app server",
     // Server options belong after a subcommand (`attach --no-gpu`); before it they'd be ignored.
     args_conflicts_with_subcommands = true
 )]
@@ -66,27 +62,14 @@ struct Cli {
     #[arg(long)]
     allow_trace: bool,
 
-    /// Be the user's graphical session, using their own D-Bus, runtime directory and services
-    /// (run from a systemd user unit). Refuses to start next to another graphical session.
-    #[arg(long, conflicts_with = "attach_kwin")]
+    /// Accepted for units that give it: the server always is the user's graphical session.
+    #[arg(long, hide = true)]
     session: bool,
-
-    /// Attach to an existing KWin Wayland session instead of starting an isolated compositor.
-    #[arg(long)]
-    attach_kwin: bool,
-
-    /// KWin Wayland socket name or absolute path for `--attach-kwin` (auto-detected if omitted).
-    #[arg(long, value_name = "SOCKET", requires = "attach_kwin")]
-    kwin_wayland_display: Option<String>,
-
-    /// D-Bus session address for `--attach-kwin` (defaults to the host user bus).
-    #[arg(long, value_name = "ADDRESS", requires = "attach_kwin")]
-    kwin_dbus_address: Option<String>,
 
     #[command(flatten)]
     gpu: GpuArgs,
 
-    /// Target GUI application and arguments to launch inside the isolated session.
+    /// Target GUI application and arguments to launch in the session.
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -120,25 +103,17 @@ enum ServerSubcommand {
         reconnect: bool,
 
         /// If the running server speaks a different protocol version than this binary (it
-        /// is from an older or newer install), or serves a different `--session`, stop it
-        /// and start the requested one. Its apps are closed.
+        /// is from an older or newer install), stop it and start this version. Its apps are
+        /// closed.
         #[arg(long)]
         replace: bool,
 
-        /// Which session to attach to or start: `auto` (attach to a running KWin session
-        /// if available, else start a guest session), `guest`, `kwin`, or
-        /// `kwin:<wayland-socket-path>`.
-        #[arg(long, default_value = "auto", value_name = "MODE")]
-        session: String,
+        /// Accepted for older launchers; there is one kind of session.
+        #[arg(long, hide = true, value_parser = ["auto", "guest"])]
+        session: Option<String>,
 
         #[command(flatten)]
         gpu: GpuArgs,
-    },
-    /// List sessions available on this host (attachable KWin sessions plus guest mode).
-    Sessions {
-        /// Output machine-readable JSON (`Vec<DiscoveredSession>`).
-        #[arg(long)]
-        json: bool,
     },
     /// Stop this user's running server, closing its apps.
     Stop,
@@ -247,9 +222,6 @@ struct ControlSockInfo {
     /// The daemon's [`oriel_proto::PROTOCOL_VERSION`]; older daemons do not send it.
     #[serde(default)]
     protocol: Option<u32>,
-    /// Session id this daemon is serving (`"guest"` or `"kwin:<socket>"`).
-    #[serde(default)]
-    session_id: Option<String>,
 }
 
 /// How long `stop` waits for a stopped daemon to clean up its session and exit.
@@ -267,22 +239,7 @@ fn parse_cert_fingerprint(s: &str) -> Result<String, String> {
     }
 }
 
-/// Unmounts and removes the attach-mode FUSE transfer directory on shutdown.
-struct AttachXferGuard {
-    mount: Arc<oriel_proto::xfer_fuse::XferMount>,
-    dir: PathBuf,
-}
-
-impl Drop for AttachXferGuard {
-    fn drop(&mut self) {
-        self.mount.unmount();
-        let _ = std::fs::remove_dir(&self.dir);
-    }
-}
-
 fn main() -> Result<()> {
-    // Flatpak runs this binary as its bwrap in our sessions (see `flatpak_bwrap`).
-    flatpak_bwrap::run_if_wrapper();
     oriel_proto::heap::init();
     let cli = Cli::parse();
     if matches!(cli.subcommand, Some(ServerSubcommand::PrintShellEnv)) {
@@ -335,7 +292,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         client_fp,
         reconnect,
         replace,
-        session,
+        session: _,
         gpu,
     }) = cli.subcommand
     {
@@ -350,14 +307,10 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             host,
             no_xwayland,
             replace,
-            &session,
             &gpu,
             &request,
         )
         .await;
-    }
-    if let Some(ServerSubcommand::Sessions { json }) = cli.subcommand {
-        return run_sessions(&host_runtime_dir, json).await;
     }
     let window_request = match &cli.subcommand {
         Some(ServerSubcommand::Windows) => Some(ControlSockRequest {
@@ -471,8 +424,6 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         Some(shell_env::StartupOutcome::ResolvedByAttach) | None => {}
     }
 
-    // Capture control socket path in the host XDG_RUNTIME_DIR before switching
-    // the server process to its isolated session XDG_RUNTIME_DIR.
     let control_sock = session::control_socket_path(&host_runtime_dir);
 
     // There is deliberately no flag to supply a token: another local user could read it
@@ -493,131 +444,45 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         .context("failed to read the bound QUIC address")?
         .port();
 
-    let (
-        session_guard,
-        _attach_xfer_guard,
-        xfer_mount,
-        comp_handle,
-        event_rx,
-        comp_exited,
-        wallet_mgr,
-        active_session_id,
-    ) = if cli.attach_kwin {
-        let kwin_cfg = attach_kwin::KwinAttachConfig::discover(
-            &host_runtime_dir,
-            cli.kwin_wayland_display.as_deref(),
-            cli.kwin_dbus_address.as_deref(),
-            cli.command,
-        )?;
-        let active_session_id = attach_kwin::discovery::kwin_session_id(&kwin_cfg.wayland_socket);
-        let xfer_dir = kwin_cfg
-            .runtime_dir
-            .join(format!("oriel-attach-xfer-{}", std::process::id()));
-        let (attach_xfer_guard, xfer_mount) = match oriel_proto::xfer_fuse::XferMount::mount(
-            &xfer_dir,
-            tokio::runtime::Handle::current(),
-        ) {
-            Ok(mount) => {
-                let mount = Arc::new(mount);
-                (
-                    Some(AttachXferGuard {
-                        mount: Arc::clone(&mount),
-                        dir: xfer_dir,
-                    }),
-                    Some(mount),
-                )
-            }
-            Err(err) => {
-                warn!(error = %format!("{err:#}"), "file transfer unavailable in attach mode: cannot mount FUSE");
-                (None, None)
-            }
-        };
-        let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig {
-            user_bus_address: Some(kwin_cfg.dbus_address.clone()),
-            host_runtime_dir: kwin_cfg.runtime_dir.clone(),
-            wayland_socket: kwin_cfg.wayland_socket.clone(),
-            // Attached desktop owns its wallet; monitor only, never launch a hosted copy.
-            daemon_bin: None,
-            kwallet_bin: None,
-            daemon_args: Vec::new(),
-            use_systemd_run: false,
-        });
-        let (comp_handle, event_rx, comp_exited) =
-            attach_kwin::start_kwin_attach(kwin_cfg, cli.gpu.mode())?;
-        (
-            None,
-            attach_xfer_guard,
-            xfer_mount,
-            comp_handle,
-            event_rx,
-            comp_exited,
-            wallet_mgr,
-            active_session_id,
-        )
-    } else {
-        let mut session_guard = if cli.session {
-            session::SessionGuard::init_login(&host_runtime_dir)?
-        } else {
-            session::SessionGuard::init(&host_runtime_dir)?
-        };
+    let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
 
-        // Start the isolated virtual-only PipeWire + WirePlumber + pipewire-pulse stack eagerly
-        // so GUI apps, Flatpaks, and remote PTYs immediately see live audio sockets.
-        if let Err(err) = audio::ensure_virtual_audio_devices() {
-            warn!(error = %err, "isolated PipeWire audio session unavailable at startup");
+    if let Err(err) = audio::ensure_virtual_audio_devices() {
+        warn!(error = %err, "no virtual audio devices at startup");
+    }
+
+    // Files the client puts on the clipboard appear here, streamed on demand.
+    let xfer_mount = match oriel_proto::xfer_fuse::XferMount::mount(
+        &session_guard.runtime_dir().join(session::XFER_MOUNT_DIR),
+        tokio::runtime::Handle::current(),
+    ) {
+        Ok(mount) => {
+            let mount = Arc::new(mount);
+            session_guard.set_xfer_mount(Arc::clone(&mount));
+            Some(mount)
         }
-
-        // Files the client puts on the clipboard appear here, streamed on demand.
-        let xfer_mount = match oriel_proto::xfer_fuse::XferMount::mount(
-            &session_guard.runtime_dir().join(session::XFER_MOUNT_DIR),
-            tokio::runtime::Handle::current(),
-        ) {
-            Ok(mount) => {
-                let mount = Arc::new(mount);
-                session_guard.set_xfer_mount(Arc::clone(&mount));
-                Some(mount)
-            }
-            Err(err) => {
-                warn!(error = %format!("{err:#}"), "file transfer unavailable: cannot mount FUSE");
-                None
-            }
-        };
-
-        let (comp_handle, event_rx, comp_exited) =
-            compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
-        info!(
-            socket = ?comp_handle.socket_name,
-            session_dir = %session_guard.runtime_dir().display(),
-            "headless Wayland compositor ready"
-        );
-        session_guard
-            .set_wayland_socket_and_start_portal(&comp_handle.socket_name, !cli.no_xwayland);
-        let socket_dir = if cli.session {
-            host_runtime_dir.as_path()
-        } else {
-            session_guard.runtime_dir()
-        };
-        let wayland_socket = wallet::wayland_socket_path(socket_dir, &comp_handle.socket_name);
-        let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
-            &host_runtime_dir,
-            wayland_socket,
-        ));
-        (
-            Some(session_guard),
-            None,
-            xfer_mount,
-            comp_handle,
-            event_rx,
-            comp_exited,
-            wallet_mgr,
-            attach_kwin::discovery::GUEST_SESSION_ID.to_owned(),
-        )
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "file transfer unavailable: cannot mount FUSE");
+            None
+        }
     };
+
+    let (comp_handle, event_rx, comp_exited) =
+        compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
+    info!(
+        socket = ?comp_handle.socket_name,
+        session_dir = %session_guard.runtime_dir().display(),
+        "headless Wayland compositor ready"
+    );
+    session_guard.announce(&comp_handle.socket_name, !cli.no_xwayland);
+    let wayland_socket = wallet::wayland_socket_path(&host_runtime_dir, &comp_handle.socket_name);
+    let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
+        &host_runtime_dir,
+        wayland_socket,
+    ));
     // Keep the compositor channel alive across `wallet_mgr.shutdown()` below so any hosted
     // secrets daemon can lock and flush its collections before the Wayland display closes.
     let keep_compositor_alive = comp_handle.cmd_tx.clone();
-    // The initial command waits for this, so it reads settings from the session's portals
-    // instead of D-Bus-activating a portal without the session's configuration.
+    // The initial command waits for this, so what it starts through D-Bus finds the session.
     let _ = comp_handle
         .cmd_tx
         .send(compositor::CompositorCommand::SessionReady);
@@ -635,7 +500,6 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             sock_creds,
             sock_cmd_tx,
             sock_wallet_mgr,
-            active_session_id,
             owns_flag,
         )
         .await
@@ -666,21 +530,21 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             Arc::clone(&wallet_mgr),
         ) => res,
         _ = sigterm.recv() => {
-            info!("received SIGTERM; shutting down isolated session");
+            info!("received SIGTERM; shutting down");
             Ok(())
         }
         _ = sigint.recv() => {
-            info!("received SIGINT; shutting down isolated session");
+            info!("received SIGINT; shutting down");
             Ok(())
         }
         _ = sighup.recv() => {
-            info!("received SIGHUP; shutting down isolated session");
+            info!("received SIGHUP; shutting down");
             Ok(())
         }
         _ = comp_exited => {
             // Keeping the server up would leave `attach` handing out URIs for a session
             // that can show nothing; shut down so the next `attach` starts a fresh one.
-            error!("headless compositor stopped; shutting down isolated session");
+            error!("headless compositor stopped; shutting down");
             Err(anyhow::anyhow!("headless compositor stopped"))
         }
     };
@@ -705,7 +569,6 @@ async fn run_control_socket(
     creds: Arc<quic::EphemeralCredentials>,
     cmd_tx: compositor::CommandSender,
     wallet_mgr: Arc<wallet::WalletManager>,
-    session_id: String,
     owns_control_sock: Arc<AtomicBool>,
 ) -> Result<()> {
     if sock_path.exists() {
@@ -728,17 +591,14 @@ async fn run_control_socket(
     info!("run `oriel-server attach --host <addr>` to print a connect URI");
     login_session::notify_ready();
 
-    let session_id = Arc::new(session_id);
     loop {
         let (stream, _) = listener.accept().await?;
         let creds = Arc::clone(&creds);
-        let session_id = Arc::clone(&session_id);
         let cmd_tx = cmd_tx.clone();
         let wallet_mgr = Arc::clone(&wallet_mgr);
         tokio::spawn(async move {
             if let Err(err) =
-                answer_control_request(stream, port, &creds, &cmd_tx, &wallet_mgr, &session_id)
-                    .await
+                answer_control_request(stream, port, &creds, &cmd_tx, &wallet_mgr).await
             {
                 warn!(error = %err, "control socket request failed");
             }
@@ -754,7 +614,6 @@ async fn answer_control_request(
     creds: &quic::EphemeralCredentials,
     cmd_tx: &compositor::CommandSender,
     wallet_mgr: &wallet::WalletManager,
-    session_id: &str,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -808,39 +667,10 @@ async fn answer_control_request(
         fp: creds.cert_sha256_hex.clone(),
         token,
         protocol: Some(oriel_proto::PROTOCOL_VERSION),
-        session_id: Some(session_id.to_owned()),
     };
     let mut json = serde_json::to_string(&info)?;
     json.push('\n');
     reader.get_mut().write_all(json.as_bytes()).await?;
-    Ok(())
-}
-
-async fn run_sessions(host_runtime_dir: &Path, json: bool) -> Result<()> {
-    let sock_path = session::control_socket_path(host_runtime_dir);
-    let active_id =
-        query_control_socket::<ControlSockInfo>(&sock_path, &ControlSockRequest::default())
-            .await
-            .ok()
-            .and_then(|info| info.session_id);
-    let host_dir = host_runtime_dir.to_path_buf();
-    let sessions = tokio::task::spawn_blocking(move || {
-        attach_kwin::discovery::discover_sessions(&host_dir, active_id.as_deref())
-    })
-    .await
-    .context("session discovery task panicked")?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&sessions)?);
-    } else {
-        for s in &sessions {
-            let mark = if s.active { "*" } else { " " };
-            let kind = match s.kind {
-                oriel_proto::SessionKind::Kwin => "kwin",
-                oriel_proto::SessionKind::Guest => "guest",
-            };
-            println!("{mark} {kind:<6} {:<44} {}", s.id, s.label);
-        }
-    }
     Ok(())
 }
 
@@ -850,25 +680,9 @@ async fn run_attach(
     host: Option<String>,
     no_xwayland: bool,
     replace: bool,
-    session_selector: &str,
     gpu: &GpuArgs,
     request: &ControlSockRequest,
 ) -> Result<()> {
-    let explicit_session = !session_selector.trim().eq_ignore_ascii_case("auto");
-    let resolved = if explicit_session {
-        let host_dir = host_runtime_dir.to_path_buf();
-        let sel = session_selector.to_owned();
-        Some(
-            tokio::task::spawn_blocking(move || {
-                attach_kwin::discovery::resolve_session_selector(&host_dir, &sel, Vec::new())
-            })
-            .await
-            .context("session resolution task panicked")??,
-        )
-    } else {
-        None
-    };
-
     let sock_path = session::control_socket_path(host_runtime_dir);
     let mut running = query_control_socket::<ControlSockInfo>(&sock_path, request)
         .await
@@ -894,33 +708,6 @@ async fn run_attach(
             running = None;
         }
     }
-    if let Some(ref info) = running {
-        if let Some(target) = resolved.as_ref() {
-            let target_id = match target {
-                attach_kwin::discovery::ResolvedSession::Guest => {
-                    attach_kwin::discovery::GUEST_SESSION_ID
-                }
-                attach_kwin::discovery::ResolvedSession::Kwin { id, .. } => id.as_str(),
-            };
-            let current_id = info.session_id.as_deref();
-            if current_id != Some(target_id) {
-                if replace {
-                    eprintln!(
-                        "switching Oriel server from {} to {target_id}",
-                        current_id.unwrap_or("unknown session")
-                    );
-                    stop_daemon(&sock_path).await?;
-                    running = None;
-                } else {
-                    eprintln!(
-                        "warning: an Oriel server is already running for {} (requested {target_id}); \
-                         pass --replace to switch sessions",
-                        current_id.unwrap_or("another session")
-                    );
-                }
-            }
-        }
-    }
     if let Some(info) = running {
         if let Some(range) = listen.ports.filter(|r| !r.contains(info.port)) {
             anyhow::bail!(
@@ -943,19 +730,6 @@ async fn run_attach(
         eprintln!("the Oriel server has ended");
         std::process::exit(EXIT_SERVER_ENDED);
     }
-
-    let resolved = match resolved {
-        Some(r) => r,
-        None => {
-            let host_dir = host_runtime_dir.to_path_buf();
-            let sel = session_selector.to_owned();
-            tokio::task::spawn_blocking(move || {
-                attach_kwin::discovery::resolve_session_selector(&host_dir, &sel, Vec::new())
-            })
-            .await
-            .context("session resolution task panicked")??
-        }
-    };
 
     let _ = std::fs::remove_file(&sock_path);
     let exe = std::env::current_exe().context("failed to locate oriel-server binary")?;
@@ -1011,19 +785,8 @@ async fn run_attach(
         .arg("--listen")
         .arg(listen.to_string())
         .stdin(Stdio::null());
-    match &resolved {
-        attach_kwin::discovery::ResolvedSession::Guest => {
-            if no_xwayland {
-                cmd.arg("--no-xwayland");
-            }
-        }
-        attach_kwin::discovery::ResolvedSession::Kwin { config, .. } => {
-            cmd.arg("--attach-kwin")
-                .arg("--kwin-wayland-display")
-                .arg(&config.wayland_socket)
-                .arg("--kwin-dbus-address")
-                .arg(&config.dbus_address);
-        }
+    if no_xwayland {
+        cmd.arg("--no-xwayland");
     }
     gpu.push_args(&mut cmd);
     if let Some(file) = log_file {

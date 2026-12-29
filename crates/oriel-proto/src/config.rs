@@ -3,7 +3,7 @@
 //!
 //! Read once at startup. An environment variable, where an item has one, wins over the file, and
 //! the file over the default. A mistake costs only the item it is in: that one keeps its default.
-//! What the graphical launcher saves is elsewhere (`settings.json`).
+//! Limits on the stream are elsewhere (`settings.json`).
 
 #![warn(
     unsafe_op_in_unsafe_fn,

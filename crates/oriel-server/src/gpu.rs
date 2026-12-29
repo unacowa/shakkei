@@ -1047,11 +1047,6 @@ impl GpuImporter {
         evicted_count + fallback_evicted
     }
 
-    /// Block until a polled [`EGLFence`] from [`Readback::Polled`] signals.
-    pub fn wait_fence(&self, fence: &EGLFence) {
-        let _ = fence.wait(self.renderer.egl_context().display());
-    }
-
     /// Complete a queued zero-copy VRAM blit or map a fallback CPU copy once its fence signals.
     pub fn finish_readback(&mut self, readback: PendingReadback) -> Result<ImportedFrame> {
         match readback {

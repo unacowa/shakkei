@@ -1,4 +1,4 @@
-//! A minimal `org.freedesktop.impl.portal.Settings` backend on the isolated session bus.
+//! A minimal `org.freedesktop.impl.portal.Settings` backend on the session bus.
 //!
 //! It serves the settings Oriel decides itself, so every server presents the same
 //! values to apps whichever other portal backends it has:
@@ -18,9 +18,6 @@
 //! It is listed first for the Settings interface. xdg-desktop-portal merges `ReadAll`
 //! per key with the first-listed backend winning, and `Read`/`ReadOne` return the first
 //! backend that has the key, so the KDE and GTK backends still serve every other key.
-//! xdg-desktop-portal forwards `SettingChanged` from every backend unfiltered, so the
-//! session writes the same values to the isolated GSettings keyfile that
-//! xdg-desktop-portal-gtk serves (see `session::write_desktop_settings`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -30,8 +27,6 @@ use tracing::{info, warn};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Str, Value};
 
-/// Portal id used in `portals.conf` and the `.portal` file name.
-pub const PORTAL_ID: &str = "oriel";
 const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.oriel";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.impl.portal.Settings";
@@ -48,12 +43,7 @@ const FONT_SETTINGS: [(&str, &str); 3] = [
     ("font-rgba-order", "rgb"),
 ];
 
-/// Contents of the `.portal` file that makes xdg-desktop-portal use this backend.
-pub const PORTAL_FILE: &str = "[portal]\n\
-     DBusName=org.freedesktop.impl.portal.desktop.oriel\n\
-     Interfaces=org.freedesktop.impl.portal.Settings;\n";
-
-/// The desktop settings the session decides, as written to the isolated GSettings keyfile.
+/// The desktop settings the session decides.
 pub struct DesktopSettings<'a> {
     /// `None` until the client syncs a color scheme; the other backends' values stand.
     pub appearance: Option<Appearance<'a>>,
@@ -227,7 +217,7 @@ impl SettingsPortal {
     }
 }
 
-/// Claim the backend's bus name on the isolated session bus and start serving the
+/// Claim the backend's bus name on the session bus and start serving the
 /// settings last passed to [`update`]. Must run before xdg-desktop-portal starts.
 pub fn start(dbus_address: &str) -> Result<()> {
     if CONNECTION.get().is_some() {
@@ -237,7 +227,7 @@ pub fn start(dbus_address: &str) -> Result<()> {
         return Ok(());
     }
     let conn = zbus::blocking::connection::Builder::address(dbus_address)
-        .context("invalid isolated D-Bus address")?
+        .context("invalid D-Bus address")?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, SettingsPortal)?
         .build()
@@ -245,10 +235,7 @@ pub fn start(dbus_address: &str) -> Result<()> {
     if CONNECTION.set(conn).is_err() {
         warn!("settings portal backend started concurrently; keeping the first connection");
     }
-    info!(
-        bus_name = BUS_NAME,
-        "isolated settings portal backend started"
-    );
+    info!(bus_name = BUS_NAME, "settings portal backend started");
     Ok(())
 }
 

@@ -1,13 +1,10 @@
-//! `oriel-server --session`: Oriel as the user's graphical session, the way other compositors
-//! run theirs (<https://systemd.io/DESKTOP_ENVIRONMENTS/>).
+//! Oriel is the user's graphical session, run the way other compositors run theirs
+//! (<https://systemd.io/DESKTOP_ENVIRONMENTS/>).
 //!
 //! It uses the user's own runtime directory, D-Bus, PipeWire and settings, and tells the systemd
 //! user manager and D-Bus where the display is, so whatever they start appears in this session.
 //! Everything else is the services' own units, which `graphical-session.target` starts and stops.
 //! A user has one graphical session at a time: next to another one this refuses to start.
-//!
-//! Without `--session` the server is a guest next to the user's session instead (see
-//! [`crate::session`]).
 #![warn(
     unsafe_op_in_unsafe_fn,
     clippy::allow_attributes,
@@ -219,9 +216,20 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
     answered.then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The user's own session bus: the `bus` socket in the host runtime directory, if one
+/// is listening there.
+pub(crate) fn user_bus_address(host_runtime_dir: &Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = host_runtime_dir.join("bus");
+    let is_socket = std::fs::metadata(&path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false);
+    is_socket.then(|| format!("unix:path={}", path.display()))
+}
+
 /// The user's own bus, which a graphical session cannot do without.
 pub(crate) fn user_bus(host_runtime_dir: &Path) -> Result<String> {
-    crate::dbus_forward::user_bus_address(host_runtime_dir)
+    user_bus_address(host_runtime_dir)
         .context("the user has no D-Bus session bus; is the systemd user manager running?")
 }
 
@@ -247,17 +255,11 @@ mod tests {
     fn every_announced_variable_is_withdrawn() {
         let info = SessionEnvInfo {
             runtime_dir: "/run/user/1/oriel-session-2".into(),
-            portal_config_dir: None,
-            dbus_address: None,
             wayland_socket: Some("wayland-1".into()),
             x11_display: Some(":0".into()),
             xauthority: Some("/run/user/1/oriel-session-2/Xauthority".into()),
             xdg_current_desktop: Some("ORIEL:KDE".into()),
-            gtk_modules: None,
-            color_scheme: None,
-            button_layout: None,
-            accent_color: None,
-            contrast: None,
+            ..SessionEnvInfo::default()
         };
         let vars = session_vars(&info);
         assert_eq!(vars.len(), SESSION_VARS.len());

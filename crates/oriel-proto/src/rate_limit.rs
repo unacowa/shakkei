@@ -43,10 +43,6 @@ impl RateLimiter {
         }
     }
 
-    pub fn rate_bps(&self) -> u64 {
-        self.rate_bps.load(Ordering::Relaxed)
-    }
-
     /// Wait until `bytes` fits within the configured byte rate and return how long we waited.
     /// Returns immediately with `Duration::ZERO` when unlimited (`rate_bps == 0`).
     pub async fn acquire(&self, bytes: usize) -> Duration {

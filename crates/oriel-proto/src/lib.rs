@@ -480,40 +480,15 @@ pub enum StreamHeader {
     AudioCapture,
 }
 
-/// High-bit tag applied to `launch_id` values representing server-managed persistent PTYs.
-/// Disjoint from [`WINDOW_LAUNCH_ID_BASE`] used for GUI windows.
-pub const PTY_LAUNCH_ID_BASE: u64 = 1u64 << 61;
-
 /// High-bit tag of the `launch_id` of a window listed as a program of its own (one no
 /// launch claimed): `WINDOW_LAUNCH_ID_BASE | window_id`.
 pub const WINDOW_LAUNCH_ID_BASE: u64 = 1u64 << 62;
 
-/// The window a program entry shows: its own window for a window entry
-/// ([`WINDOW_LAUNCH_ID_BASE`]), else `claimed`, the window an
-/// [`ControlMessage::AppWindow`] named.
-pub fn program_window(launch_id: u64, claimed: Option<WindowId>) -> Option<WindowId> {
-    if launch_id & WINDOW_LAUNCH_ID_BASE != 0 {
-        Some(launch_id & !WINDOW_LAUNCH_ID_BASE)
-    } else {
-        claimed
-    }
-}
-
 /// Identifies the role of a newly opened secondary bidirectional QUIC stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BidiStreamHeader {
-    /// Remote PTY terminal session (zero Wayland/PipeWire required on server).
-    Pty {
-        /// If `Some(id)`, reattach to an existing persistent server PTY;
-        /// if `None`, spawn a new persistent PTY.
-        pty_id: Option<u64>,
-        /// Byte offset already received by the client; on reattach the server
-        /// replays any buffered output produced after this offset.
-        resume_offset: u64,
-        cols: u16,
-        rows: u16,
-        command: Option<String>,
-    },
+    /// Not used: keeps the numbers of the kinds below on the wire.
+    Reserved,
     /// List a directory inside a file offer (see [`ControlMessage::ClipboardOffer`]). The
     /// owner replies with one [`xfer::FileListReply`] frame.
     FileList {
@@ -536,33 +511,6 @@ pub enum BidiStreamHeader {
     SelectionData { offer_id: u64, mime: String },
 }
 
-/// Framed messages exchanged over a bidirectional PTY QUIC stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PtyMessage {
-    /// Sent by the server immediately upon creating or reattaching to a PTY,
-    /// carrying the current byte offset so future reconnects stay exact.
-    Attached {
-        pty_id: u64,
-        stream_offset: u64,
-    },
-    /// Historical buffered output replayed on reattach (already accounted for in `stream_offset`).
-    Replay(Vec<u8>),
-    /// Sent by the server when a reattach is rejected because another terminal is already attached.
-    Busy,
-    Data(Vec<u8>),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
-    /// Sent by the client on intentional close (e.g., terminal tab closed via SIGHUP).
-    Close,
-    /// Sent by the server when the PTY stream is intentionally detached on request
-    /// (`ControlMessage::DetachPty`), so the local terminal exits cleanly without
-    /// auto-reattaching while the remote PTY stays alive.
-    Detached,
-    Exit(i32),
-}
-
 /// Metadata + optional icon bytes for a discovered remote `.desktop` application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAppEntry {
@@ -572,8 +520,7 @@ pub struct RemoteAppEntry {
     pub keywords: Vec<String>,
     pub exec: String,
     pub categories: Vec<String>,
-    /// `Terminal=true`: the program needs a terminal, so the client runs `exec` in a
-    /// remote PTY shown in a local terminal emulator instead of as a GUI launch.
+    /// `Terminal=true`: the program needs a terminal, so it cannot be launched as it is.
     pub terminal: bool,
     pub icon_mime: Option<String>,
     pub icon_data: Vec<u8>,
@@ -590,34 +537,6 @@ pub enum LaunchState {
     Exited(i32),
 }
 
-/// Kind of session discovered on a host (`oriel-server sessions --json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionKind {
-    /// Attach to an existing KWin Wayland session (host desktop or nested KWin).
-    Kwin,
-    /// Start an isolated Oriel guest compositor session.
-    Guest,
-}
-
-/// One session choice reported by `oriel-server sessions --json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredSession {
-    /// Selector accepted by `oriel-server attach --session <id>`
-    /// (e.g. `"kwin:/run/user/1000/wayland-0"` or `"guest"`).
-    pub id: String,
-    pub kind: SessionKind,
-    /// Human-readable label shown in CLI tables and the client session picker.
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wayland_socket: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dbus_address: Option<String>,
-    /// Whether an `oriel-server` daemon is currently serving this session.
-    #[serde(default)]
-    pub active: bool,
-}
-
 /// What an authenticated connection is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRole {
@@ -625,9 +544,6 @@ pub enum ClientRole {
     /// display client at a time; a newly authenticated one takes over the session and the
     /// previous one is closed with [`CLOSE_CODE_SUPERSEDED`].
     Display,
-    /// Only tunnels remote PTY streams. Never takes over, or is taken over by, a display
-    /// client.
-    PtyOnly,
 }
 
 /// Bidirectional control-stream messages (QUIC stream 0).
@@ -1039,9 +955,8 @@ pub enum ControlMessage {
     /// Client -> Server: a frame of this window or popup could not be decoded, so everything
     /// after it is lost, too. Send the whole picture again, over a new stream.
     ResendWindow { window_id: WindowId },
-    /// Client -> Server: detach an attached persistent remote PTY (close the local terminal
-    /// cleanly while keeping the remote shell alive in detached state).
-    DetachPty { pty_id: u64 },
+    /// Not used: keeps the number of the message below on the wire.
+    Reserved,
     /// Server -> Client: reports whether remote GUI window `window_id` is currently detached.
     WindowDetached { window_id: WindowId, detached: bool },
 }
@@ -1368,37 +1283,6 @@ pub async fn read_bidi_stream_header<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     postcard::from_bytes(&buf).context("failed to deserialize BidiStreamHeader")
-}
-
-/// Write a length-prefixed `PtyMessage` to a PTY QUIC stream.
-pub async fn write_pty_message<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    msg: &PtyMessage,
-) -> Result<()> {
-    let encoded = postcard::to_allocvec(msg).context("failed to serialize PtyMessage")?;
-    if encoded.len() > MAX_CONTROL_FRAME_BYTES {
-        bail!("pty message exceeds max frame size: {}", encoded.len());
-    }
-    let len = u32::try_from(encoded.len()).context("pty frame length overflow")?;
-    writer.write_u32(len).await?;
-    writer.write_all(&encoded).await?;
-    Ok(())
-}
-
-/// Read a length-prefixed `PtyMessage` from a PTY QUIC stream.
-pub async fn read_pty_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<PtyMessage>> {
-    let len = match reader.read_u32().await {
-        Ok(len) => len as usize,
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if len > MAX_CONTROL_FRAME_BYTES {
-        bail!("incoming pty message exceeds max frame size: {len}");
-    }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    let msg = postcard::from_bytes(&buf).context("failed to deserialize PtyMessage")?;
-    Ok(Some(msg))
 }
 
 /// Write a `VideoFrameHeader` followed by its encoded payload bytes.

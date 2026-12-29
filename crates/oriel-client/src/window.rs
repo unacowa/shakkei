@@ -1442,7 +1442,6 @@ impl ClientApp {
                 self.surface_to_remote.insert(surf_id, window_id);
                 let has_app_id = !app_id.is_empty();
                 if has_app_id && self.app_icons.is_empty() && !self.app_icons_requested {
-                    // The launcher asks for the apps, and so the icons, itself.
                     self.app_icons_requested = true;
                     let _ = self.ctrl_tx.send(ControlMessage::ListApps);
                 }

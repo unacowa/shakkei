@@ -97,6 +97,8 @@ fn run_oriel_server(dir: &RuntimeDir, args: &[&str]) -> Output {
     Command::new(SERVER)
         .args(args)
         .env("XDG_RUNTIME_DIR", &dir.0)
+        // Without a bus here a daemon refuses to start, rather than join the user's session.
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         // Starting a daemon need not wait for the login shell.
         .env("ORIEL_SKIP_SHELL_ENV", "1")
         .stdin(Stdio::null())

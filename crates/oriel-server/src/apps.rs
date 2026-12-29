@@ -1,4 +1,4 @@
-//! XDG `.desktop` application and icon discovery for the Oriel launcher.
+//! XDG `.desktop` application and icon discovery.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

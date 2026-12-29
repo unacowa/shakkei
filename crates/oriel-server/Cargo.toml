@@ -14,7 +14,6 @@ opus.workspace = true
 pipewire.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
-reis.workspace = true
 oriel-proto = { workspace = true, features = ["gpu-encoder"] }
 rustls.workspace = true
 serde.workspace = true
@@ -25,16 +24,15 @@ futures-util.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wayland-client.workspace = true
-wayland-protocols.workspace = true
-wayland-protocols-plasma.workspace = true
 zbus.workspace = true
 # Same version smithay uses; see x11_selection.rs.
 x11rb = "0.13"
 
 [dev-dependencies]
-# The real client, without its GTK launcher, drives the server in tests/loopback.rs.
+# The real client, without GTK, drives the server in tests/loopback.rs.
 oriel-client = { path = "../oriel-client", default-features = false }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 
 [lints]
 workspace = true
