@@ -240,7 +240,6 @@ impl VideoSender {
                 used_lossy: frame.used_lossy,
                 is_refresh: out.is_refresh,
                 ack_timed_out: out.ack_timed_out,
-                send_elapsed,
                 budget,
                 congested: recently_congested,
                 max_quality: self.max_quality(),

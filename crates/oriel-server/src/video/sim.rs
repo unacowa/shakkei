@@ -329,7 +329,7 @@ impl Sim {
                 }
                 continue;
             }
-            let waited = wait_from.take().is_some();
+            wait_from = None;
             if kind == Kind::Frame {
                 let idle = Duration::from_secs_f64(t - last_sent_at);
                 pacer.rested(&moment(t), idle, MAX_QUALITY);
@@ -367,7 +367,6 @@ impl Sim {
             let budget = pacer.sending(&moment(t), congested, pts_ns, bytes);
             let answer = self.client.receive(self.net.carry(t, bytes));
             if kind == Kind::Refresh && refinements_left == 0 {
-                pacer.refined(instant(t), MAX_QUALITY, waited);
                 self.refined_after.push(answer.decoded - last_sent_at);
             }
             let back = self.net.round_trip / 2.0;
@@ -403,7 +402,6 @@ impl Sim {
                     used_lossy: kind != Kind::Refresh && !self.lossless,
                     is_refresh: kind == Kind::Refresh,
                     ack_timed_out,
-                    send_elapsed: Duration::from_secs_f64(blocked),
                     budget,
                     congested,
                     max_quality: MAX_QUALITY,
@@ -649,4 +647,31 @@ fn frames_that_do_not_follow_the_quality_do_not_queue() {
     let late = since(&sent, 2.0);
     assert!(longest_queue_ms(&late) < 50.0);
     assert!(per_second(&late, 4.0) > 20.0);
+}
+
+fn before(sent: &[Sent], until: f64) -> Vec<Sent> {
+    sent.iter().copied().filter(|s| s.t < until).collect()
+}
+
+#[test]
+fn little_queues_before_the_rate_of_a_slow_link_is_known() {
+    // (Mbit/s, round trip in ms, bytes of a frame, lossless, the longest queue allowed in ms)
+    // The first frame is as large as on a fast link: 193 kB take 771 ms at 2 Mbit/s. Nothing
+    // may add to that, and frames that the quality cannot shrink may not pile up.
+    for (mbit, round_trip_ms, bytes, lossless, at_most) in [
+        (2.0, 100.0, 250e3, false, 775.0),
+        (5.0, 60.0, 250e3, false, 310.0),
+        (20.0, 40.0, 250e3, false, 80.0),
+        (2.0, 100.0, 3e3, false, 15.0),
+        (20.0, 40.0, 100e3, true, 70.0),
+        (2.0, 100.0, 30e3, true, 240.0),
+    ] {
+        let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], round_trip_ms);
+        sim.frame_bytes = bytes;
+        sim.lossless = lossless;
+        let sent = sim.run(6.0);
+        show("start", &sent, 6.0);
+        assert!(longest_queue_ms(&before(&sent, 2.0)) < at_most);
+        assert!(longest_queue_ms(&since(&sent, 2.0)) < at_most.min(140.0));
+    }
 }

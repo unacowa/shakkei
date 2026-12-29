@@ -30,8 +30,6 @@ use super::VideoSettings;
 /// latency bounded.
 pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 3;
 
-const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
-
 pub(crate) fn prune_acked_pts(in_flight_pts: &mut VecDeque<u64>, acked_pts: u64) {
     while in_flight_pts.front().is_some_and(|&pts| pts <= acked_pts) {
         in_flight_pts.pop_front();
@@ -138,8 +136,6 @@ pub(crate) struct SentFrame {
     pub(crate) used_lossy: bool,
     pub(crate) is_refresh: bool,
     pub(crate) ack_timed_out: bool,
-    /// How long writing it took, with the wait for the bandwidth cap.
-    pub(crate) send_elapsed: Duration,
     /// What `Pacer::sending` returned for it.
     pub(crate) budget: Option<f64>,
     /// What `Pacer::recently_congested` said before it was written.
@@ -245,11 +241,6 @@ impl Pacer {
             .map(|t| now.saturating_duration_since(t))
     }
 
-    fn congestion_cooled(&self, now: Instant) -> bool {
-        self.since_congestion(now)
-            .is_none_or(|t| t >= CONGESTION_COOLDOWN)
-    }
-
     /// Whether the next frame must wait for earlier ones to arrive. `live_rtt` is the latest
     /// round trip, asked for only when it matters.
     pub(crate) fn must_wait(
@@ -301,12 +292,12 @@ impl Pacer {
     fn max_in_flight_frames(&self, at: &Moment, resizing: bool, live_rtt: Duration) -> usize {
         let live_queue_delay = self.link.queue_delay(live_rtt, self.net_min_rtt);
         let recently_congested = self.recently_congested(at);
-        // Once the network's rate is known, `has_room` keeps the queue short.
+        // Once the network's rate is known, `has_room` keeps the queue short. Before that, round
+        // trips that got longer are the only sign that the frames are too large for the link:
+        // then each waits for the one before, until enough of them arrived to tell the rate.
         let rate_known = self.link_rate().bytes_per_second().is_some();
         let queueing = !rate_known && live_queue_delay > Duration::from_millis(10);
-        if resizing
-            || (recently_congested && queueing)
-            || (at.audio_active && live_queue_delay > Duration::from_millis(10))
+        if resizing || queueing || (at.audio_active && live_queue_delay > Duration::from_millis(10))
         {
             1
         } else if recently_congested {
@@ -323,21 +314,19 @@ impl Pacer {
         }
     }
 
-    /// The window changes again after `idle_for` without a frame. If that was long and without
-    /// recent congestion, restore quality so a past burst never leaves the window stuck in
-    /// low-quality mode. While audio is active on a link that has already seen congestion, wait
-    /// longer and keep the proven ceiling so scrolling bursts don't repeatedly re-flood the link.
+    /// The window changes again after `idle_for` without a frame. While the link's rate is not
+    /// known, a long pause without recent congestion restores the quality, so that a past burst
+    /// never leaves the window coarse; with audio playing on a link that has seen congestion,
+    /// only a longer one. Once the rate is known, it says what the next frame can be: raising
+    /// the quality here would send one frame the link has to queue.
     pub(crate) fn rested(&mut self, at: &Moment, idle_for: Duration, max_quality: u8) {
         const IDLE_QUALITY_RESET: Duration = Duration::from_millis(1500);
         const IDLE_QUALITY_RESET_AUDIO_CONGESTED: Duration = Duration::from_secs(6);
-        let keep_ceiling = at.audio_active && self.last_congestion.is_some();
-        let idle_reset_delay = if keep_ceiling {
+        let idle_reset_delay = if at.audio_active && self.last_congestion.is_some() {
             IDLE_QUALITY_RESET_AUDIO_CONGESTED
         } else {
             IDLE_QUALITY_RESET
         };
-        // Once the link's rate is known, it says what the next frame can be: raising the quality
-        // here would send one frame the link has to queue.
         let rate_known = self.link_rate().frame_budget().is_some();
         if !rate_known
             && idle_for >= idle_reset_delay
@@ -345,17 +334,9 @@ impl Pacer {
                 .since_congestion(at.now)
                 .is_none_or(|t| t >= idle_reset_delay)
         {
-            self.quality.rested(max_quality, keep_ceiling);
+            self.quality.rested(max_quality);
         }
         self.quality.apply_max_quality(max_quality);
-    }
-
-    /// The window got its exact pixels. `waited`: they had to wait for room on the network.
-    pub(crate) fn refined(&mut self, now: Instant, max_quality: u8, waited: bool) {
-        if self.link_rate().frame_budget().is_none() {
-            self.quality
-                .refined(max_quality, !waited && self.congestion_cooled(now));
-        }
     }
 
     /// A frame is about to be written. Returns how large a frame the link carries in a frame's
@@ -405,14 +386,13 @@ impl Pacer {
             delta_lost,
             delta_ce,
         };
-        // A lost packet counts as a congestion event too, so stray losses are neither.
-        let (delta_lost, delta_ce) = if delta_lost > 0 && !self.link.loses_packets() {
-            (0, 0)
+        // Stray losses, as on Wi-Fi, are not congestion.
+        let delta_lost = if self.link.loses_packets() {
+            delta_lost
         } else {
-            (delta_lost, delta_ce)
+            0
         };
         if !frame.is_refresh {
-            let congestion_cooled = self.congestion_cooled(now);
             let fits = frame
                 .budget
                 .map(|budget| budget / frame.bytes.max(1) as f64);
@@ -420,12 +400,7 @@ impl Pacer {
                 max_quality: frame.max_quality,
                 used_lossy: frame.used_lossy,
                 ack_timed_out: frame.ack_timed_out,
-                send_elapsed: frame.send_elapsed,
-                net_queue_delay,
                 delta_lost,
-                delta_ce,
-                congestion_cooled,
-                audio_active: at.audio_active,
                 fits,
             }) {
                 self.last_congestion = Some(now);

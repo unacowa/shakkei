@@ -15,22 +15,13 @@
     clippy::unwrap_used
 )]
 
-use std::time::Duration;
-
 use super::VideoSettings;
 
-const CEILING_PROBE_STREAK: u32 = 15;
-const CEILING_PROBE_STREAK_AUDIO: u32 = 45;
-
+/// The quality of a window's lossy frames. Until the link's rate is known it is the one the
+/// settings start with: guessing from delays would take them for a full link on a mobile one.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VideoQualityState {
     pub(crate) quality: u8,
-    pub(crate) quality_ceiling: u8,
-    clean_lossy_streak: u32,
-    backpressure_streak: u8,
-    /// Exponential probe backoff (`0..=2` -> 45/90/180 frames) while audio is active so
-    /// video stays at a stable rate instead of repeatedly probing into packet loss.
-    audio_probe_backoff: u8,
     min_quality: u8,
     start_quality: u8,
 }
@@ -40,10 +31,6 @@ impl VideoQualityState {
         let max_q = max_quality.clamp(settings.min_quality, 95);
         Self {
             quality: settings.start_quality.min(max_q),
-            quality_ceiling: max_q,
-            clean_lossy_streak: 0,
-            backpressure_streak: 0,
-            audio_probe_backoff: 0,
             min_quality: settings.min_quality,
             start_quality: settings.start_quality,
         }
@@ -54,163 +41,41 @@ impl VideoQualityState {
     }
 
     pub(crate) fn apply_max_quality(&mut self, max_quality: u8) {
+        self.quality = self.quality.min(self.limit(max_quality));
+    }
+
+    /// The window changes again after a pause, and the link's rate is not known: what overdue
+    /// answers took from the quality must not leave it coarse.
+    pub(crate) fn rested(&mut self, max_quality: u8) {
         let max_q = self.limit(max_quality);
-        self.quality_ceiling = self.quality_ceiling.min(max_q);
-        self.quality = self.quality.min(max_q);
+        self.quality = self.quality.max(self.start_quality).min(max_q);
     }
 
-    /// The window changes again after a pause: a past burst must not leave it coarse.
-    /// `keep_ceiling` holds on to what the link was seen to carry.
-    pub(crate) fn rested(&mut self, max_quality: u8, keep_ceiling: bool) {
-        if !keep_ceiling {
-            self.quality_ceiling = self.limit(max_quality);
-        }
-        self.quality = self
-            .quality
-            .max(self.start_quality.min(self.quality_ceiling))
-            .min(self.quality_ceiling);
-        self.clean_lossy_streak = 0;
-        self.backpressure_streak = 0;
-    }
-
-    /// The window got its exact pixels. `raise`: nothing stood in their way.
-    pub(crate) fn refined(&mut self, max_quality: u8, raise: bool) {
-        let max_q = self.limit(max_quality);
-        self.quality_ceiling = self.quality_ceiling.saturating_add(12).min(max_q);
-        if raise {
-            self.quality = self.quality.saturating_add(20).min(self.quality_ceiling);
-        }
-    }
-
-    /// Link-agnostic adaptive DCT quality controller driven by QUIC transport signals
-    /// (`net_queue_delay`, packet loss, ECN/congestion events, and send-stream backpressure)
-    /// rather than post-decode `FrameAck` latency, so decode-bound frames on loopback,
-    /// 1 Gbps Ethernet, or Wi-Fi 6 pace frame rate via `MAX_IN_FLIGHT_FRAMES` instead of
-    /// dropping resolution. Tightens queueing thresholds and slows ceiling probing while
-    /// audio playback is active so video bursts never starve 20ms Opus audio on weak Wi-Fi.
-    /// Returns `true` when a congestion cut occurred.
+    /// A frame was sent. Returns `true` when the quality was cut because the network is not
+    /// getting it through.
     pub(crate) fn step(&mut self, input: VideoQualityInput) -> bool {
         let max_q = self.limit(input.max_quality);
         self.apply_max_quality(max_q);
-        if let Some(fits) = input.fits {
-            // The rate says what the next frame can be. It needs no guessing from delays, which a
-            // mobile link varies without being full.
-            if input.ack_timed_out || input.delta_lost >= 3 {
-                self.quality = self.quality.saturating_sub(14).max(self.min_quality);
-                return true;
-            }
-            if input.used_lossy {
-                /// Quality that doubles the size of a frame: six steps of the H.264 quantizer.
-                const DOUBLE: f64 = 18.0;
-                /// Grow slowly: the next frame may change more than this one.
-                const MOST_UP: f64 = 4.0;
-                let step = (fits.max(1e-3).log2() * DOUBLE).min(MOST_UP);
-                let quality = (f64::from(self.quality) + step).round();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped to the range of the quality"
-                )]
-                let quality = quality.clamp(self.min_quality.into(), max_q.into()) as u8;
-                self.quality = quality;
-            }
-            return false;
-        }
-        let (mild_send, med_send, hard_send) = if input.audio_active {
-            (
-                Duration::from_millis(15),
-                Duration::from_millis(25),
-                Duration::from_millis(50),
-            )
-        } else {
-            (
-                Duration::from_millis(20),
-                Duration::from_millis(30),
-                Duration::from_millis(60),
-            )
-        };
-        let (mild_q, med_q, hard_q, clean_q) = if input.audio_active {
-            (
-                Duration::from_millis(10),
-                Duration::from_millis(20),
-                Duration::from_millis(40),
-                Duration::from_millis(8),
-            )
-        } else {
-            (
-                Duration::from_millis(15),
-                Duration::from_millis(30),
-                Duration::from_millis(65),
-                Duration::from_millis(12),
-            )
-        };
-        let send_stalled = input.send_elapsed > mild_send;
-        if input.net_queue_delay > mild_q || send_stalled {
-            self.backpressure_streak = self.backpressure_streak.saturating_add(1);
-        } else {
-            self.backpressure_streak = 0;
-        }
-
-        if input.ack_timed_out
-            || input.send_elapsed > hard_send
-            || input.net_queue_delay > hard_q
-            || input.delta_lost >= 3
-        {
-            self.quality_ceiling = self.quality.saturating_sub(6).max(self.min_quality);
+        if input.ack_timed_out || input.delta_lost >= 3 {
             self.quality = self.quality.saturating_sub(14).max(self.min_quality);
-            self.clean_lossy_streak = 0;
-            self.backpressure_streak = 0;
-            if input.audio_active {
-                self.audio_probe_backoff = self.audio_probe_backoff.saturating_add(1).min(2);
-            }
             return true;
         }
-        if input.send_elapsed > med_send
-            || input.net_queue_delay > med_q
-            || input.delta_lost > 0
-            || input.delta_ce > 0
-        {
-            self.quality_ceiling = self.quality.saturating_sub(3).max(self.min_quality);
-            self.quality = self.quality.saturating_sub(8).max(self.min_quality);
-            self.clean_lossy_streak = 0;
-            self.backpressure_streak = 0;
-            if input.audio_active {
-                self.audio_probe_backoff = self.audio_probe_backoff.saturating_add(1).min(2);
-            }
-            return true;
-        }
-        if input.used_lossy && self.backpressure_streak >= 3 {
-            self.quality_ceiling = self.quality.saturating_sub(2).max(self.min_quality);
-            self.quality = self.quality.saturating_sub(4).max(self.min_quality);
-            self.clean_lossy_streak = 0;
-            self.backpressure_streak = 0;
-            return true;
-        }
-        let probe_streak = if input.audio_active {
-            CEILING_PROBE_STREAK_AUDIO << self.audio_probe_backoff
-        } else {
-            CEILING_PROBE_STREAK
-        };
-        if input.used_lossy
-            && input.delta_lost == 0
-            && input.delta_ce == 0
-            && !send_stalled
-            && input.net_queue_delay <= clean_q
-            && input.congestion_cooled
-        {
-            self.clean_lossy_streak = self.clean_lossy_streak.saturating_add(1);
-            if self.quality < self.quality_ceiling {
-                if self.clean_lossy_streak.is_multiple_of(2) {
-                    self.quality = (self.quality + 2).min(self.quality_ceiling);
-                }
-            } else if self.clean_lossy_streak >= probe_streak {
-                // Probe above the last congestion point so video recovers out of Half-Res
-                // cleanly when bandwidth headroom returns.
-                self.clean_lossy_streak = 0;
-                self.quality_ceiling = (self.quality_ceiling + 2).min(max_q);
-                self.quality = (self.quality + 2).min(self.quality_ceiling);
-                self.audio_probe_backoff = self.audio_probe_backoff.saturating_sub(1);
-            }
+        // The rate says what the next frame can be. It needs no guessing from delays, which a
+        // mobile link varies without being full.
+        if let (Some(fits), true) = (input.fits, input.used_lossy) {
+            /// Quality that doubles the size of a frame: six steps of the H.264 quantizer.
+            const DOUBLE: f64 = 18.0;
+            /// Grow slowly: the next frame may change more than this one.
+            const MOST_UP: f64 = 4.0;
+            let step = (fits.max(1e-3).log2() * DOUBLE).min(MOST_UP);
+            let quality = (f64::from(self.quality) + step).round();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to the range of the quality"
+            )]
+            let quality = quality.clamp(self.min_quality.into(), max_q.into()) as u8;
+            self.quality = quality;
         }
         false
     }
@@ -221,12 +86,8 @@ pub(crate) struct VideoQualityInput {
     pub(crate) max_quality: u8,
     pub(crate) used_lossy: bool,
     pub(crate) ack_timed_out: bool,
-    pub(crate) send_elapsed: Duration,
-    pub(crate) net_queue_delay: Duration,
+    /// Packets lost since the frame before, if that is more than the link loses anyway.
     pub(crate) delta_lost: u64,
-    pub(crate) delta_ce: u64,
-    pub(crate) congestion_cooled: bool,
-    pub(crate) audio_active: bool,
     /// How many times the frame would have fitted the network's rate, once that is known.
     pub(crate) fits: Option<f64>,
 }
@@ -247,13 +108,7 @@ mod tests {
             max_quality: 90,
             used_lossy: true,
             ack_timed_out: false,
-            // Long delays alone do not matter then.
-            send_elapsed: Duration::from_millis(80),
-            net_queue_delay: Duration::from_millis(80),
             delta_lost: 0,
-            delta_ce: 0,
-            congestion_cooled: true,
-            audio_active: false,
             fits: Some(fits),
         };
         // Twice too large: down at once by what halves the size.
@@ -277,66 +132,41 @@ mod tests {
     }
 
     #[test]
-    fn video_quality_uses_transport_congestion_and_ignores_decode_only_latency() {
+    fn video_quality_waits_for_the_link_rate() {
         let default_max = oriel_proto::StreamLimits::default().max_video_quality;
+        let start = settings().start_quality;
         let mut st = VideoQualityState::new(&settings(), default_max);
-        let uncongested = VideoQualityInput {
+        let unknown = VideoQualityInput {
             max_quality: default_max,
             used_lossy: true,
             ack_timed_out: false,
-            send_elapsed: Duration::from_millis(1),
-            net_queue_delay: Duration::from_millis(1),
             delta_lost: 0,
-            delta_ce: 0,
-            congestion_cooled: true,
-            audio_active: false,
             fits: None,
         };
-        assert!(!st.step(uncongested));
-        assert_eq!(st.quality, settings().start_quality);
-
-        // Mild sustained network queueing cuts quality after 3 frames.
-        let mild = VideoQualityInput {
-            net_queue_delay: Duration::from_millis(18),
-            ..uncongested
-        };
-        assert!(!st.step(mild));
-        assert!(!st.step(mild));
-        assert!(st.step(mild));
-        let after_mild = st.quality;
-        assert!(after_mild < settings().start_quality);
-
-        // Packet loss cuts immediately.
-        let loss = VideoQualityInput {
-            delta_lost: 1,
-            ..uncongested
-        };
-        assert!(st.step(loss));
-        assert!(st.quality < after_mild);
-
-        // Uncongested transport climbs back toward configured max quality without a byte cap.
-        for _ in 0..160 {
-            assert!(!st.step(uncongested));
+        for _ in 0..100 {
+            assert!(!st.step(unknown));
         }
-        assert_eq!(st.quality, default_max);
-        assert_eq!(st.quality_ceiling, default_max);
-
-        // Lowering max_quality clamps both quality and ceiling immediately.
-        let capped = VideoQualityInput {
+        assert_eq!(st.quality, start);
+        // Answers that do not come and lost packets cut it, with or without a rate.
+        assert!(st.step(VideoQualityInput {
+            ack_timed_out: true,
+            ..unknown
+        }));
+        assert!(st.step(VideoQualityInput {
+            delta_lost: 3,
+            fits: Some(2.0),
+            ..unknown
+        }));
+        assert_eq!(st.quality, start - 28);
+        st.rested(default_max);
+        assert_eq!(st.quality, start);
+        // Lowering max_quality clamps at once.
+        assert!(!st.step(VideoQualityInput {
             max_quality: 72,
-            ..uncongested
-        };
-        assert!(!st.step(capped));
+            ..unknown
+        }));
         assert_eq!(st.quality, 72);
-        assert_eq!(st.quality_ceiling, 72);
-
-        // With active audio, 22ms queueing cuts immediately instead of waiting 3 frames.
-        let audio_q = VideoQualityInput {
-            net_queue_delay: Duration::from_millis(22),
-            audio_active: true,
-            ..capped
-        };
-        assert!(st.step(audio_q));
-        assert!(st.quality < 72);
+        st.rested(72);
+        assert_eq!(st.quality, 72);
     }
 }

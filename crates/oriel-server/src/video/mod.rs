@@ -195,7 +195,6 @@ enum Work {
 
 /// How the wait for room on the network went.
 struct Waited {
-    waited: bool,
     ack_timed_out: bool,
     elapsed: Duration,
     /// Whether audio was playing when the wait began.
@@ -369,7 +368,6 @@ impl Pipeline {
             }
         }
         Ok(Waited {
-            waited,
             ack_timed_out,
             elapsed: if waited {
                 start.elapsed()
@@ -421,7 +419,7 @@ impl Pipeline {
     }
 
     /// Better pixels for what the window shows since it stopped changing.
-    async fn encode_refresh(&mut self, waited: &Waited) -> Result<Option<Encoded>, Ended> {
+    async fn encode_refresh(&mut self) -> Result<Option<Encoded>, Ended> {
         // Re-check mailbox in case a new frame arrived while waiting for credit.
         if self.has_new_frame() {
             self.refining_stage = None;
@@ -450,10 +448,6 @@ impl Pipeline {
         self.encoder = Some(enc);
         if next_stage.is_none() {
             self.refining_stage = None;
-            let max_quality = self.tx.max_quality();
-            self.tx
-                .pacer
-                .refined(Instant::now(), max_quality, waited.waited);
         } else if next_stage != self.refining_stage {
             // Stage 1 finished; wait until `full_quality_after` before Stage 2 lossless lock-in.
             self.refining_stage = None;
@@ -559,7 +553,7 @@ impl Pipeline {
             let prev_motion_frame_at = self.last_motion_frame_at;
             let encoded = match work {
                 Work::Detail => self.encode_detail().await?,
-                Work::Refresh => self.encode_refresh(&waited).await?,
+                Work::Refresh => self.encode_refresh().await?,
                 Work::Frame => self.encode_latest(&waited).await?,
             };
             let Some(encoded) = encoded else {
