@@ -30,7 +30,9 @@ use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle, Se
 use crate::damage::FrameDamage;
 use crate::media::WindowVideoEncoder;
 use crate::video::link_rate::LinkRate;
-use crate::video::{spawn_window_video_pipeline, RawVideoFrame, WindowVideoPipeline};
+use crate::video::{
+    spawn_window_video_pipeline, RawVideoFrame, VideoSettings, WindowVideoPipeline,
+};
 
 /// A single-use session token waiting to be used.
 #[derive(Debug, Clone)]
@@ -2851,6 +2853,7 @@ impl EventForwarder {
                 let pipeline = self.video_pipelines.entry(window_id).or_insert_with(|| {
                     spawn_window_video_pipeline(
                         window_id,
+                        VideoSettings::from(&config::get().performance),
                         conn.clone(),
                         selected_codec,
                         session_start,
