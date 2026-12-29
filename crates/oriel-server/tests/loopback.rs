@@ -47,6 +47,9 @@ fn window_events() -> Vec<CompositorEvent> {
             app_id: "test.loopback".into(),
             width: WIDTH,
             height: HEIGHT,
+            maximized: false,
+            fullscreen: false,
+            server_side_decoration: false,
         },
         CompositorEvent::FrameCommitted {
             window_id: WINDOW,
@@ -853,6 +856,9 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
         app_id: "test.loopback".into(),
         width: WIDTH,
         height: HEIGHT,
+        maximized: false,
+        fullscreen: false,
+        server_side_decoration: false,
     };
     write_control_message(&mut send, &created).await.unwrap();
 

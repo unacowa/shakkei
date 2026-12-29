@@ -166,7 +166,7 @@ pub struct TileRect {
     pub th: u32,
 }
 
-const YUV444_WGSL: &str = include_str!("shaders/yuv444.wgsl");
+const YUV_WGSL: &str = include_str!("shaders/yuv.wgsl");
 
 pub(crate) struct VramPipelines {
     yuv_bgl: wgpu::BindGroupLayout,
@@ -381,8 +381,8 @@ impl VramPipelines {
         });
 
         let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bgra_to_yuv444.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(YUV444_WGSL.into()),
+            label: Some("bgra_to_yuv.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(YUV_WGSL.into()),
         });
         let yuv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vram_yuv_bgl"),
@@ -394,10 +394,10 @@ impl VramPipelines {
             immediate_size: 0,
         });
         let yuv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("bgra_to_yuv444_pipeline"),
+            label: Some("bgra_to_yuv_pipeline"),
             layout: Some(&yuv_pl),
             module: &yuv_shader,
-            entry_point: Some("bgra_to_yuv444"),
+            entry_point: Some("bgra_to_yuv"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -462,12 +462,22 @@ pub struct ExportedDmabufTexture {
     pub bgra_format: bool,
 }
 
-/// A frame as 4:4:4 YUV in memory the CPU can read, on any thread.
+/// A frame as YUV in memory the CPU can read, on any thread.
 pub struct YuvCopy {
     buffer: wgpu::Buffer,
     bytes: u64,
     /// Bytes per row.
     pub stride: usize,
+}
+
+/// The size of a frame as YUV: 4:4:4 if it has half the size, else 4:2:0.
+fn yuv_bytes(stride_words: u32, rows: u32, half_size: bool) -> u64 {
+    let luma = u64::from(stride_words) * 4 * u64::from(rows);
+    if half_size {
+        luma * 3
+    } else {
+        luma / 2 * 3
+    }
 }
 
 impl YuvCopy {
@@ -1609,7 +1619,7 @@ impl VramWindowState {
 
         // Going to the GPU once for both saves waiting for it a second time.
         self.yuv_ready =
-            expect_picture.and_then(|half| Some((half, self.record_yuv444(&mut enc, half)?)));
+            expect_picture.and_then(|half| Some((half, self.record_yuv(&mut enc, half)?)));
         let scan_buf = self.scan_buf.as_ref()?;
         let scan_staging = self.scan_staging.as_ref()?;
 
@@ -2312,9 +2322,9 @@ impl VramWindowState {
         Some(out)
     }
 
-    /// Convert the current frame to 4:4:4 YUV, for the CPU to read. With `half_size`, each pixel
-    /// is the mean of four.
-    pub fn read_cur_yuv444(&mut self, half_size: bool) -> Option<YuvCopy> {
+    /// Convert the current frame to YUV, for the CPU to read: 4:2:0 of an even width and height, or
+    /// with `half_size` 4:4:4, each pixel the mean of four.
+    pub fn read_cur_yuv(&mut self, half_size: bool) -> Option<YuvCopy> {
         let ready = self.yuv_ready.take();
         let buffer = match ready {
             Some((half, copy)) if half == half_size => copy,
@@ -2326,13 +2336,13 @@ impl VramWindowState {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("vram_yuv_enc"),
                         });
-                let copy = self.record_yuv444(&mut enc, half_size)?;
+                let copy = self.record_yuv(&mut enc, half_size)?;
                 self.engine.queue().submit(Some(enc.finish()));
                 copy
             }
         };
         let (stride_words, rows) = self.yuv_layout(half_size);
-        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let bytes = yuv_bytes(stride_words, rows, half_size);
         let (tx, rx) = std::sync::mpsc::channel();
         buffer
             .slice(..bytes)
@@ -2359,18 +2369,18 @@ impl VramWindowState {
         }
     }
 
-    /// Words per row and rows of one plane of the current frame as YUV.
+    /// Words per row and rows of the luma of the current frame as YUV.
     fn yuv_layout(&self, half_size: bool) -> (u32, u32) {
-        let scale = 1 + u32::from(half_size);
-        (
-            self.width.div_ceil(scale).div_ceil(4),
-            self.height.div_ceil(scale),
-        )
+        if half_size {
+            (self.width.div_ceil(8), self.height.div_ceil(2))
+        } else {
+            (self.width.div_ceil(8) * 2, self.height.next_multiple_of(2))
+        }
     }
 
-    /// Record the conversion for [`Self::read_cur_yuv444`] and the copy of its result, which is
+    /// Record the conversion for [`Self::read_cur_yuv`] and the copy of its result, which is
     /// returned.
-    fn record_yuv444(
+    fn record_yuv(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
         half_size: bool,
@@ -2379,7 +2389,7 @@ impl VramWindowState {
         let queue = self.engine.queue();
         let pipes = self.engine.vram_pipelines();
         let (stride_words, rows) = self.yuv_layout(half_size);
-        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let bytes = yuv_bytes(stride_words, rows, half_size);
         let create = |label, usage| {
             dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),

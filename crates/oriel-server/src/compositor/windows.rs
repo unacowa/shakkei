@@ -81,7 +81,8 @@ impl AppState {
     }
 
     /// Apply the client's size, scale and state for a window: configure an `xdg_toplevel`, or move
-    /// and restack an X11 window, and rescale its surfaces when the scale changed.
+    /// and restack an X11 window, and rescale its surfaces when the scale changed. A size of 0
+    /// is the app's to choose.
     pub(super) fn configure_window(
         &mut self,
         serial: Serial,
@@ -101,7 +102,7 @@ impl AppState {
         let scale = sanitize_scale(scale_factor);
         let mut scale_updated = false;
         let mut toplevel_surface: Option<WlSurface> = None;
-        self.ledger.answered(window_id);
+        self.ledger.answered(window_id, maximized, fullscreen);
         if let Some(tracked) = self.windows.get_mut(&window_id) {
             if (tracked.scale_factor - scale).abs() > 0.005 {
                 tracked.scale_factor = scale;
@@ -122,7 +123,8 @@ impl AppState {
                     "ConfigureWindow -> remote toplevel"
                 );
                 toplevel.with_pending_state(|state| {
-                    state.size = Some((width as i32, height as i32).into());
+                    state.size =
+                        (width > 0 && height > 0).then_some((width as i32, height as i32).into());
                     if maximized {
                         state.states.set(xdg_toplevel::State::Maximized);
                     } else {
@@ -159,10 +161,17 @@ impl AppState {
                 toplevel.send_pending_configure();
             }
         } else if let Some(xwin) = self.x11.windows.get_mut(&window_id) {
-            let w = width.max(1) as i32;
-            let h = height.max(1) as i32;
             let mut geo = xwin.geo;
-            geo.size = (w, h).into();
+            // X11 has no way to let an app choose, so it gets back the size it had.
+            let own_size = xwin.own_size.take().unwrap_or(geo.size);
+            geo.size = if width == 0 || height == 0 {
+                own_size
+            } else {
+                (width as i32, height as i32).into()
+            };
+            if maximized || fullscreen || tiled {
+                xwin.own_size = Some(own_size);
+            }
             let min_w = geo.loc.x + geo.size.w + 64;
             let min_h = geo.loc.y + geo.size.h + 64;
             xwin.geo = geo;
@@ -287,6 +296,7 @@ impl AppState {
     }
 
     /// Ask clients for `ask` on behalf of the app of window `window_id`.
+    /// The app hears the answer when a client configures the window.
     pub(super) fn ask(&mut self, window_id: WindowId, ask: Ask) {
         let told = self.ledger.ask(window_id, ask);
         self.tell(told);

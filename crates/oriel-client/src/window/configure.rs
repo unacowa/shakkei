@@ -128,12 +128,20 @@ impl WindowHandler for ClientApp {
             return;
         };
 
-        let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(win.width);
-        let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(win.height);
         let maximized = configure.is_maximized();
         let fullscreen = configure.is_fullscreen();
         let activated = configure.is_activated();
         let tiled = configure.is_tiled();
+        let dictated = win.maximized || win.fullscreen || win.tiled;
+        let (new_w, new_h) = match configure.new_size {
+            (Some(w), Some(h)) => (w.get(), h.get()),
+            // Only the app knows the size it had before.
+            _ if dictated && !(maximized || fullscreen || tiled) => (0, 0),
+            (w, h) => (
+                w.map_or(win.width, |v| v.get()),
+                h.map_or(win.height, |v| v.get()),
+            ),
+        };
         let resizing = configure.is_resizing();
 
         let old_size = (win.width, win.height);
@@ -163,6 +171,13 @@ impl WindowHandler for ClientApp {
             win.show(frame, &self.wl, self.gpu_buffers.as_mut());
         } else if first {
             win.show_blank(&self.wl, self.gpu_buffers.as_mut());
+        } else {
+            win.obey_geometry();
+            // Only a commit makes the acknowledged state the window's. A new size waits for its
+            // picture, and so does a tinted one: see `ClientApp::tint`.
+            if !size_changed && win.pending_resize_prev.is_none() {
+                win.window.commit();
+            }
         }
 
         if non_size_changed || size_changed || first {

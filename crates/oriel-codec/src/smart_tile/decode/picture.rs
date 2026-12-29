@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 
 use crate::smart_tile::decode::SmartTileDecoder;
-use crate::smart_tile::format::{H264_HALF_SIZE, TILE_SIZE};
+use crate::smart_tile::format::{h264_picture_size, H264_HALF_SIZE, TILE_SIZE};
 use crate::smart_tile::pixels::mark_stale;
 use crate::{h264, pool};
 
@@ -41,19 +41,16 @@ impl SmartTileDecoder {
             .context("H.264 picture is cut off")?;
         let is_listed = |tidx: usize| (listed[tidx / 8] >> (tidx % 8)) & 1 == 1;
         let keeps_alpha = |tidx: usize| (alpha_kept[tidx / 8] >> (tidx % 8)) & 1 == 1;
-        let (decoder, scale) = if half_size {
-            (&mut self.h264_half, 2)
+        let decoder = if half_size {
+            &mut self.h264_half
         } else {
-            (&mut self.h264, 1)
+            &mut self.h264
         };
         if decoder.is_none() {
             *decoder = Some(h264::Decoder::new()?);
         }
-        let picture = decoder.as_mut().unwrap().decode(
-            data,
-            width.div_ceil(scale),
-            height.div_ceil(scale),
-        )?;
+        let (columns, rows) = h264_picture_size(width, height, half_size);
+        let picture = decoder.as_mut().unwrap().decode(data, columns, rows)?;
         let t_decoded = Instant::now();
 
         let bgra = Arc::make_mut(&mut self.bgra);

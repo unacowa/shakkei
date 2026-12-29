@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,13 +560,19 @@ pub enum ControlMessage {
         selected_codec: VideoCodec,
     },
 
-    /// Server -> Client: a new `xdg_toplevel` window appeared.
+    /// Server -> Client: a new `xdg_toplevel` window appeared, or its names or
+    /// decoration changed.
     WindowCreated {
         window_id: WindowId,
         title: String,
         app_id: String,
         width: u32,
         height: u32,
+        /// The state to open the window in. A window the client has already keeps its own.
+        maximized: bool,
+        fullscreen: bool,
+        /// Whether the client's desktop draws the title bar and borders, or the app does.
+        server_side_decoration: bool,
     },
     /// Server -> Client: a toplevel's dialog relationship: the window it is a dialog of
     /// (`xdg_toplevel.set_parent`, X11 `WM_TRANSIENT_FOR`), `None` for an ordinary window,
@@ -613,12 +619,8 @@ pub enum ControlMessage {
     },
     /// Server -> Client: remote app requested the compositor window menu (`xdg_toplevel.show_window_menu`).
     ShowWindowMenu { window_id: WindowId, x: i32, y: i32 },
-    /// Server -> Client: remote app requested server-side or client-side decorations (`zxdg_toplevel_decoration_v1`).
-    SetDecorationMode {
-        window_id: WindowId,
-        server_side: bool,
-    },
-    /// Server -> Client or Client -> Server: window size/state update.
+    /// Server -> Client or Client -> Server: window size/state update. A size of 0 leaves it to
+    /// the app, as in `xdg_toplevel.configure`.
     WindowConfigured {
         window_id: WindowId,
         width: u32,
@@ -1550,6 +1552,9 @@ mod tests {
             app_id: "Alacritty".into(),
             width: 1280,
             height: 720,
+            maximized: true,
+            fullscreen: false,
+            server_side_decoration: true,
         };
 
         write_control_message(&mut tx, &original).await.unwrap();

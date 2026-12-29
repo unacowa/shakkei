@@ -13,7 +13,7 @@ use oriel_proto::{FrameRect, WindowId};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Logical, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{Logical, Rectangle, Size, SERIAL_COUNTER};
 use smithay::wayland::selection::data_device::{
     request_data_device_client_selection, set_data_device_selection,
 };
@@ -76,6 +76,8 @@ impl Default for X11 {
 pub(super) struct TrackedX11Window {
     pub(super) surface: X11Surface,
     pub(super) geo: Rectangle<i32, Logical>,
+    /// The size to go back to, while the client's desktop decides it (maximized, for one).
+    pub(super) own_size: Option<Size<i32, Logical>>,
     /// Whether the window asked to be modal before it was mapped; see
     /// [`crate::x11_selection::X11Display::is_modal`].
     pub(super) modal_at_map: bool,
@@ -517,6 +519,8 @@ impl XwmHandler for AppState {
         if let Some(ref wl) = wl_opt {
             self.surface_to_window.insert(wl.id(), window_id);
         }
+        // Before mapping, a window asks with its `_NET_WM_STATE` instead of a message.
+        let (maximized, fullscreen) = (window.is_maximized(), window.is_fullscreen());
         self.x11.id_by_win.insert(x11_win, window_id);
         self.x11.last_focused = Some(window_id);
         self.x11.windows.insert(
@@ -524,10 +528,17 @@ impl XwmHandler for AppState {
             TrackedX11Window {
                 surface: window,
                 geo,
+                own_size: None,
                 modal_at_map,
             },
         );
         self.ledger.add_toplevel(window_id, ssd);
+        if maximized {
+            self.ask(window_id, Ask::Maximized(true));
+        }
+        if fullscreen {
+            self.ask(window_id, Ask::Fullscreen(true));
+        }
         if let Some(wl) = wl_opt {
             self.recomposite_x11_window(window_id, &wl);
         }
@@ -583,6 +594,7 @@ impl XwmHandler for AppState {
                 TrackedX11Window {
                     surface: window,
                     geo,
+                    own_size: None,
                     // Override-redirect: not managed, so never modal.
                     modal_at_map: false,
                 },

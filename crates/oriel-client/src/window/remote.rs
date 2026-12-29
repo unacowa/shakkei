@@ -6,7 +6,11 @@ use oriel_proto::{ControlMessage, FrameRect, WindowId};
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::seat::pointer::CursorIcon;
 use smithay_client_toolkit::shell::{
-    xdg::{popup::Popup, window::Window, XdgSurface},
+    xdg::{
+        popup::Popup,
+        window::{DecorationMode, Window},
+        XdgSurface,
+    },
     WaylandSurface,
 };
 use tracing::warn;
@@ -29,6 +33,8 @@ use super::stats_overlay::StatsOverlay;
 
 pub(super) struct RemoteWindow {
     pub(super) window: Window,
+    /// Who was asked to draw the title bar.
+    pub(super) decoration: DecorationMode,
     pub(super) viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     pub(super) raw_scale: f64,
@@ -39,6 +45,7 @@ pub(super) struct RemoteWindow {
     pub(super) applied_icon: Option<AppliedWindowIcon>,
     pub(super) has_pixel_icon: bool,
     pub(super) configured: bool,
+    /// 0, like `height`, until the app has drawn in a size that was left to it.
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) maximized: bool,
@@ -76,9 +83,11 @@ impl RemoteWindow {
         (raw_scale, effective_scale): (f64, f64),
         (title, app_id): (String, String),
         (width, height): (u32, u32),
+        decoration: DecorationMode,
     ) -> Self {
         Self {
             window,
+            decoration,
             viewport,
             fractional_scale,
             raw_scale,
@@ -157,16 +166,54 @@ impl RemoteWindow {
             logical_height: shape.logical_height.max(1),
             ..*shape
         };
+        self.frame_size = (shape.logical_width, shape.logical_height);
+        self.geometry = shape.geometry;
+        if self.width == 0 || self.height == 0 {
+            (self.width, self.height) = (shape.geometry.width, shape.geometry.height);
+        }
         apply_frame_rects(
             self.window.xdg_surface(),
             self.window.wl_surface(),
             compositor,
-            &shape,
+            &FrameShape {
+                geometry: self.host_geometry(),
+                ..shape
+            },
             &mut self.input_bounds,
             &mut self.opaque,
         );
-        self.frame_size = (shape.logical_width, shape.logical_height);
-        self.geometry = shape.geometry;
+    }
+
+    fn host_geometry(&self) -> FrameRect {
+        let dictated = (self.maximized || self.fullscreen).then_some((self.width, self.height));
+        host_geometry(self.geometry, dictated)
+    }
+
+    /// The host compositor gave the window a new size or state, and may see a commit before
+    /// the app has drawn for it.
+    pub(super) fn obey_geometry(&self) {
+        set_geometry(self.window.xdg_surface(), self.host_geometry());
+    }
+}
+
+fn set_geometry(xdg_surface: &xdg_surface::XdgSurface, geometry: FrameRect) {
+    xdg_surface.set_window_geometry(
+        geometry.x,
+        geometry.y,
+        geometry.width.max(1) as i32,
+        geometry.height.max(1) as i32,
+    );
+}
+
+/// The window rectangle to tell the host compositor for a frame with `geometry`. A maximized
+/// or fullscreen window has the size the host `dictated`, also while the app still draws its
+/// old one: KWin takes any other size as the window's new one, and gives it back to us.
+fn host_geometry(geometry: FrameRect, dictated: Option<(u32, u32)>) -> FrameRect {
+    let (width, height) = dictated.unwrap_or((geometry.width, geometry.height));
+    FrameRect {
+        width,
+        height,
+        ..geometry
     }
 }
 
@@ -239,12 +286,7 @@ pub(super) fn apply_frame_rects(
         input_bounds,
         opaque,
     } = shape;
-    xdg_surface.set_window_geometry(
-        geometry.x,
-        geometry.y,
-        geometry.width.max(1) as i32,
-        geometry.height.max(1) as i32,
-    );
+    set_geometry(xdg_surface, geometry);
     let full = FrameRect::full(logical_width, logical_height);
     let input_bounds = if input_bounds == full {
         None
@@ -325,6 +367,22 @@ pub(super) fn border_resize_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maximized_window_has_the_size_it_was_given_before_the_app_draws_it() {
+        let drawn = |width, height| FrameRect {
+            x: 10,
+            y: 20,
+            width,
+            height,
+        };
+        // The app's first picture, drawn before it heard that the host maximizes the window.
+        let given = Some((1920, 1044));
+        assert_eq!(host_geometry(drawn(700, 493), given), drawn(1920, 1044));
+        assert_eq!(host_geometry(drawn(1920, 1044), given), drawn(1920, 1044));
+        // Any other window is as large as the app draws it.
+        assert_eq!(host_geometry(drawn(700, 493), None), drawn(700, 493));
+    }
 
     #[test]
     fn resize_margin_means_input_past_the_window_rectangle() {
