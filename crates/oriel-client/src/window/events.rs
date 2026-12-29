@@ -77,22 +77,24 @@ impl ClientApp {
                     }
                     return;
                 }
-                let wl_surf = self.compositor_state.create_surface(&self.qh);
+                let wl_surf = self.wl.compositor_state.create_surface(&self.wl.qh);
                 let surf_id = wl_surf.id().protocol_id();
                 let viewport = self
+                    .wl
                     .viewporter
                     .as_ref()
-                    .map(|vp| vp.get_viewport(&wl_surf, &self.qh, ()));
+                    .map(|vp| vp.get_viewport(&wl_surf, &self.wl.qh, ()));
                 let fractional_scale = self
+                    .wl
                     .fractional_scale_manager
                     .as_ref()
-                    .map(|fsm| fsm.get_fractional_scale(&wl_surf, &self.qh, window_id));
+                    .map(|fsm| fsm.get_fractional_scale(&wl_surf, &self.wl.qh, window_id));
                 let initial_raw = self.current_max_output_scale();
-                let initial_effective = self.max_scale.apply(initial_raw);
-                let window = self.xdg_shell.create_window(
+                let initial_effective = self.scale.cap.apply(initial_raw);
+                let window = self.wl.xdg_shell.create_window(
                     wl_surf,
                     WindowDecorations::RequestClient,
-                    &self.qh,
+                    &self.wl.qh,
                 );
                 let title = if title.is_empty() {
                     format!("Oriel #{window_id}")
@@ -103,7 +105,7 @@ impl ClientApp {
                 if !app_id.is_empty() {
                     window.set_app_id(shown_app_id(&app_id, self.mark_windows));
                 }
-                if let Some(tags) = &self.toplevel_tag_manager {
+                if let Some(tags) = &self.wl.toplevel_tag_manager {
                     // Lets tools on this desktop tell the windows `oriel-server windows` lists.
                     tags.set_toplevel_description(
                         window.xdg_toplevel(),
@@ -116,8 +118,8 @@ impl ClientApp {
 
                 self.surface_to_remote.insert(surf_id, window_id);
                 let has_app_id = !app_id.is_empty();
-                if has_app_id && self.app_icons.is_empty() && !self.app_icons_requested {
-                    self.app_icons_requested = true;
+                if has_app_id && self.icons.apps.is_empty() && !self.icons.requested {
+                    self.icons.requested = true;
                     let _ = self.ctrl_tx.send(ControlMessage::ListApps);
                 }
                 self.windows.insert(
@@ -206,7 +208,7 @@ impl ClientApp {
                     return;
                 };
 
-                let Ok(positioner) = XdgPositioner::new(&self.xdg_shell) else {
+                let Ok(positioner) = XdgPositioner::new(&self.wl.xdg_shell) else {
                     return;
                 };
                 positioner.set_size(width.max(1) as i32, height.max(1) as i32);
@@ -224,16 +226,17 @@ impl ClientApp {
                 match Popup::new(
                     &parent_xdg,
                     &positioner,
-                    &self.qh,
-                    &self.compositor_state,
-                    &self.xdg_shell,
+                    &self.wl.qh,
+                    &self.wl.compositor_state,
+                    &self.wl.xdg_shell,
                 ) {
                     Ok(popup) => {
                         let surf_id = popup.wl_surface().id().protocol_id();
                         let viewport = self
+                            .wl
                             .viewporter
                             .as_ref()
-                            .map(|vp| vp.get_viewport(popup.wl_surface(), &self.qh, ()));
+                            .map(|vp| vp.get_viewport(popup.wl_surface(), &self.wl.qh, ()));
                         self.surface_to_remote.insert(surf_id, window_id);
                         self.popups.insert(
                             window_id,
@@ -260,7 +263,7 @@ impl ClientApp {
                 height,
             } => {
                 if let Some(rp) = self.popups.get_mut(&window_id) {
-                    if let Ok(positioner) = XdgPositioner::new(&self.xdg_shell) {
+                    if let Ok(positioner) = XdgPositioner::new(&self.wl.xdg_shell) {
                         positioner.set_size(width.max(1) as i32, height.max(1) as i32);
                         positioner.set_anchor_rect(x, y, 1, 1);
                         positioner.set_anchor(Anchor::TopLeft);
@@ -280,19 +283,22 @@ impl ClientApp {
             }
             ClientUiEvent::StartMove { window_id } => {
                 self.release_pressed_buttons(window_id);
-                if let (Some(seat), Some(win)) = (&self.seat, self.windows.get(&window_id)) {
-                    win.window.move_(seat, self.last_button_serial);
+                if let (Some(seat), Some(win)) = (&self.input.seat, self.windows.get(&window_id)) {
+                    win.window.move_(seat, self.input.last_button_serial);
                 }
             }
             ClientUiEvent::StartResize { window_id, edge } => {
                 self.release_pressed_buttons(window_id);
-                if let (Some(seat), Some(win)) = (&self.seat, self.windows.get(&window_id)) {
+                if let (Some(seat), Some(win)) = (&self.input.seat, self.windows.get(&window_id)) {
                     if let WEnum::Value(resize_edge) = WEnum::from(edge) {
                         win.window
-                            .resize(seat, self.last_button_serial, resize_edge);
+                            .resize(seat, self.input.last_button_serial, resize_edge);
                     } else {
-                        win.window
-                            .resize(seat, self.last_button_serial, ResizeEdge::BottomRight);
+                        win.window.resize(
+                            seat,
+                            self.input.last_button_serial,
+                            ResizeEdge::BottomRight,
+                        );
                     }
                 }
             }
@@ -316,7 +322,7 @@ impl ClientApp {
             ClientUiEvent::ActivateWindow {
                 window_id,
                 activation_token,
-            } => match (&self.activation, self.windows.get(&window_id)) {
+            } => match (&self.wl.activation, self.windows.get(&window_id)) {
                 (Some(activation), Some(win)) => {
                     info!(window_id, "activating window for a notification click");
                     activation.activate::<Self>(win.window.wl_surface(), activation_token);
@@ -342,13 +348,13 @@ impl ClientApp {
                 }
             }
             ClientUiEvent::ShowWindowMenu { window_id, x, y } => {
-                if let (Some(seat), Some(win)) = (&self.seat, self.windows.get(&window_id)) {
+                if let (Some(seat), Some(win)) = (&self.input.seat, self.windows.get(&window_id)) {
                     win.window
-                        .show_window_menu(seat, self.last_button_serial, (x, y));
+                        .show_window_menu(seat, self.input.last_button_serial, (x, y));
                 }
             }
             ClientUiEvent::TextField { window_id, field } => {
-                self.text_input.set_field(window_id, field);
+                self.input.text_input.set_field(window_id, field);
             }
             ClientUiEvent::SetDecorationMode {
                 window_id,
@@ -381,7 +387,7 @@ impl ClientApp {
                     self.surface_to_remote
                         .remove(&rp.popup.wl_surface().id().protocol_id());
                 }
-                for tool in self.tablet_tools.values_mut() {
+                for tool in self.tablets.tools.values_mut() {
                     if tool.current_window_id == Some(window_id) {
                         tool.current_window_id = None;
                         tool.border_resize_active = false;
@@ -427,19 +433,20 @@ impl ClientApp {
                             }
                             win.pending_resize_prev = None;
                         }
-                        win.apply_frame_rects(&self.compositor_state, &frame.shape);
+                        win.apply_frame_rects(&self.wl.compositor_state, &frame.shape);
                         let surf = win.window.wl_surface().clone();
-                        if let Some(presentation) = self.presentation.as_ref().filter(|_| report) {
+                        if let Some(presentation) = self.wl.presentation.as_ref().filter(|_| report)
+                        {
                             let drawn = PresentedFrame {
                                 window_id,
                                 drawn_ns: monotonic_ns(),
                             };
-                            presentation.feedback(&surf, &self.qh, drawn);
+                            presentation.feedback(&surf, &self.wl.qh, drawn);
                         }
                         draw_surface(
-                            &self.shm,
+                            &self.wl.shm,
                             self.gpu_buffers.as_mut(),
-                            &self.qh,
+                            &self.wl.qh,
                             &mut win.shm_buffers,
                             &surf,
                             win.viewport.as_ref(),
@@ -453,16 +460,16 @@ impl ClientApp {
                         apply_frame_rects(
                             rp.popup.xdg_surface(),
                             rp.popup.wl_surface(),
-                            &self.compositor_state,
+                            &self.wl.compositor_state,
                             &frame.shape,
                             &mut rp.input_bounds,
                             &mut rp.opaque,
                         );
                         let surf = rp.popup.wl_surface().clone();
                         draw_surface(
-                            &self.shm,
+                            &self.wl.shm,
                             self.gpu_buffers.as_mut(),
-                            &self.qh,
+                            &self.wl.qh,
                             &mut rp.shm_buffers,
                             &surf,
                             rp.viewport.as_ref(),
@@ -476,16 +483,18 @@ impl ClientApp {
                 visible,
                 shape_name,
             } => {
-                if window_id == self.pointer_window_id || window_id == self.focused_window_id {
+                if window_id == self.input.pointer_window_id
+                    || window_id == self.input.focused_window_id
+                {
                     let icon = shape_name
                         .parse::<CursorIcon>()
                         .unwrap_or(CursorIcon::Default);
-                    self.last_cursor = if visible {
+                    self.cursor.current = if visible {
                         ActiveCursor::Named(icon)
                     } else {
                         ActiveCursor::Hidden
                     };
-                    if !self.border_resize_active {
+                    if !self.cursor.border_resize {
                         self.apply_active_cursor();
                     }
                 }
@@ -500,8 +509,10 @@ impl ClientApp {
                 hotspot_y,
                 bgra,
             } => {
-                if window_id == self.pointer_window_id || window_id == self.focused_window_id {
-                    self.last_cursor = ActiveCursor::Bitmap {
+                if window_id == self.input.pointer_window_id
+                    || window_id == self.input.focused_window_id
+                {
+                    self.cursor.current = ActiveCursor::Bitmap {
                         width,
                         height,
                         logical_width,
@@ -510,7 +521,7 @@ impl ClientApp {
                         hotspot_y,
                         bgra,
                     };
-                    if !self.border_resize_active {
+                    if !self.cursor.border_resize {
                         self.apply_active_cursor();
                     }
                 }
@@ -520,7 +531,7 @@ impl ClientApp {
                 visible,
                 shape_name,
             } => {
-                let border_active = if let Some(tool) = self.tablet_tools.get_mut(&tool_id) {
+                let border_active = if let Some(tool) = self.tablets.tools.get_mut(&tool_id) {
                     let icon = shape_name
                         .parse::<CursorIcon>()
                         .unwrap_or(CursorIcon::Default);
@@ -547,7 +558,7 @@ impl ClientApp {
                 hotspot_y,
                 bgra,
             } => {
-                let border_active = if let Some(tool) = self.tablet_tools.get_mut(&tool_id) {
+                let border_active = if let Some(tool) = self.tablets.tools.get_mut(&tool_id) {
                     tool.last_cursor = ActiveCursor::Bitmap {
                         width,
                         height,
@@ -572,18 +583,18 @@ impl ClientApp {
                     files = clip.files.as_ref().map(Vec::len),
                     "server clipboard changed"
                 );
-                // `send_request` answers from `self.clipboard`, so it changes only along
+                // `send_request` answers from `self.clipboard.held`, so it changes only along
                 // with the source.
                 if let (Some(mgr), Some(data_device)) =
-                    (&self.data_device_manager_state, &self.data_device)
+                    (&self.clipboard.manager, &self.clipboard.device)
                 {
                     let mut mimes = clip.mime_types();
-                    mimes.push(self.source_marker.clone());
-                    let source = mgr.create_copy_paste_source(&self.qh, mimes);
-                    source.set_selection(data_device, self.last_input_serial);
-                    self.copy_paste_source = Some(source);
-                    self.clipboard = Some((clip, fetch));
-                    self.clipboard_confirmed = false;
+                    mimes.push(self.clipboard.marker.clone());
+                    let source = mgr.create_copy_paste_source(&self.wl.qh, mimes);
+                    source.set_selection(data_device, self.input.last_input_serial);
+                    self.clipboard.source = Some(source);
+                    self.clipboard.held = Some((clip, fetch));
+                    self.clipboard.confirmed = false;
                 }
             }
             ClientUiEvent::RemoteDragStart {
@@ -595,12 +606,14 @@ impl ClientApp {
             }
             ClientUiEvent::DragFinished { offer_id } => {
                 // Forget relays that already gave up (their receiver is gone).
-                self.finishing_drags
+                self.drags
+                    .finishing
                     .retain(|_, tx| tx.send(IncomingDragEvent::Ping).is_ok());
-                if let Some(events) = self.finishing_drags.remove(&offer_id) {
+                if let Some(events) = self.drags.finishing.remove(&offer_id) {
                     let _ = events.send(IncomingDragEvent::Finished);
                 } else if let Some(drag) = self
-                    .incoming_drag
+                    .drags
+                    .incoming
                     .as_ref()
                     .filter(|d| d.offer_id == offer_id)
                 {
@@ -609,23 +622,24 @@ impl ClientApp {
             }
             ClientUiEvent::PrimarySelectionText { text } => {
                 if !text.is_empty()
-                    && (self.primary_selection_source.is_none() || text != self.last_primary)
+                    && (self.clipboard.primary_source.is_none()
+                        || text != self.clipboard.primary_text)
                 {
-                    self.last_primary = text;
+                    self.clipboard.primary_text = text;
                     if let (Some(mgr), Some(primary_device)) = (
-                        &self.primary_selection_manager_state,
-                        &self.primary_selection_device,
+                        &self.clipboard.primary_manager,
+                        &self.clipboard.primary_device,
                     ) {
                         let source =
-                            mgr.create_selection_source(&self.qh, SUPPORTED_TEXT_MIMES.to_vec());
-                        source.set_selection(primary_device, self.last_input_serial);
-                        self.primary_selection_source = Some(source);
+                            mgr.create_selection_source(&self.wl.qh, SUPPORTED_TEXT_MIMES.to_vec());
+                        source.set_selection(primary_device, self.input.last_input_serial);
+                        self.clipboard.primary_source = Some(source);
                     }
                 }
             }
             ClientUiEvent::AppIconsUpdated { entries } => {
-                self.app_icons = entries;
-                self.decoded_icon_cache.clear();
+                self.icons.apps = entries;
+                self.icons.decoded.clear();
                 let pending: Vec<WindowId> = self
                     .windows
                     .iter()
@@ -637,8 +651,8 @@ impl ClientApp {
                 }
             }
             ClientUiEvent::SetMaxScale { cap } => {
-                if self.max_scale != cap {
-                    self.max_scale = cap;
+                if self.scale.cap != cap {
+                    self.scale.cap = cap;
                     self.reapply_scale_cap();
                 }
             }
@@ -653,6 +667,6 @@ impl ClientApp {
                 self.exit = true;
             }
         }
-        let _ = self.conn.flush();
+        let _ = self.wl.conn.flush();
     }
 }

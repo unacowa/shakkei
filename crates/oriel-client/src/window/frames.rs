@@ -109,7 +109,7 @@ impl Dispatch2<WpPresentation, ClientApp> for () {
         // Times on another clock could not be compared with ours.
         if let wp_presentation::Event::ClockId { clk_id } = event {
             if clk_id != libc::CLOCK_MONOTONIC as u32 {
-                state.presentation = None;
+                state.wl.presentation = None;
             }
         }
     }

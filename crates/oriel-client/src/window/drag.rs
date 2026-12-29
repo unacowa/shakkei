@@ -1,5 +1,6 @@
 //! Drag and drop, both ways. Its Wayland objects are also those of the clipboard.
 
+use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,17 @@ pub(super) struct IncomingDrag {
     pub(super) offer_id: u64,
     pub(super) events: std::sync::mpsc::Sender<IncomingDragEvent>,
     dropped: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Drags {
+    /// A local drag over one of our windows.
+    pub(super) incoming: Option<IncomingDrag>,
+    /// Relays of local drags dropped on a remote window, by offer id, waiting for the
+    /// remote app to finish reading them.
+    pub(super) finishing: HashMap<u64, std::sync::mpsc::Sender<IncomingDragEvent>>,
+    /// A remote app's drag of files, continued on the local desktop.
+    pub(super) outgoing: Option<OutgoingDrag>,
 }
 
 /// A local drag that entered remote window `window_id` at `x`/`y`.
@@ -180,7 +192,7 @@ impl ClientApp {
         clip: ReceivedClipboard,
         fetch: crate::xfer::SelectionFetcher,
     ) {
-        if !self.pressed_buttons.contains(&BTN_LEFT) {
+        if !self.input.pressed_buttons.contains(&BTN_LEFT) {
             // Dropped (inside the session) before the file list arrived.
             info!(
                 window_id,
@@ -194,21 +206,22 @@ impl ClientApp {
             (None, None) => return,
         };
         self.end_outgoing_drag();
-        let (Some(mgr), Some(data_device)) = (&self.data_device_manager_state, &self.data_device)
+        let (Some(mgr), Some(data_device)) = (&self.clipboard.manager, &self.clipboard.device)
         else {
             return;
         };
         // Copy only: a move would ask the session app to delete what it dragged.
-        let source = mgr.create_drag_and_drop_source(&self.qh, clip.mime_types(), DndAction::Copy);
-        source.start_drag(data_device, &origin, None, self.last_button_serial);
-        let _ = self.conn.flush();
+        let source =
+            mgr.create_drag_and_drop_source(&self.wl.qh, clip.mime_types(), DndAction::Copy);
+        source.start_drag(data_device, &origin, None, self.input.last_button_serial);
+        let _ = self.wl.conn.flush();
         debug!(
             window_id,
             mimes = ?clip.mimes,
             files = clip.files.as_ref().map(Vec::len),
             "continuing a remote drag locally"
         );
-        self.outgoing_drag = Some(OutgoingDrag {
+        self.drags.outgoing = Some(OutgoingDrag {
             source,
             clip,
             fetch,
@@ -221,13 +234,13 @@ impl ClientApp {
     /// window (the session's drag already ended there), end the session's drag without a
     /// drop. The held button is released by then.
     pub(super) fn end_outgoing_drag(&mut self) {
-        let Some(drag) = self.outgoing_drag.take() else {
+        let Some(drag) = self.drags.outgoing.take() else {
             return;
         };
         if !drag.dropped_on_remote {
             let _ = self.ctrl_tx.send(ControlMessage::RemoteDragEnd);
         }
-        self.pressed_buttons.remove(&BTN_LEFT);
+        self.input.pressed_buttons.remove(&BTN_LEFT);
         // Dropping the source destroys it.
         drop(drag);
     }
@@ -235,12 +248,13 @@ impl ClientApp {
     /// Tell the relay thread of the incoming drag, if any, that it ended with `event`. A
     /// dropped drag instead waits for `ControlMessage::DragFinished` in `finishing_drag`.
     pub(super) fn end_incoming_drag(&mut self, event: IncomingDragEvent) {
-        if let Some(drag) = self.incoming_drag.take() {
+        if let Some(drag) = self.drags.incoming.take() {
             if drag.dropped {
                 // Forget relays that already gave up (their receiver is gone).
-                self.finishing_drags
+                self.drags
+                    .finishing
                     .retain(|_, tx| tx.send(IncomingDragEvent::Ping).is_ok());
-                self.finishing_drags.insert(drag.offer_id, drag.events);
+                self.drags.finishing.insert(drag.offer_id, drag.events);
             } else {
                 let _ = drag.events.send(event);
             }
@@ -260,7 +274,7 @@ impl DataDeviceHandler for ClientApp {
     ) {
         // A drag that left another window without a leave event (not expected).
         self.end_incoming_drag(IncomingDragEvent::Leave);
-        let Some(data_device) = &self.data_device else {
+        let Some(data_device) = &self.clipboard.device else {
             return;
         };
         if data_device.inner() != wl_data_device {
@@ -273,7 +287,7 @@ impl DataDeviceHandler for ClientApp {
             offer.accept_mime_type(offer.serial, None);
             return;
         };
-        if let Some(drag) = &mut self.outgoing_drag {
+        if let Some(drag) = &mut self.drags.outgoing {
             // Our own drag of a remote app's files is back over a remote window: hand the
             // pointer back to the session's drag.
             drag.over = Some(window_id);
@@ -301,21 +315,21 @@ impl DataDeviceHandler for ClientApp {
         // lag every motion. Always a copy: a move would make the source delete the data.
         offer.accept_mime_type(offer.serial, Some(accept));
         offer.set_actions(DndAction::Copy, DndAction::Copy);
-        let _ = self.conn.flush();
+        let _ = self.wl.conn.flush();
         let offer_id = oriel_proto::xfer::random_u64();
         crate::xfer::register_live_source(
             OfferSlot::Drag,
             offer_id,
             crate::xfer::LocalOffer::Data(offer.inner().clone()),
-            self.conn.clone(),
+            self.wl.conn.clone(),
         );
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        self.incoming_drag = Some(IncomingDrag {
+        self.drags.incoming = Some(IncomingDrag {
             offer_id,
             events: events_tx,
             dropped: false,
         });
-        let conn = self.conn.clone();
+        let conn = self.wl.conn.clone();
         let ctrl_tx = self.ctrl_tx.clone();
         let drag = DragEntered {
             offer,
@@ -332,7 +346,7 @@ impl DataDeviceHandler for ClientApp {
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        if let Some(drag) = &mut self.outgoing_drag {
+        if let Some(drag) = &mut self.drags.outgoing {
             if drag.over.take().is_some() && !drag.dropped_on_remote {
                 let _ = self.ctrl_tx.send(ControlMessage::RemoteDragLeave);
             }
@@ -344,7 +358,7 @@ impl DataDeviceHandler for ClientApp {
     }
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
-        if let Some(drag) = &self.outgoing_drag {
+        if let Some(drag) = &self.drags.outgoing {
             if let Some(window_id) = drag.over {
                 let _ = self
                     .ctrl_tx
@@ -352,13 +366,13 @@ impl DataDeviceHandler for ClientApp {
             }
             return;
         }
-        if let Some(drag) = &self.incoming_drag {
+        if let Some(drag) = &self.drags.incoming {
             let _ = drag.events.send(IncomingDragEvent::Motion { x, y });
         }
     }
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, wl_data_device: &WlDataDevice) {
-        let Some(data_device) = &self.data_device else {
+        let Some(data_device) = &self.clipboard.device else {
             return;
         };
         if data_device.inner() != wl_data_device {
@@ -367,24 +381,24 @@ impl DataDeviceHandler for ClientApp {
         let Some(offer) = data_device.data().selection_offer() else {
             return;
         };
-        if offer.with_mime_types(|mimes| mimes.contains(&self.source_marker)) {
+        if offer.with_mime_types(|mimes| mimes.contains(&self.clipboard.marker)) {
             // The echo of our own source: the compositor took it.
-            self.clipboard_confirmed = true;
+            self.clipboard.confirmed = true;
             return;
         }
-        if self.clipboard.is_some() && !self.clipboard_confirmed {
+        if self.clipboard.held.is_some() && !self.clipboard.confirmed {
             // The compositor never took the server's clipboard (set while unfocused) and
             // holds another selection. Which is newer is unknown, so neither side
             // overwrites the other: stop offering the server's here, and keep this one
             // local. A copy made from now on is sent as usual.
-            self.copy_paste_source = None;
-            self.clipboard = None;
-            self.clipboard_confirmed = true;
+            self.clipboard.source = None;
+            self.clipboard.held = None;
+            self.clipboard.confirmed = true;
             return;
         }
         // Another app took the clipboard after ours.
-        self.copy_paste_source = None;
-        self.clipboard = None;
+        self.clipboard.source = None;
+        self.clipboard.held = None;
         let all_mimes = offer.with_mime_types(|mimes| mimes.to_vec());
         let text_mime = SUPPORTED_TEXT_MIMES
             .iter()
@@ -393,14 +407,14 @@ impl DataDeviceHandler for ClientApp {
         let file_source = FileSource::new(offer.inner(), &all_mimes);
         let had_files = file_source.is_some();
         let text_pipe = text_mime.and_then(|m| offer.receive(m).ok());
-        let _ = self.conn.flush();
+        let _ = self.wl.conn.flush();
         // Every other type is read only when a server pastes it.
         let offer_id = oriel_proto::xfer::random_u64();
         crate::xfer::register_live_source(
             OfferSlot::Clipboard,
             offer_id,
             crate::xfer::LocalOffer::Data(offer.inner().clone()),
-            self.conn.clone(),
+            self.wl.conn.clone(),
         );
         let ctrl_tx = self.ctrl_tx.clone();
         std::thread::spawn(move || {
@@ -460,7 +474,7 @@ impl DataDeviceHandler for ClientApp {
     }
 
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        if let Some(drag) = &mut self.outgoing_drag {
+        if let Some(drag) = &mut self.drags.outgoing {
             // Dropped on a remote window: release the button there, and the session's drag
             // drops on whatever is under it.
             if let Some(window_id) = drag.over {
@@ -471,7 +485,8 @@ impl DataDeviceHandler for ClientApp {
                     pressed: false,
                 });
                 if let Some(offer) = self
-                    .data_device
+                    .clipboard
+                    .device
                     .as_ref()
                     .and_then(|d| d.data().drag_offer())
                 {
@@ -480,7 +495,7 @@ impl DataDeviceHandler for ClientApp {
             }
             return;
         }
-        if let Some(drag) = &mut self.incoming_drag {
+        if let Some(drag) = &mut self.drags.incoming {
             if !drag.dropped {
                 drag.dropped = true;
                 let _ = drag.events.send(IncomingDragEvent::Drop);
@@ -528,7 +543,8 @@ impl DataSourceHandler for ClientApp {
         write_pipe: WritePipe,
     ) {
         if let Some(drag) = self
-            .outgoing_drag
+            .drags
+            .outgoing
             .as_ref()
             .filter(|d| d.source.inner() == source)
         {
@@ -550,13 +566,14 @@ impl DataSourceHandler for ClientApp {
             return;
         }
         if !self
-            .copy_paste_source
+            .clipboard
+            .source
             .as_ref()
             .is_some_and(|s| s.inner() == source)
         {
             return;
         }
-        let Some((clip, fetch)) = &self.clipboard else {
+        let Some((clip, fetch)) = &self.clipboard.held else {
             return;
         };
         match clip.serve(&mime) {
@@ -577,7 +594,8 @@ impl DataSourceHandler for ClientApp {
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
         if self
-            .outgoing_drag
+            .drags
+            .outgoing
             .as_ref()
             .is_some_and(|d| d.source.inner() == source)
         {
@@ -585,15 +603,16 @@ impl DataSourceHandler for ClientApp {
             return;
         }
         if self
-            .copy_paste_source
+            .clipboard
+            .source
             .as_ref()
             .is_some_and(|s| s.inner() == source)
         {
-            self.copy_paste_source = None;
+            self.clipboard.source = None;
             // A source the compositor rejected (set while unfocused; some compositors
             // cancel it) is set again on the next keyboard enter.
-            if self.clipboard_confirmed {
-                self.clipboard = None;
+            if self.clipboard.confirmed {
+                self.clipboard.held = None;
             }
         } else {
             source.destroy();
@@ -603,7 +622,8 @@ impl DataSourceHandler for ClientApp {
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
         if self
-            .outgoing_drag
+            .drags
+            .outgoing
             .as_ref()
             .is_some_and(|d| d.source.inner() == source)
         {

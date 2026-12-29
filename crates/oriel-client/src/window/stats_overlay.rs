@@ -2,9 +2,12 @@
 
 use std::time::Instant;
 
-use smithay_client_toolkit::compositor::Region;
+use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::subcompositor::SubcompositorState;
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_shm, wl_subsurface, wl_surface};
+use wayland_client::QueueHandle;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::stats;
@@ -66,6 +69,28 @@ impl StatsShortcut {
     }
 }
 
+pub(super) struct Stats {
+    subcompositor: Option<SubcompositorState>,
+    /// When the statistics were last drawn.
+    pub(super) drawn: Option<Instant>,
+    pub(super) shortcut: StatsShortcut,
+}
+
+impl Stats {
+    pub(super) fn bind(
+        globals: &GlobalList,
+        qh: &QueueHandle<ClientApp>,
+        compositor: &CompositorState,
+    ) -> Self {
+        let compositor = compositor.wl_compositor().clone();
+        Self {
+            subcompositor: SubcompositorState::bind(compositor, globals, qh).ok(),
+            drawn: None,
+            shortcut: StatsShortcut::default(),
+        }
+    }
+}
+
 impl ClientApp {
     /// Show, refresh or remove the statistics of every window.
     pub(super) fn update_stats_overlays(&mut self) {
@@ -76,13 +101,14 @@ impl ClientApp {
             return;
         }
         if self
-            .stats_drawn
+            .stats
+            .drawn
             .is_some_and(|t| t.elapsed() < stats::INTERVAL)
         {
             return;
         }
-        self.stats_drawn = Some(Instant::now());
-        let Some(subcompositor) = &self.subcompositor else {
+        self.stats.drawn = Some(Instant::now());
+        let Some(subcompositor) = &self.stats.subcompositor else {
             return;
         };
         for (&window_id, win) in &mut self.windows {
@@ -98,16 +124,17 @@ impl ClientApp {
             let overlay = win.stats_overlay.get_or_insert_with(|| {
                 let parent = win.window.wl_surface();
                 let (subsurface, surface) =
-                    subcompositor.create_subsurface(parent.clone(), &self.qh);
+                    subcompositor.create_subsurface(parent.clone(), &self.wl.qh);
                 subsurface.set_desync();
                 // Clicks are for the app below.
-                if let Ok(nothing) = Region::new(&self.compositor_state) {
+                if let Ok(nothing) = Region::new(&self.wl.compositor_state) {
                     surface.set_input_region(Some(nothing.wl_region()));
                 }
                 let viewport = self
+                    .wl
                     .viewporter
                     .as_ref()
-                    .map(|vp| vp.get_viewport(&surface, &self.qh, ()));
+                    .map(|vp| vp.get_viewport(&surface, &self.wl.qh, ()));
                 StatsOverlay {
                     subsurface,
                     surface,
@@ -118,7 +145,7 @@ impl ClientApp {
             overlay
                 .subsurface
                 .set_position(win.geometry.x, win.geometry.y);
-            let Ok((buffer, canvas)) = self.icon_pool.create_buffer(
+            let Ok((buffer, canvas)) = self.icons.pool.create_buffer(
                 width as i32,
                 height as i32,
                 width as i32 * 4,

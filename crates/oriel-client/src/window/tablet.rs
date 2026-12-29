@@ -1,13 +1,14 @@
 //! Graphics tablets: their tools' input to the server, and the cursors of the tools.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use oriel_proto::{
     ControlMessage, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM, TABLET_CAP_DISTANCE,
     TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
 use smithay_client_toolkit::dispatch2::Dispatch2;
-use smithay_client_toolkit::seat::pointer::CursorIcon;
+use smithay_client_toolkit::seat::pointer::{cursor_shape::CursorShapeManager, CursorIcon};
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_seat, wl_shm, wl_surface};
 use wayland_client::{event_created_child, Connection, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::{
@@ -77,19 +78,77 @@ impl ClientTabletTool {
             capabilities: self.capabilities,
         }
     }
+
+    fn destroy(&mut self) {
+        if let Some(dev) = self.cursor_shape_device.take() {
+            dev.destroy();
+        }
+        if let Some(vp) = self.cursor_viewport.take() {
+            vp.destroy();
+        }
+        if let Some(surf) = self.cursor_surface.take() {
+            surf.destroy();
+        }
+        self.proxy.destroy();
+    }
+}
+
+pub(super) struct Tablets {
+    manager: Option<ZwpTabletManagerV2>,
+    cursor_shapes: Option<CursorShapeManager>,
+    seat: Option<ZwpTabletSeatV2>,
+    next_tablet_id: u32,
+    next_tool_id: u32,
+    pub(super) tablets: HashMap<u32, ClientTablet>,
+    /// By the id of the Wayland object.
+    tablet_ids: HashMap<u32, u32>,
+    pub(super) tools: HashMap<u32, ClientTabletTool>,
+    /// By the id of the Wayland object.
+    tool_ids: HashMap<u32, u32>,
+}
+
+impl Tablets {
+    pub(super) fn bind(globals: &GlobalList, qh: &QueueHandle<ClientApp>) -> Self {
+        Self {
+            manager: globals.bind(qh, 1..=1, ()).ok(),
+            cursor_shapes: CursorShapeManager::bind(globals, qh).ok(),
+            seat: None,
+            next_tablet_id: 1,
+            next_tool_id: 1,
+            tablets: HashMap::new(),
+            tablet_ids: HashMap::new(),
+            tools: HashMap::new(),
+            tool_ids: HashMap::new(),
+        }
+    }
+
+    pub(super) fn destroy(&mut self) {
+        for (_, mut tool) in self.tools.drain() {
+            tool.destroy();
+        }
+        self.tool_ids.clear();
+        for (_, tablet) in self.tablets.drain() {
+            tablet.proxy.destroy();
+        }
+        self.tablet_ids.clear();
+        if let Some(ts) = self.seat.take() {
+            ts.destroy();
+        }
+        if let Some(mgr) = self.manager.take() {
+            mgr.destroy();
+        }
+    }
 }
 
 impl ClientApp {
     pub(super) fn apply_tablet_tool_cursor(&mut self, tool_id: u32) {
         let Self {
-            tablet_tools,
-            pool,
-            compositor_state,
-            qh,
-            viewporter,
+            wl,
+            tablets,
+            cursor,
             ..
         } = self;
-        let Some(tool) = tablet_tools.get_mut(&tool_id) else {
+        let Some(tool) = tablets.tools.get_mut(&tool_id) else {
             return;
         };
         if tool.current_window_id.is_none() || tool.last_proximity_in_serial == 0 {
@@ -138,16 +197,18 @@ impl ClientApp {
         }
         let surf = tool
             .cursor_surface
-            .get_or_insert_with(|| compositor_state.create_surface(qh))
+            .get_or_insert_with(|| wl.compositor_state.create_surface(&wl.qh))
             .clone();
         if tool.cursor_viewport.is_none() {
-            if let Some(vp_mgr) = viewporter {
-                tool.cursor_viewport = Some(vp_mgr.get_viewport(&surf, qh, ()));
+            if let Some(vp_mgr) = &wl.viewporter {
+                tool.cursor_viewport = Some(vp_mgr.get_viewport(&surf, &wl.qh, ()));
             }
         }
         let stride = (w * 4) as i32;
         if let Ok((buffer, canvas)) =
-            pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+            cursor
+                .pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
         {
             canvas[..byte_len].copy_from_slice(&bgra[..byte_len]);
             if let Some(vp) = &tool.cursor_viewport {
@@ -168,7 +229,7 @@ impl ClientApp {
     }
 
     fn set_tablet_tool_named_cursor(&mut self, tool_id: u32, icon: CursorIcon) {
-        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+        let Some(tool) = self.tablets.tools.get(&tool_id) else {
             return;
         };
         if tool.current_window_id.is_none() || tool.last_proximity_in_serial == 0 {
@@ -183,9 +244,9 @@ impl ClientApp {
     }
 
     pub(super) fn ensure_tablet_seat(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
-        if self.tablet_seat.is_none() {
-            if let Some(mgr) = &self.tablet_manager {
-                self.tablet_seat = Some(mgr.get_tablet_seat(seat, qh, ()));
+        if self.tablets.seat.is_none() {
+            if let Some(mgr) = &self.tablets.manager {
+                self.tablets.seat = Some(mgr.get_tablet_seat(seat, qh, ()));
             }
         }
     }
@@ -202,11 +263,11 @@ impl Dispatch2<ZwpTabletSeatV2, ClientApp> for () {
     ) {
         match event {
             zwp_tablet_seat_v2::Event::TabletAdded { id } => {
-                let tablet_id = state.next_tablet_id;
-                state.next_tablet_id = state.next_tablet_id.wrapping_add(1).max(1);
+                let tablet_id = state.tablets.next_tablet_id;
+                state.tablets.next_tablet_id = state.tablets.next_tablet_id.wrapping_add(1).max(1);
                 let proxy_id = id.id().protocol_id();
-                state.tablet_proxy_to_id.insert(proxy_id, tablet_id);
-                state.tablets.insert(
+                state.tablets.tablet_ids.insert(proxy_id, tablet_id);
+                state.tablets.tablets.insert(
                     tablet_id,
                     ClientTablet {
                         proxy: id,
@@ -218,18 +279,18 @@ impl Dispatch2<ZwpTabletSeatV2, ClientApp> for () {
                 );
             }
             zwp_tablet_seat_v2::Event::ToolAdded { id } => {
-                let tool_id = state.next_tool_id;
-                state.next_tool_id = state.next_tool_id.wrapping_add(1).max(1);
+                let tool_id = state.tablets.next_tool_id;
+                state.tablets.next_tool_id = state.tablets.next_tool_id.wrapping_add(1).max(1);
                 let proxy_id = id.id().protocol_id();
-                let cursor_shape_device = state.cursor_shape_manager.as_ref().map(|mgr| {
+                let cursor_shape_device = state.tablets.cursor_shapes.as_ref().map(|mgr| {
                     mgr.inner().get_tablet_tool_v2(
                         &id,
                         qh,
                         smithay_client_toolkit::globals::GlobalData,
                     )
                 });
-                state.tool_proxy_to_id.insert(proxy_id, tool_id);
-                state.tablet_tools.insert(
+                state.tablets.tool_ids.insert(proxy_id, tool_id);
+                state.tablets.tools.insert(
                     tool_id,
                     ClientTabletTool {
                         proxy: id,
@@ -356,36 +417,36 @@ impl Dispatch2<ZwpTabletV2, ClientApp> for () {
         _qh: &QueueHandle<ClientApp>,
     ) {
         let proxy_id = proxy.id().protocol_id();
-        let Some(&tablet_id) = state.tablet_proxy_to_id.get(&proxy_id) else {
+        let Some(&tablet_id) = state.tablets.tablet_ids.get(&proxy_id) else {
             return;
         };
         match event {
             zwp_tablet_v2::Event::Name { name } => {
-                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                if let Some(t) = state.tablets.tablets.get_mut(&tablet_id) {
                     t.name = name;
                 }
             }
             zwp_tablet_v2::Event::Id { vid, pid } => {
-                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                if let Some(t) = state.tablets.tablets.get_mut(&tablet_id) {
                     t.usb_id = Some((vid, pid));
                 }
             }
             zwp_tablet_v2::Event::Path { path } => {
-                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                if let Some(t) = state.tablets.tablets.get_mut(&tablet_id) {
                     if t.path.is_none() {
                         t.path = Some(path);
                     }
                 }
             }
             zwp_tablet_v2::Event::Done => {
-                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                if let Some(t) = state.tablets.tablets.get_mut(&tablet_id) {
                     t.announced = true;
                     let _ = state.ctrl_tx.send(t.added(tablet_id));
                 }
             }
             zwp_tablet_v2::Event::Removed => {
-                state.tablet_proxy_to_id.remove(&proxy_id);
-                if let Some(t) = state.tablets.remove(&tablet_id) {
+                state.tablets.tablet_ids.remove(&proxy_id);
+                if let Some(t) = state.tablets.tablets.remove(&tablet_id) {
                     if t.announced {
                         let _ = state
                             .ctrl_tx
@@ -409,7 +470,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
         _qh: &QueueHandle<ClientApp>,
     ) {
         let proxy_id = proxy.id().protocol_id();
-        let Some(&tool_id) = state.tool_proxy_to_id.get(&proxy_id) else {
+        let Some(&tool_id) = state.tablets.tool_ids.get(&proxy_id) else {
             return;
         };
         match event {
@@ -427,7 +488,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                     zwp_tablet_tool_v2::Type::Lens => TabletToolType::Lens,
                     _ => TabletToolType::Pen,
                 };
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.tool_type = mapped;
                 }
             }
@@ -435,7 +496,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 hardware_serial_hi,
                 hardware_serial_lo,
             } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.hardware_serial =
                         ((hardware_serial_hi as u64) << 32) | (hardware_serial_lo as u64);
                 }
@@ -444,7 +505,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 hardware_id_hi,
                 hardware_id_lo,
             } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.hardware_id_wacom =
                         ((hardware_id_hi as u64) << 32) | (hardware_id_lo as u64);
                 }
@@ -461,34 +522,25 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                     zwp_tablet_tool_v2::Capability::Wheel => TABLET_CAP_WHEEL,
                     _ => 0,
                 };
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.capabilities |= bit;
                 }
             }
             zwp_tablet_tool_v2::Event::Done => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.announced = true;
                     let _ = state.ctrl_tx.send(tool.added(tool_id));
                 }
             }
             zwp_tablet_tool_v2::Event::Removed => {
-                state.tool_proxy_to_id.remove(&proxy_id);
-                if let Some(mut tool) = state.tablet_tools.remove(&tool_id) {
-                    if let Some(dev) = tool.cursor_shape_device.take() {
-                        dev.destroy();
-                    }
-                    if let Some(vp) = tool.cursor_viewport.take() {
-                        vp.destroy();
-                    }
-                    if let Some(surf) = tool.cursor_surface.take() {
-                        surf.destroy();
-                    }
+                state.tablets.tool_ids.remove(&proxy_id);
+                if let Some(mut tool) = state.tablets.tools.remove(&tool_id) {
                     if tool.announced {
                         let _ = state
                             .ctrl_tx
                             .send(ControlMessage::TabletToolRemoved { tool_id });
                     }
-                    tool.proxy.destroy();
+                    tool.destroy();
                 }
             }
             zwp_tablet_tool_v2::Event::ProximityIn {
@@ -496,17 +548,17 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 tablet,
                 surface,
             } => {
-                state.last_input_serial = serial;
+                state.input.last_input_serial = serial;
                 let surf_id = surface.id().protocol_id();
                 let Some(&window_id) = state.surface_to_remote.get(&surf_id) else {
                     return;
                 };
                 let tablet_proxy_id = tablet.id().protocol_id();
-                let Some(&tablet_id) = state.tablet_proxy_to_id.get(&tablet_proxy_id) else {
+                let Some(&tablet_id) = state.tablets.tablet_ids.get(&tablet_proxy_id) else {
                     return;
                 };
                 let mut flush_out = None;
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     if tool.pending.proximity_out && tool.announced {
                         flush_out = Some(std::mem::replace(
                             &mut tool.pending,
@@ -533,7 +585,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 state.apply_tablet_tool_cursor(tool_id);
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.window_id = tool.pending.window_id.or(tool.current_window_id);
                     tool.border_resize_active = false;
                     tool.last_cursor = ActiveCursor::Named(CursorIcon::Default);
@@ -547,7 +599,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
             }
             zwp_tablet_tool_v2::Event::Motion { x, y } => {
                 let mut cursor_action = None;
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.last_pos = Some((x, y));
                     tool.pending.motion = Some((x, y));
                     if let Some(window_id) = tool.current_window_id {
@@ -572,17 +624,19 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 }
             }
             zwp_tablet_tool_v2::Event::Down { serial } => {
-                state.last_button_serial = serial;
-                state.last_input_serial = serial;
-                let Some(tool) = state.tablet_tools.get_mut(&tool_id) else {
+                state.input.last_button_serial = serial;
+                state.input.last_input_serial = serial;
+                let Some(tool) = state.tablets.tools.get_mut(&tool_id) else {
                     return;
                 };
                 if let Some(window_id) = tool.current_window_id {
-                    state.focused_window_id = window_id;
+                    state.input.focused_window_id = window_id;
                     if !tool.tip_down {
-                        if let (Some(seat), Some(win), Some((x, y))) =
-                            (&state.seat, state.windows.get(&window_id), tool.last_pos)
-                        {
+                        if let (Some(seat), Some(win), Some((x, y))) = (
+                            &state.input.seat,
+                            state.windows.get(&window_id),
+                            tool.last_pos,
+                        ) {
                             if let Some((edge, _)) = win.border_resize_edge(x, y) {
                                 win.window.resize(seat, serial, edge);
                                 return;
@@ -594,7 +648,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 tool.pending.tip_events.push(true);
             }
             zwp_tablet_tool_v2::Event::Up => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     if tool.tip_down {
                         tool.tip_down = false;
                         tool.pending.tip_events.push(false);
@@ -602,32 +656,32 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 }
             }
             zwp_tablet_tool_v2::Event::Pressure { pressure } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.pressure = Some(pressure);
                 }
             }
             zwp_tablet_tool_v2::Event::Distance { distance } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.distance = Some(distance);
                 }
             }
             zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.tilt = Some((tilt_x, tilt_y));
                 }
             }
             zwp_tablet_tool_v2::Event::Rotation { degrees } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.rotation = Some(degrees);
                 }
             }
             zwp_tablet_tool_v2::Event::Slider { position } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.slider = Some(position);
                 }
             }
             zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     tool.pending.wheel = Some((degrees, clicks));
                 }
             }
@@ -636,12 +690,12 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 button,
                 state: WEnum::Value(btn_state),
             } => {
-                state.last_button_serial = serial;
-                state.last_input_serial = serial;
+                state.input.last_button_serial = serial;
+                state.input.last_input_serial = serial;
                 let pressed = btn_state == zwp_tablet_tool_v2::ButtonState::Pressed;
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     if let Some(window_id) = tool.current_window_id {
-                        state.focused_window_id = window_id;
+                        state.input.focused_window_id = window_id;
                     }
                     if pressed {
                         tool.pressed_buttons.insert(button);
@@ -652,7 +706,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                 }
             }
             zwp_tablet_tool_v2::Event::Frame { time } => {
-                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                if let Some(tool) = state.tablets.tools.get_mut(&tool_id) {
                     let mut frame = std::mem::replace(
                         &mut tool.pending,
                         TabletToolFrame {

@@ -1,12 +1,22 @@
 //! The icons of the remote apps on their windows here.
 
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
 use oriel_proto::WindowId;
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shm::slot::Buffer;
+use smithay_client_toolkit::shm::{
+    slot::{Buffer, SlotPool},
+    Shm,
+};
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_shm;
-use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use wayland_client::QueueHandle;
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
+};
 
-use crate::icon::{add_remote_badge, decode_icon_argb8888, match_app_icon};
+use crate::icon::{add_remote_badge, decode_icon_argb8888, match_app_icon, AppIconEntry};
 
 use super::ClientApp;
 
@@ -24,9 +34,35 @@ impl Drop for AppliedWindowIcon {
     }
 }
 
+pub(super) struct Icons {
+    manager: Option<XdgToplevelIconManagerV1>,
+    pub(super) pool: SlotPool,
+    pub(super) apps: Vec<AppIconEntry>,
+    pub(super) requested: bool,
+    /// `(size, scale, pixels)` of each icon, by app.
+    pub(super) decoded: HashMap<String, Vec<(u32, i32, Vec<u8>)>>,
+}
+
+impl Icons {
+    pub(super) fn bind(
+        globals: &GlobalList,
+        qh: &QueueHandle<ClientApp>,
+        shm: &Shm,
+    ) -> Result<Self> {
+        Ok(Self {
+            manager: globals.bind(qh, 1..=1, ()).ok(),
+            pool: SlotPool::new(128 * 128 * 4 * 4, shm)
+                .context("failed to create icon SlotPool")?,
+            apps: Vec::new(),
+            requested: false,
+            decoded: HashMap::new(),
+        })
+    }
+}
+
 impl ClientApp {
     pub(super) fn apply_window_icon(&mut self, window_id: WindowId, commit: bool) {
-        let Some(mgr) = self.toplevel_icon_manager.clone() else {
+        let Some(mgr) = self.icons.manager.clone() else {
             return;
         };
         let Some(win) = self.windows.get(&window_id) else {
@@ -45,9 +81,9 @@ impl ClientApp {
         let mut buffers: Vec<Buffer> = Vec::new();
         let mut icon_obj: Option<XdgToplevelIconV1> = None;
 
-        if let Some(entry_id) = match_app_icon(&app_id, &self.app_icons).map(|e| e.id.clone()) {
-            if !self.decoded_icon_cache.contains_key(&entry_id) {
-                if let Some(entry) = self.app_icons.iter().find(|e| e.id == entry_id) {
+        if let Some(entry_id) = match_app_icon(&app_id, &self.icons.apps).map(|e| e.id.clone()) {
+            if !self.icons.decoded.contains_key(&entry_id) {
+                if let Some(entry) = self.icons.apps.iter().find(|e| e.id == entry_id) {
                     let mut decoded: Vec<(u32, i32, Vec<u8>)> = Vec::new();
                     for (size, scale) in [(64u32, 1i32), (128u32, 2i32)] {
                         if let Some(mut argb) = decode_icon_argb8888(&entry.icon_data, size) {
@@ -57,15 +93,15 @@ impl ClientApp {
                             decoded.push((size, scale, argb));
                         }
                     }
-                    self.decoded_icon_cache.insert(entry_id.clone(), decoded);
+                    self.icons.decoded.insert(entry_id.clone(), decoded);
                 }
             }
-            if let Some(decoded) = self.decoded_icon_cache.get(&entry_id) {
+            if let Some(decoded) = self.icons.decoded.get(&entry_id) {
                 if !decoded.is_empty() {
-                    let icon = mgr.create_icon(&self.qh, ());
+                    let icon = mgr.create_icon(&self.wl.qh, ());
                     for (size, scale, argb) in decoded {
                         let stride = (*size * 4) as i32;
-                        if let Ok((buffer, canvas)) = self.icon_pool.create_buffer(
+                        if let Ok((buffer, canvas)) = self.icons.pool.create_buffer(
                             *size as i32,
                             *size as i32,
                             stride,
@@ -91,7 +127,7 @@ impl ClientApp {
                 return;
             }
             // Fall back to icon theme name lookup via `xdg_toplevel_icon_v1.set_name`.
-            let icon = mgr.create_icon(&self.qh, ());
+            let icon = mgr.create_icon(&self.wl.qh, ());
             icon.set_name(app_id);
             icon_obj = Some(icon);
         }

@@ -24,10 +24,11 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::WaylandSurface;
 use tokio::sync::mpsc;
 
+use crate::link::{Look, FIRST_WINDOW_WAIT, LOST, LOST_TITLE, POOR};
+
 use super::drag::IncomingDragEvent;
 use super::remote::RemoteWindow;
 use super::{ClientApp, ClientUiEvent};
-use crate::link::{Look, FIRST_WINDOW_WAIT, LOST, LOST_TITLE, POOR};
 
 /// A clipboard offer this soon after connecting again is the server repeating its last one.
 const REPEATED_OFFER: Duration = Duration::from_secs(2);
@@ -114,7 +115,7 @@ impl ClientApp {
                 *size = (win.geometry.width, win.geometry.height);
                 *since = Instant::now() + NEW_SIZE_WAIT;
                 let timer = Timer::from_duration(NEW_SIZE_WAIT);
-                let _ = self.loop_handle.insert_source(timer, move |_, _, app| {
+                let _ = self.wl.loop_handle.insert_source(timer, move |_, _, app| {
                     app.give_up_new_size(window_id);
                     TimeoutAction::Drop
                 });
@@ -152,13 +153,13 @@ impl ClientApp {
         };
         self.latest_frames.clear();
         // The server lets go of all keys and buttons.
-        self.pressed_buttons.clear();
-        self.stats_shortcut.leave();
+        self.input.pressed_buttons.clear();
+        self.stats.shortcut.leave();
         self.end_incoming_drag(IncomingDragEvent::Leave);
-        self.finishing_drags.clear();
+        self.drags.finishing.clear();
         self.end_outgoing_drag();
         // Ends what the input method was composing. The server names the field again.
-        self.text_input.set_field(0, None);
+        self.input.text_input.set_field(0, None);
         self.tint_all(Some(LOST));
         for win in self.windows.values_mut() {
             win.deferred_configure = None;
@@ -183,7 +184,7 @@ impl ClientApp {
                 named_one: false,
             });
             let timer = Timer::from_duration(FIRST_WINDOW_WAIT);
-            let _ = self.loop_handle.insert_source(timer, |_, _, app| {
+            let _ = self.wl.loop_handle.insert_source(timer, |_, _, app| {
                 if let Some(none) = app.keep.unconfirmed.take_if(|u| !u.named_one) {
                     app.close_locally(none.ids);
                 }
@@ -197,21 +198,21 @@ impl ClientApp {
 
     /// What a server has heard from a client that has been connected all the time.
     fn tell_server_everything(&mut self) {
-        self.last_sent_display_scale = 0.0;
+        self.scale.last_sent = 0.0;
         self.maybe_send_display_scale();
-        if self.idle_notification.is_some() {
+        if self.input.idle_notification.is_some() {
             let _ = self.ctrl_tx.send(ControlMessage::UserIdle { idle: false });
         }
-        for (&tablet_id, tablet) in self.tablets.iter().filter(|(_, t)| t.announced) {
+        for (&tablet_id, tablet) in self.tablets.tablets.iter().filter(|(_, t)| t.announced) {
             let _ = self.ctrl_tx.send(tablet.added(tablet_id));
         }
-        for (&tool_id, tool) in self.tablet_tools.iter().filter(|(_, t)| t.announced) {
+        for (&tool_id, tool) in self.tablets.tools.iter().filter(|(_, t)| t.announced) {
             let _ = self.ctrl_tx.send(tool.added(tool_id));
         }
         for (&window_id, win) in self.windows.iter().filter(|(_, w)| w.configured) {
             let _ = self.ctrl_tx.send(win.configured_message(window_id));
         }
-        let focus = self.focused_window_id;
+        let focus = self.input.focused_window_id;
         if self.windows.get(&focus).is_some_and(|w| w.activated) {
             // Keys held since before count as released.
             let _ = self.ctrl_tx.send(ControlMessage::KeyboardEnter {
@@ -219,11 +220,11 @@ impl ClientApp {
                 pressed_keys: Vec::new(),
             });
         }
-        if self.clipboard.is_none() {
+        if self.clipboard.held.is_none() {
             // It may have changed in the meantime, and is newer than the server's.
             self.keep.local_clipboard = Some(Instant::now());
-            if let Some(device) = self.data_device.as_ref().map(|d| d.inner().clone()) {
-                let (conn, qh) = (self.conn.clone(), self.qh.clone());
+            if let Some(device) = self.clipboard.device.as_ref().map(|d| d.inner().clone()) {
+                let (conn, qh) = (self.wl.conn.clone(), self.wl.qh.clone());
                 DataDeviceHandler::selection(self, &conn, &qh, &device);
             }
         }
@@ -263,7 +264,7 @@ impl ClientApp {
             return;
         };
         // The scale and size set for that picture still hold.
-        if buffers.tint(&surface, &self.shm, &self.qh, look) {
+        if buffers.tint(&surface, &self.wl.shm, &self.wl.qh, look) {
             surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surface.commit();
         }

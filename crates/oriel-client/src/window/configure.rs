@@ -113,14 +113,14 @@ impl WindowHandler for ClientApp {
 
         let frame = win.pending_frame.take();
         if let Some(frame) = &frame {
-            win.apply_frame_rects(&self.compositor_state, &frame.shape);
+            win.apply_frame_rects(&self.wl.compositor_state, &frame.shape);
         }
         if let Some(frame) = frame.or_else(|| first.then(|| Frame::blank(new_w, new_h))) {
             let surf = win.window.wl_surface().clone();
             draw_surface(
-                &self.shm,
+                &self.wl.shm,
                 self.gpu_buffers.as_mut(),
-                &self.qh,
+                &self.wl.qh,
                 &mut win.shm_buffers,
                 &surf,
                 win.viewport.as_ref(),
@@ -196,16 +196,16 @@ impl PopupHandler for ClientApp {
             apply_frame_rects(
                 rp.popup.xdg_surface(),
                 rp.popup.wl_surface(),
-                &self.compositor_state,
+                &self.wl.compositor_state,
                 &frame.shape,
                 &mut rp.input_bounds,
                 &mut rp.opaque,
             );
             let surf = rp.popup.wl_surface().clone();
             draw_surface(
-                &self.shm,
+                &self.wl.shm,
                 self.gpu_buffers.as_mut(),
-                &self.qh,
+                &self.wl.qh,
                 &mut rp.shm_buffers,
                 &surf,
                 rp.viewport.as_ref(),

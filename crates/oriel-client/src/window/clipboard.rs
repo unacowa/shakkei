@@ -3,18 +3,26 @@
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use oriel_proto::selection::ReceivedClipboard;
 use oriel_proto::xfer::{parse_file_uri_list, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{ControlMessage, SUPPORTED_TEXT_MIMES};
-use smithay_client_toolkit::data_device_manager::WritePipe;
-use smithay_client_toolkit::primary_selection::{
-    device::PrimarySelectionDeviceHandler, selection::PrimarySelectionSourceHandler,
+use smithay_client_toolkit::data_device_manager::{
+    data_device::DataDevice, data_source::CopyPasteSource, DataDeviceManagerState, WritePipe,
 };
+use smithay_client_toolkit::primary_selection::{
+    device::{PrimarySelectionDevice, PrimarySelectionDeviceHandler},
+    selection::{PrimarySelectionSource, PrimarySelectionSourceHandler},
+    PrimarySelectionManagerState,
+};
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
     zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
 };
+
+use crate::xfer::SelectionFetcher;
 
 use super::ClientApp;
 
@@ -100,25 +108,66 @@ pub(super) fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
     }
 }
 
+/// The local selections, and the remote ones offered here. The data device is also that of
+/// drags.
+pub(super) struct Clipboard {
+    pub(super) manager: Option<DataDeviceManagerState>,
+    pub(super) device: Option<DataDevice>,
+    pub(super) source: Option<CopyPasteSource>,
+    /// The server's clipboard our `source` offers.
+    pub(super) held: Option<(ReceivedClipboard, SelectionFetcher)>,
+    /// The compositor echoed `source` back as the selection, so it took it. A
+    /// compositor ignores a selection set while none of our windows has keyboard focus;
+    /// an unconfirmed one is set again on the next keyboard enter.
+    pub(super) confirmed: bool,
+    /// A type only our own clipboard sources offer, to recognise their echo exactly.
+    pub(super) marker: String,
+    pub(super) primary_manager: Option<PrimarySelectionManagerState>,
+    pub(super) primary_device: Option<PrimarySelectionDevice>,
+    pub(super) primary_source: Option<PrimarySelectionSource>,
+    pub(super) primary_text: String,
+}
+
+impl Clipboard {
+    pub(super) fn bind(globals: &GlobalList, qh: &QueueHandle<ClientApp>) -> Self {
+        Self {
+            manager: DataDeviceManagerState::bind(globals, qh).ok(),
+            device: None,
+            source: None,
+            held: None,
+            confirmed: false,
+            marker: format!(
+                "{}{:016x}",
+                oriel_proto::selection::SOURCE_MARKER_PREFIX,
+                oriel_proto::xfer::random_u64()
+            ),
+            primary_manager: PrimarySelectionManagerState::bind(globals, qh).ok(),
+            primary_device: None,
+            primary_source: None,
+            primary_text: String::new(),
+        }
+    }
+}
+
 impl ClientApp {
     /// Set the server's clipboard again if the compositor never took it (see
     /// `clipboard_confirmed`), now that a window has focus (`serial` from its enter).
     pub(super) fn reassert_clipboard(&mut self, serial: u32) {
-        if self.clipboard_confirmed {
+        if self.clipboard.confirmed {
             return;
         }
         let (Some(mgr), Some(data_device), Some((clip, _))) = (
-            &self.data_device_manager_state,
-            &self.data_device,
-            &self.clipboard,
+            &self.clipboard.manager,
+            &self.clipboard.device,
+            &self.clipboard.held,
         ) else {
             return;
         };
         let mut mimes = clip.mime_types();
-        mimes.push(self.source_marker.clone());
-        let source = mgr.create_copy_paste_source(&self.qh, mimes);
+        mimes.push(self.clipboard.marker.clone());
+        let source = mgr.create_copy_paste_source(&self.wl.qh, mimes);
         source.set_selection(data_device, serial);
-        self.copy_paste_source = Some(source);
+        self.clipboard.source = Some(source);
     }
 }
 
@@ -130,10 +179,10 @@ impl PrimarySelectionDeviceHandler for ClientApp {
         primary_selection_device: &ZwpPrimarySelectionDeviceV1,
     ) {
         // Ignore selection echo when our own PrimarySelectionSource is active.
-        if self.primary_selection_source.is_some() {
+        if self.clipboard.primary_source.is_some() {
             return;
         }
-        let Some(dev) = &self.primary_selection_device else {
+        let Some(dev) = &self.clipboard.primary_device else {
             return;
         };
         if dev.inner() != primary_selection_device {
@@ -158,7 +207,7 @@ impl PrimarySelectionDeviceHandler for ClientApp {
             OfferSlot::Primary,
             offer_id,
             crate::xfer::LocalOffer::Primary(offer),
-            self.conn.clone(),
+            self.wl.conn.clone(),
         );
         let _ = self
             .ctrl_tx
@@ -176,12 +225,13 @@ impl PrimarySelectionSourceHandler for ClientApp {
         write_pipe: WritePipe,
     ) {
         if self
-            .primary_selection_source
+            .clipboard
+            .primary_source
             .as_ref()
             .is_some_and(|s| s.inner() == source)
             && SUPPORTED_TEXT_MIMES.contains(&mime.as_str())
         {
-            let text = self.last_primary.clone();
+            let text = self.clipboard.primary_text.clone();
             std::thread::spawn(move || {
                 write_selection_fd_timeout(OwnedFd::from(write_pipe), text.as_bytes());
             });
@@ -195,11 +245,12 @@ impl PrimarySelectionSourceHandler for ClientApp {
         source: &ZwpPrimarySelectionSourceV1,
     ) {
         if self
-            .primary_selection_source
+            .clipboard
+            .primary_source
             .as_ref()
             .is_some_and(|s| s.inner() == source)
         {
-            self.primary_selection_source = None;
+            self.clipboard.primary_source = None;
         } else {
             source.destroy();
         }

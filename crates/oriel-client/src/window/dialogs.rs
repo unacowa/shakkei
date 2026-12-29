@@ -31,7 +31,7 @@ impl ClientApp {
             let parent = target.and_then(|p| self.windows.get(&p)).map(|p| &p.window);
             win.window.set_parent(parent);
         }
-        let dialog_manager = self.dialog_manager.clone();
+        let dialog_manager = self.wl.dialog_manager.clone();
         let Some(win) = self.windows.get_mut(&window_id) else {
             return false;
         };
@@ -41,9 +41,9 @@ impl ClientApp {
                 dialog.destroy();
             }
         } else if let Some(mgr) = dialog_manager {
-            let dialog = win
-                .xdg_dialog
-                .get_or_insert_with(|| mgr.get_xdg_dialog(win.window.xdg_toplevel(), &self.qh, ()));
+            let dialog = win.xdg_dialog.get_or_insert_with(|| {
+                mgr.get_xdg_dialog(win.window.xdg_toplevel(), &self.wl.qh, ())
+            });
             if win.modal {
                 dialog.set_modal();
             } else {

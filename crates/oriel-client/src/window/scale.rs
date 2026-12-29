@@ -13,13 +13,31 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
     self, WpFractionalScaleV1,
 };
 
+use crate::hosts::RenderScaleCap;
+
 use super::ClientApp;
+
+pub(super) struct Scale {
+    pub(super) cap: RenderScaleCap,
+    /// The scale the server was last told.
+    pub(super) last_sent: f64,
+}
+
+impl Scale {
+    pub(super) fn new(cap: RenderScaleCap) -> Self {
+        Self {
+            cap,
+            last_sent: 0.0,
+        }
+    }
+}
 
 impl ClientApp {
     pub(super) fn current_max_output_scale(&self) -> f64 {
-        self.output_state
+        self.wl
+            .output_state
             .outputs()
-            .filter_map(|o| self.output_state.info(&o))
+            .filter_map(|o| self.wl.output_state.info(&o))
             .map(|info| output_scale(&info))
             .fold(1.0, f64::max)
     }
@@ -30,9 +48,9 @@ impl ClientApp {
             .values()
             .map(|w| w.raw_scale)
             .fold(self.current_max_output_scale(), f64::max);
-        let effective = self.max_scale.apply(raw_max);
-        if (effective - self.last_sent_display_scale).abs() > 0.005 {
-            self.last_sent_display_scale = effective;
+        let effective = self.scale.cap.apply(raw_max);
+        if (effective - self.scale.last_sent).abs() > 0.005 {
+            self.scale.last_sent = effective;
             debug!(scale_factor = effective, "sending DisplayScale to server");
             let _ = self.ctrl_tx.send(ControlMessage::DisplayScale {
                 scale_factor: effective,
@@ -51,7 +69,7 @@ impl ClientApp {
             win.has_fractional_scale = true;
         }
         win.raw_scale = raw_scale.max(1.0);
-        let new_effective = self.max_scale.apply(win.raw_scale);
+        let new_effective = self.scale.cap.apply(win.raw_scale);
         if (new_effective - win.effective_scale).abs() > 0.005 {
             win.effective_scale = new_effective;
             if win.configured {
@@ -70,7 +88,7 @@ impl ClientApp {
     }
 
     pub(super) fn reapply_scale_cap(&mut self) {
-        let cap = self.max_scale;
+        let cap = self.scale.cap;
         for (&window_id, win) in &mut self.windows {
             let new_effective = cap.apply(win.raw_scale);
             if (new_effective - win.effective_scale).abs() > 0.005 {
@@ -183,7 +201,7 @@ impl CompositorHandler for ClientApp {
 
 impl OutputHandler for ClientApp {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.wl.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.maybe_send_display_scale();
