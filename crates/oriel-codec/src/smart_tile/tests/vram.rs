@@ -283,7 +283,8 @@ fn vram_rows_packed_in_parallel_match_serial_packing_byte_for_byte() {
         "only {in_parallel} passes ran in parallel"
     );
     assert!(
-        partly_dirty >= 500,
+        // In the frames that scroll, the GPU takes them.
+        partly_dirty >= 100,
         "only {partly_dirty} partly dirty tiles"
     );
 }

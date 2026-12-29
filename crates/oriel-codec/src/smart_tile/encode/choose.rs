@@ -264,6 +264,29 @@ pub(super) fn tile_has_strong_motion(
     false
 }
 
+/// Whether an 8x8 block of `cur` for which `sent` holds is plain where `pred` is not. Predicting it
+/// would leave specks of what was there: the rounding errors of a large difference, with nothing
+/// around to hide them. `DIM` is the width of the planes.
+pub(super) fn old_content_would_show<const DIM: usize>(
+    cur: &[i32],
+    pred: &[i32],
+    sent: impl Fn(usize, usize) -> bool,
+) -> bool {
+    // Limits as in `old_content_shows` of the shaders.
+    let varies = |plane: &[i32], (bx, by): (usize, usize), limit: i32| {
+        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        for row in plane[by * 8 * DIM..].chunks(DIM).take(8) {
+            for &y in &row[bx * 8..][..8] {
+                (low, high) = (low.min(y), high.max(y));
+            }
+        }
+        high - low > limit
+    };
+    (0..DIM / 8)
+        .flat_map(|by| (0..DIM / 8).map(move |bx| (bx, by)))
+        .any(|at| sent(at.0, at.1) && varies(pred, at, 16) && !varies(cur, at, 2))
+}
+
 pub(super) fn should_use_inter_tile_half(cur_y: &[i32; 32 * 32], ref_y: &[i32; 32 * 32]) -> bool {
     let mut sum_y: i64 = 0;
     let mut inter_sad: i64 = 0;
@@ -276,7 +299,7 @@ pub(super) fn should_use_inter_tile_half(cur_y: &[i32; 32 * 32], ref_y: &[i32; 3
     for i in (0..1024).step_by(2) {
         intra_sad += (cur_y[i] - mean).abs() as i64;
     }
-    inter_sad * 10 <= intra_sad * 9
+    inter_sad * 10 <= intra_sad * 9 && !old_content_would_show::<32>(cur_y, ref_y, |_, _| true)
 }
 
 pub(super) fn should_use_inter_tile_quarter(
@@ -294,7 +317,7 @@ pub(super) fn should_use_inter_tile_quarter(
     for &y in cur_y {
         intra_sad += (y - mean).abs() as i64;
     }
-    inter_sad * 10 <= intra_sad * 9
+    inter_sad * 10 <= intra_sad * 9 && !old_content_would_show::<16>(cur_y, ref_y, |_, _| true)
 }
 
 /// Compare temporal residual energy vs. spatial intra energy on the luma plane.
@@ -311,5 +334,5 @@ pub(super) fn should_use_inter_tile(cur_y: &[i32; 64 * 64], ref_y: &[i32; 64 * 6
     for i in (0..4096).step_by(4) {
         intra_sad += (cur_y[i] - mean).abs() as i64;
     }
-    inter_sad * 10 <= intra_sad * 9
+    inter_sad * 10 <= intra_sad * 9 && !old_content_would_show::<64>(cur_y, ref_y, |_, _| true)
 }

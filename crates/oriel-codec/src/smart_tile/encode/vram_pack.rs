@@ -17,7 +17,7 @@ use crate::smart_tile::encode::lossless::{
 use crate::smart_tile::encode::screen::{classify_cpu_tile, write_solid_tile, CPU_SCAN_SCC};
 use crate::smart_tile::encode::spectral::EncoderSpectralTile;
 use crate::smart_tile::encode::tile::{encode_tile_batch, TileBand, TileOutput, TilePolicy};
-use crate::smart_tile::encode::track::{TileFidelity, TileTrack};
+use crate::smart_tile::encode::track::{TileFidelity, TileTrack, MOTION_STREAK_THRESHOLD};
 use crate::smart_tile::format::{
     is_cacheable_lossless_mode, FLAG_PREV_REF, MODE_FLAG_CACHE_HIT, MODE_FLAG_LOCAL_MV,
     MODE_MV_SKIP, TILE_SIZE,
@@ -559,21 +559,38 @@ impl TilePacker<'_> {
                 TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }
             );
             out.begin_tile(tile.tx, tile.ty);
-            write_subblock_masked_dct_inter_tile(
+            let is_scc = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
+            let streaming = track.motion_streak >= MOTION_STREAK_THRESHOLD;
+            let written = write_subblock_masked_dct_inter_tile(
                 &mut shown,
                 cur,
                 64,
                 (0, 0, tile.tw, tile.th),
-                (cmd.flags & vram::CMD_FLAG_OPAQUE) == 0,
+                (streaming, (cmd.flags & vram::CMD_FLAG_OPAQUE) == 0),
                 if was_scaled { tile.all_blocks() } else { mask },
                 policy.quant,
                 &mut scratch.full,
                 &mut out.bytes,
             );
             out.used_lossy = true;
-            track.fidelity = TileFidelity::FullDct {
-                q: policy.quality,
-                scc: (cmd.flags & vram::CMD_FLAG_SCC) != 0,
+            track.fidelity = if written {
+                TileFidelity::FullDct {
+                    q: policy.quality,
+                    scc: is_scc,
+                }
+            } else {
+                write_sharpened_tile(
+                    None,
+                    is_scc,
+                    policy.allow_aq,
+                    policy.quality,
+                    policy.quant,
+                    &mut shown,
+                    cur,
+                    64,
+                    (0, 0, tile.tw, tile.th),
+                    &mut out.bytes,
+                )
             };
         } else {
             let band = TileBand {

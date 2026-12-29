@@ -373,8 +373,9 @@ impl TileCoder<'_> {
         let has_alpha = !is_opaque;
         if !p.is_keyframe {
             if let Some(mask) = self.band.partly_changed(at) {
-                self.masked_tile(at, is_scc, has_alpha, mask);
-                return;
+                if self.masked_tile(at, is_scc, has_alpha, mask) {
+                    return;
+                }
             }
         }
         let pred = self.find_predictor(at, mv_src);
@@ -479,22 +480,26 @@ impl TileCoder<'_> {
                     || tile_has_strong_motion(reference, cur, self.band.size.0, x0, top, tw, th)))
     }
 
-    fn masked_tile(&mut self, at: TileAt, is_scc: bool, has_alpha: bool, mask: u16) {
-        write_subblock_masked_dct_inter_tile(
+    fn masked_tile(&mut self, at: TileAt, is_scc: bool, has_alpha: bool, mask: u16) -> bool {
+        let streaming = self.track(at).motion_streak >= MOTION_STREAK_THRESHOLD;
+        let written = write_subblock_masked_dct_inter_tile(
             self.band.reference,
             self.band.cur,
             self.band.size.0,
             (at.x0, at.top, at.tw, at.th),
-            has_alpha,
+            (streaming, has_alpha),
             mask,
             self.policy.quant,
             &mut self.scratch.full,
             &mut self.out.bytes,
         );
-        self.track(at).fidelity = TileFidelity::FullDct {
-            q: self.policy.quality,
-            scc: is_scc,
-        };
+        if written {
+            self.track(at).fidelity = TileFidelity::FullDct {
+                q: self.policy.quality,
+                scc: is_scc,
+            };
+        }
+        written
     }
 
     /// The pixels most like the tile: where the frame moved it from, if it moved, else what a
