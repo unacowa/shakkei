@@ -375,8 +375,11 @@ impl SmartTileDecoder {
             changes.mvs[tidx] = mvs;
             changes.any_mvs = true;
         }
-        let old_scale = std::mem::replace(&mut self.tile_video_scale[tidx], tile.video_scale);
-        if tile.video_scale > 0 {
+        // What a scroll brings in is a page, and a single filtered tile takes a copy of the frame.
+        let is_page = packet.frame_mv.is_some() && tile.video_scale == 1;
+        let video_scale = if is_page { 0 } else { tile.video_scale };
+        let old_scale = std::mem::replace(&mut self.tile_video_scale[tidx], video_scale);
+        if video_scale > 0 {
             self.last_video_quality = packet.quality;
         }
         if changes.whole_frame() {
@@ -384,7 +387,7 @@ impl SmartTileDecoder {
             return;
         }
         // The filters across the edges of video tiles reach up to 4 pixels into the next ones.
-        let margin = if old_scale > 0 || tile.video_scale > 0 {
+        let margin = if old_scale > 0 || video_scale > 0 {
             4
         } else {
             0

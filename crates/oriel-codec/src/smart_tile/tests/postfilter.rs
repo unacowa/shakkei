@@ -363,3 +363,31 @@ fn damage_covers_what_the_filters_change_in_tiles_not_sent_again() {
     }
     assert!(stale.is_empty(), "(frame, quality, stale bytes): {stale:?}");
 }
+
+/// Copying the frame for the filters takes longer than decoding what a scroll adds to it.
+#[test]
+fn a_scroll_is_shown_without_a_copy() {
+    let (w, h) = (640u32, 512u32);
+    // Sharp enough for tiles of the full size, and no two rows alike.
+    let page = |scrolled: u32| -> Vec<u8> {
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y + scrolled)));
+        let shade = |(x, y): (u32, u32)| {
+            let grain = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(1_640_531_527)) >> 27;
+            let v = 110.0 + 60.0 * (x as f32 / 9.0).sin() + 50.0 * (y as f32 / 7.0).cos();
+            [v as u8, (v * 0.8) as u8 + grain as u8, 220 - v as u8, 255]
+        };
+        pixels.flat_map(shade).collect()
+    };
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    let mut dec = SmartTileDecoder::new();
+    let mut coded = 0;
+    for i in 0..8 {
+        enc.advance_test_clock(Duration::from_millis(16));
+        let pkt = enc.encode(w, h, &page(i * 24), 60);
+        coded += usize::from(i > 0 && pkt.used_lossy);
+        let (shown, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+        assert!(Arc::ptr_eq(&shown, &dec.bgra), "frame {i}");
+    }
+    assert!(coded >= 5, "only {coded} frames had lossy tiles");
+}
