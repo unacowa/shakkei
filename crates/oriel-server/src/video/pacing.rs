@@ -333,13 +333,7 @@ impl Pacer {
     fn max_in_flight_frames(&self, at: &Moment, resizing: bool, live_rtt: Duration) -> usize {
         let live_queue_delay = self.link.queue_delay(live_rtt, self.shortest_rtt.rtt);
         let recently_congested = self.recently_congested(at);
-        // Once the network's rate is known, `has_room` keeps the queue short. Before that, round
-        // trips that got longer are the only sign that the frames are too large for the link:
-        // then each waits for the one before, until enough of them arrived to tell the rate.
-        let rate_known = self.link_rate().bytes_per_second().is_some();
-        let queueing = !rate_known && live_queue_delay > Duration::from_millis(10);
         if resizing
-            || queueing
             || self.shortest_rtt.probing()
             || (at.audio_active && live_queue_delay > Duration::from_millis(10))
         {

@@ -226,11 +226,14 @@ impl LinkRate {
     /// Their reports take a round trip to come back; two frames more allow for uneven delays. A
     /// refinement leaves one of them free, so that new content does not wait behind it.
     pub(crate) fn has_room(&self, min_rtt: Duration, refinement: bool) -> bool {
+        /// What may be on its way before anything is known of the link: ten packets, as TCP
+        /// and QUIC start with (RFC 6928).
+        const INITIAL_WINDOW: usize = 14_720;
+        let outstanding: usize = self.outstanding.iter().map(|s| s.bytes).sum();
         let Some(rate) = self.cautious_rate() else {
-            return true;
+            return outstanding <= INITIAL_WINDOW;
         };
         let spare = if refinement { 1 } else { 2 };
-        let outstanding: usize = self.outstanding.iter().map(|s| s.bytes).sum();
         let wait = min_rtt.saturating_add(FRAME_INTERVAL.saturating_mul(spare));
         outstanding as f64 / rate <= wait.as_secs_f64()
     }
@@ -261,7 +264,13 @@ mod tests {
     fn uneven_arrivals_average_out_to_the_link_rate() {
         let mut link = LinkRate::default();
         assert!(link.bytes_per_second().is_none());
+        // Nothing is known yet: small frames go, a large one goes alone.
         assert!(link.has_room(Duration::ZERO, false));
+        link.sent(9, 1, 3_000, 0, true);
+        assert!(link.has_room(Duration::ZERO, false));
+        link.sent(9, 2, 100_000, 0, true);
+        assert!(!link.has_room(Duration::ZERO, false));
+        link.forget(9);
         steady(&mut link, 0, 25);
         let rate = link.bytes_per_second().unwrap();
         assert!((11e6..14e6).contains(&rate), "{rate}");

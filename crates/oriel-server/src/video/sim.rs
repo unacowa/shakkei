@@ -685,16 +685,16 @@ fn before(sent: &[Sent], until: f64) -> Vec<Sent> {
 #[test]
 fn little_queues_before_the_rate_of_a_slow_link_is_known() {
     // (Mbit/s, round trip in ms, bytes of a frame, lossless, the longest queue allowed in ms)
-    // The first frame is as large as on a fast link: 193 kB take 771 ms at 2 Mbit/s. On a
-    // faster link up to three are written before the first round trip tells of a queue.
-    // Nothing may add to that, and frames that the quality cannot shrink may not pile up.
+    // The first frame is as large as on a fast link: 193 kB take 771 ms at 2 Mbit/s. The next
+    // waits until that one arrived, so nothing adds to it, and frames that the quality cannot
+    // shrink do not pile up.
     for (mbit, round_trip_ms, bytes, lossless, at_most) in [
         (2.0, 100.0, 250e3, false, 775.0),
-        (5.0, 60.0, 250e3, false, 430.0),
-        (20.0, 40.0, 250e3, false, 325.0),
+        (5.0, 60.0, 250e3, false, 310.0),
+        (20.0, 40.0, 250e3, false, 80.0),
         (2.0, 100.0, 3e3, false, 15.0),
-        (20.0, 40.0, 100e3, true, 140.0),
-        (2.0, 100.0, 30e3, true, 860.0),
+        (20.0, 40.0, 100e3, true, 70.0),
+        (2.0, 100.0, 30e3, true, 240.0),
     ] {
         let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], round_trip_ms);
         sim.frame_bytes = bytes;
@@ -746,5 +746,22 @@ fn a_queue_of_its_own_frames_is_not_taken_for_a_longer_path() {
         );
         assert!(slowest_shown_ms(&late) < slowest_shown_ms(&early) + 15.0);
         assert!(slowest_shown_ms(&late) < at_most);
+    }
+}
+
+#[test]
+fn waiting_for_the_first_frames_costs_little() {
+    // Near and far, with frames as on a fast link and with small ones on a slow link: frames
+    // in the first second.
+    for (mbit, round_trip_ms, bytes, at_least) in [
+        (1000.0, 2.0, 250e3, 60),
+        (1000.0, 60.0, 250e3, 57),
+        (200.0, 60.0, 250e3, 56),
+        (2.0, 100.0, 3e3, 60),
+    ] {
+        let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], round_trip_ms);
+        sim.frame_bytes = bytes;
+        let sent = sim.run(2.0);
+        assert!(before(&sent, 1.0).len() >= at_least);
     }
 }
