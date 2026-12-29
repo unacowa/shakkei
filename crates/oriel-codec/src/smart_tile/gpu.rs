@@ -166,6 +166,7 @@ pub fn drm_dev_priority(drm_dev_id: u64) -> u8 {
 #[allow(clippy::unnecessary_cast)]
 fn vulkan_adapter_drm_devs(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
     #[cfg(unix)]
+    // SAFETY: the raw handles are only asked for their properties, while `hal_adapter` lives.
     unsafe {
         let hal_adapter = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
         let raw_inst = hal_adapter.shared_instance().raw_instance();
@@ -355,6 +356,7 @@ impl SmartTileGpuEngine {
         }))
         .ok()?;
 
+        // SAFETY: the shader is part of this crate. It keeps to the bounds of its buffers, and its loops end.
         let shader = unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {

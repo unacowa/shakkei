@@ -194,8 +194,7 @@ pub(crate) fn encode_intra_plane_spectral_pass1(
     out_packed: &mut Vec<i32>,
 ) {
     let count = blocks_x * blocks_y;
-    let mut q_blocks_uninit: [std::mem::MaybeUninit<[i32; 64]>; 64] =
-        [const { std::mem::MaybeUninit::uninit() }; 64];
+    let mut q_blocks = [[0i32; 64]; 64];
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
             let mut block = [0i32; 64];
@@ -206,7 +205,7 @@ pub(crate) fn encode_intra_plane_spectral_pass1(
                 }
             }
             let dct = dct_8x8(&block);
-            let q_slot = q_blocks_uninit[by * blocks_x + bx].write([0i32; 64]);
+            let q_slot = &mut q_blocks[by * blocks_x + bx];
             let mut dequant_base = [0i32; 64];
             let q0 = quantize_div(dct[0], quant[0]);
             q_slot[0] = q0;
@@ -239,9 +238,7 @@ pub(crate) fn encode_intra_plane_spectral_pass1(
             }
         }
     }
-    let q_blocks_init =
-        unsafe { std::slice::from_raw_parts(q_blocks_uninit.as_ptr() as *const [i32; 64], count) };
-    pack_qblocks_i16x2(q_blocks_init, out_packed);
+    pack_qblocks_i16x2(&q_blocks[..count], out_packed);
     if apply_loop_filter {
         deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
     }

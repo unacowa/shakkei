@@ -547,9 +547,7 @@ pub(crate) fn decode_plane_ext(
     let mut prev_dc = 0i32;
     let sb_x = blocks_x / 2;
     let sb_y = blocks_y / 2;
-    let mut ac_blocks: [std::mem::MaybeUninit<[i32; 64]>; 64] =
-        [const { std::mem::MaybeUninit::uninit() }; 64];
-    let mut has_ac = [false; 64];
+    let mut ac_blocks = [const { None::<[i32; 64]> }; 64];
     let mut dcs = [0i32; 64];
 
     for i in 0..count {
@@ -572,8 +570,7 @@ pub(crate) fn decode_plane_ext(
         let first_tok = data[*pos];
         *pos += 1;
         if first_tok != 0 {
-            let blk = ac_blocks[i].write([0i32; 64]);
-            has_ac[i] = true;
+            let blk = ac_blocks[i].insert([0i32; 64]);
             let mut tok = first_tok;
             let mut zi = 1usize;
             loop {
@@ -606,26 +603,7 @@ pub(crate) fn decode_plane_ext(
         for bx in 0..blocks_x {
             let b_idx = by * blocks_x + bx;
             let deq0 = dcs[b_idx].saturating_mul(quant[0]).clamp(-32_768, 32_768);
-            if !has_ac[b_idx] {
-                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
-                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
-                if let Some(ref_p) = ref_plane {
-                    for r in 0..8 {
-                        let row_off = (by * 8 + r) * plane_dim + bx * 8;
-                        for c in 0..8 {
-                            let idx = row_off + c;
-                            recon_plane[idx] = (ref_p[idx] + dc_spatial).clamp(0, 255);
-                        }
-                    }
-                } else {
-                    let v = (dc_spatial + 128).clamp(0, 255);
-                    for r in 0..8 {
-                        let row_off = (by * 8 + r) * plane_dim + bx * 8;
-                        recon_plane[row_off..row_off + 8].fill(v);
-                    }
-                }
-            } else {
-                let dequant = unsafe { ac_blocks[b_idx].assume_init_mut() };
+            if let Some(dequant) = &mut ac_blocks[b_idx] {
                 dequant[0] = deq0;
                 let idct = idct_8x8(dequant);
                 if let Some(ref_p) = ref_plane {
@@ -642,6 +620,24 @@ pub(crate) fn decode_plane_ext(
                         for c in 0..8 {
                             recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
                         }
+                    }
+                }
+            } else {
+                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                if let Some(ref_p) = ref_plane {
+                    for r in 0..8 {
+                        let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                        for c in 0..8 {
+                            let idx = row_off + c;
+                            recon_plane[idx] = (ref_p[idx] + dc_spatial).clamp(0, 255);
+                        }
+                    }
+                } else {
+                    let v = (dc_spatial + 128).clamp(0, 255);
+                    for r in 0..8 {
+                        let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                        recon_plane[row_off..row_off + 8].fill(v);
                     }
                 }
             }

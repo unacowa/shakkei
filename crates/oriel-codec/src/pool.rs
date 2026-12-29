@@ -62,9 +62,10 @@ struct PoolShared {
     epoch: std::sync::atomic::AtomicU64,
 }
 
-// Raw pointer inside the queue points to a stack-local `PoolBatchState` that is strictly alive
-// until `remaining` reaches 0 and `run_scoped` waits for all jobs in that batch to complete.
+// SAFETY: the raw pointers in the queue are to a `PoolBatchState`, which any thread may use, on the
+// stack of `run_scoped`. It waits there until all jobs of the batch are done.
 unsafe impl Send for PoolShared {}
+// SAFETY: as above.
 unsafe impl Sync for PoolShared {}
 
 struct CodecPool {

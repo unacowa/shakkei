@@ -226,6 +226,7 @@ fn bgl_storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 impl VramPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        // SAFETY: the shader is part of this crate. It keeps to the bounds of its buffers, and its loops end.
         let shader = unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
@@ -518,6 +519,9 @@ impl ExportedDmabufTexture {
             vk::Format::R8G8B8A8_UNORM
         };
 
+        // SAFETY: the image and its memory are made here from the device of `engine`, with the size and
+        // format that `hal_desc` says. They are destroyed on failure, and given to the texture
+        // otherwise. Nobody else owns the file descriptor.
         let (hal_tex, fd, stride, offset) = unsafe {
             let hal_dev = engine.device().as_hal::<wgpu::hal::api::Vulkan>()?;
             let raw_dev = hal_dev.raw_device();
@@ -670,6 +674,7 @@ impl ExportedDmabufTexture {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
+        // SAFETY: `hal_tex` was made from the same device, and both descriptors say the same.
         let texture = unsafe {
             engine
                 .device()
@@ -723,6 +728,8 @@ fn write_uniform_if_changed(
 /// so external GLES/EGL writes to a shared `DMA-BUF` invalidate Vulkan L0/L1/GL2 caches.
 fn build_external_memory_barrier_cmd(device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
     #[cfg(unix)]
+    // SAFETY: the barrier is recorded into a command buffer of the same device that is being
+    // recorded, and it changes nothing that wgpu keeps track of.
     unsafe {
         use ash::vk;
         let hal_dev = device.as_hal::<wgpu::hal::api::Vulkan>()?;

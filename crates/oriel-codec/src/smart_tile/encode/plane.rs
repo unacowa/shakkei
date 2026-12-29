@@ -729,8 +729,7 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
     };
     let mode_pos = out.len();
     let count = blocks_x * blocks_y;
-    let mut q_blocks_uninit: [std::mem::MaybeUninit<[i32; 64]>; 64] =
-        [const { std::mem::MaybeUninit::uninit() }; 64];
+    let mut q_blocks = [[0i32; 64]; 64];
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
             let mut block = [0i32; 64];
@@ -755,7 +754,7 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
                 }
             }
             let dct = dct_8x8(&block);
-            let q_slot = q_blocks_uninit[by * blocks_x + bx].write([0i32; 64]);
+            let q_slot = &mut q_blocks[by * blocks_x + bx];
             let mut dequant = [0i32; 64];
             let q0 = quantize_div(dct[0], quant[0]);
             q_slot[0] = q0;
@@ -813,19 +812,17 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
             }
         }
     }
-    let q_blocks_init = unsafe {
-        std::slice::from_raw_parts_mut(q_blocks_uninit.as_mut_ptr() as *mut [i32; 64], count)
-    };
+    let q_blocks = &mut q_blocks[..count];
     if let Some(corners) = planar_corners {
         let mut tmp_plane = Vec::with_capacity(256);
-        encode_plane_qblocks(q_blocks_init, blocks_x, blocks_y, &mut tmp_plane);
+        encode_plane_qblocks(q_blocks, blocks_x, blocks_y, &mut tmp_plane);
         debug_assert!(!tmp_plane.is_empty());
         out.push(tmp_plane[0] | PLANE_MODE_PLANAR_FLAG);
         out.extend_from_slice(&corners);
         out.extend_from_slice(&tmp_plane[1..]);
     } else {
         let _ = mode_pos;
-        encode_plane_qblocks(q_blocks_init, blocks_x, blocks_y, out);
+        encode_plane_qblocks(q_blocks, blocks_x, blocks_y, out);
     }
     if apply_loop_filter {
         deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
