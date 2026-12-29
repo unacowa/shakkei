@@ -438,6 +438,7 @@ impl GpuImporter {
         let display = unsafe { EGLDisplay::new(device) }.context("failed to open EGL display")?;
         let context = EGLContext::new(&display).context("failed to create EGL context")?;
         let renderer =
+            // SAFETY: as above.
             unsafe { GlesRenderer::new(context) }.context("failed to create GLES renderer")?;
 
         let mut renderer = renderer;

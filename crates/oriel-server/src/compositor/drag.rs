@@ -1,7 +1,7 @@
 //! Drag and drop: the client's over the session's apps, and an app's that leaves the session.
 
 use std::cell::Cell;
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::io::OwnedFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use calloop::timer::{TimeoutAction, Timer};
 use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::WindowId;
+use rustix::event::PollFlags;
+use rustix::io::Errno;
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::dnd::{
     DnDGrab, DndAction, DndGrabHandler, DndTarget, GrabType, Source, SourceMetadata,
@@ -27,7 +29,7 @@ use tracing::{debug, info, warn};
 use super::events::{CompositorEvent, SelectionFetcher};
 use super::input::BTN_LEFT;
 use super::selection::{
-    write_fd_idle, write_portal_key, write_selection_fd_timeout, SELECTION_IO_TIMEOUT,
+    wait_for_fd, write_fd_idle, write_portal_key, write_selection_fd_timeout, SELECTION_IO_TIMEOUT,
 };
 use super::AppState;
 
@@ -499,24 +501,15 @@ fn serve_x11_drag(source: Arc<dyn Source>, queue: std::sync::mpsc::Receiver<(Str
 fn relay_fd(from: OwnedFd, to: &OwnedFd, idle: Duration) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let mut pfd = libc::pollfd {
-            fd: from.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, idle.as_millis().min(i32::MAX as u128) as i32) };
-        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        match wait_for_fd(&from, PollFlags::IN, idle) {
+            Err(Errno::INTR) => continue,
+            Ok(ready) if !ready.is_empty() => {}
+            _ => return,
         }
-        if rc <= 0 {
-            return;
-        }
-        let n = unsafe { libc::read(from.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if n <= 0 || !write_fd_idle(to.as_raw_fd(), &buf[..n as usize], idle) {
-            return;
+        match rustix::io::read(&from, &mut buf[..]) {
+            Err(Errno::INTR) => {}
+            Ok(n) if n > 0 && write_fd_idle(to, &buf[..n], idle) => {}
+            _ => return,
         }
     }
 }
@@ -698,5 +691,39 @@ impl AppState {
         if !self.host_drag_active() {
             self.drags.host = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    #[test]
+    fn a_relay_serves_slow_readers_and_leaves_stalled_ones() {
+        let relay = |idle| {
+            let (from, mut source) = std::io::pipe().unwrap();
+            let (reader, to) = std::io::pipe().unwrap();
+            let sent: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+            let data = sent.clone();
+            // Fails once the relay is over.
+            std::thread::spawn(move || source.write_all(&data));
+            let relay = std::thread::spawn(move || relay_fd(from.into(), &to.into(), idle));
+            (reader, sent, relay)
+        };
+
+        let (mut reader, sent, relayed) = relay(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(100));
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(got == sent);
+        relayed.join().unwrap();
+
+        let (mut reader, sent, relayed) = relay(Duration::from_millis(100));
+        relayed.join().unwrap();
+        got.clear();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(got.len() < sent.len() && sent.starts_with(&got));
     }
 }

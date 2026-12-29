@@ -133,9 +133,8 @@ impl XferMount {
         );
         let shared = Arc::new(Shared {
             rt,
-            // SAFETY: getuid/getgid have no preconditions.
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
             state: Mutex::new(State {
                 next_ino: ROOT + 1,
                 next_fh: 1,

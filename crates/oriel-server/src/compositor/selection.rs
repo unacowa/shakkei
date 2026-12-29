@@ -1,6 +1,6 @@
 //! The clipboard and the primary selection, between Wayland apps, X11 apps and the client.
 
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::io::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use calloop::channel::Sender as CalloopSender;
 use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::SUPPORTED_TEXT_MIMES;
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
 use smithay::input::Seat;
 use smithay::wayland::selection::data_device::{
     request_data_device_client_selection, set_data_device_selection, DataDeviceHandler,
@@ -283,63 +285,48 @@ pub(super) fn write_portal_key(paths: Vec<PathBuf>, fd: OwnedFd) {
 /// Write selection bytes to `fd` with a bounded `poll(2)` deadline so a stalled
 /// reader cannot pin a worker thread indefinitely.
 pub(super) fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
-    write_fd_idle(fd.as_raw_fd(), bytes, SELECTION_IO_TIMEOUT);
+    write_fd_idle(&fd, bytes, SELECTION_IO_TIMEOUT);
 }
 
-/// Write all of `bytes` to `raw`, giving up when the reader takes no data for `idle` (so a
+/// What `fd` is ready for, of `flags`, after at most `timeout`. Empty when it is not.
+pub(super) fn wait_for_fd(
+    fd: &impl AsFd,
+    flags: PollFlags,
+    timeout: Duration,
+) -> rustix::io::Result<PollFlags> {
+    let mut fds = [PollFd::new(fd, flags)];
+    let timeout = timeout.try_into().map_err(|_| Errno::INVAL)?;
+    rustix::event::poll(&mut fds, Some(&timeout))?;
+    Ok(fds[0].revents())
+}
+
+/// Write all of `bytes` to `fd`, giving up when the reader takes no data for `idle` (so a
 /// stalled reader cannot pin a thread, while a slow one still gets everything). `false`
 /// when not everything was written.
-pub(crate) fn write_fd_idle(raw: std::os::fd::RawFd, bytes: &[u8], idle: Duration) -> bool {
+pub(crate) fn write_fd_idle(fd: &impl AsFd, bytes: &[u8], idle: Duration) -> bool {
     // Non-blocking, so a write never waits past the poll for more room than there is.
-    // SAFETY: fcntl on a valid fd.
-    unsafe {
-        let flags = libc::fcntl(raw, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
+    let _ = rustix::io::ioctl_fionbio(fd, true);
     let mut deadline = Instant::now() + idle;
-    let mut written = 0;
-    while written < bytes.len() {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return false;
         }
-        let mut pfd = libc::pollfd {
-            fd: raw,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let timeout_ms = rem.as_millis().max(1).min(i32::MAX as u128) as i32;
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        match wait_for_fd(fd, PollFlags::OUT, left) {
+            Err(Errno::INTR) => continue,
+            Ok(ready)
+                if !ready.is_empty() && !ready.intersects(PollFlags::ERR | PollFlags::HUP) => {}
+            _ => return false,
+        }
+        match rustix::io::write(fd, rest) {
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Ok(n) if n > 0 => {
+                rest = &rest[n..];
+                deadline = Instant::now() + idle;
             }
-            return false;
+            _ => return false,
         }
-        if rc == 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
-            return false;
-        }
-        let n = unsafe {
-            libc::write(
-                raw,
-                bytes[written..].as_ptr().cast::<libc::c_void>(),
-                bytes.len() - written,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error().kind();
-            if err == std::io::ErrorKind::WouldBlock || err == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 {
-            return false;
-        }
-        written += n as usize;
-        deadline = Instant::now() + idle;
     }
     true
 }

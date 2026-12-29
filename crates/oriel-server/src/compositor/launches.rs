@@ -118,12 +118,7 @@ fn spawn_gui_shell(
     let mut proc = Command::new("/bin/sh");
     proc.arg("-c").arg(exec);
     apply_gui_env(&mut proc, socket_name);
-    unsafe {
-        proc.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    proc.process_group(0);
     let mut child = proc.spawn()?;
     let pid = child.id() as i32;
     info!(pid, exec, "launched remote application");

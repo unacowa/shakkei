@@ -442,8 +442,7 @@ fn shm_source<T>(buffer: &WlBuffer, f: impl FnOnce(&ShmSource) -> T) -> Option<T
             // handles the SIGBUS if the app truncates them. The app may write to them meanwhile,
             // which Rust does not allow for a slice, strictly speaking. Any byte is a valid `u8`,
             // so what can happen in practice is a torn frame, which the app's next commit
-            // replaces, and `f` only compares and copies the pixels. `read_shm_buffer` does the
-            // same. Copying through the raw pointer first would be sound, at the cost of a copy.
+            // replaces, and `f` only compares and copies the pixels. Copying through the raw pointer first would be sound, at the cost of a copy.
             bytes: unsafe { std::slice::from_raw_parts(ptr, len) },
             offset: spec.offset.max(0) as usize,
             stride: spec.stride.max(0) as usize,
@@ -515,6 +514,7 @@ fn read_shm_buffer(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
         let stride = spec.stride.max(0) as usize;
         let opaque = spec.format == wl_shm::Format::Xrgb8888;
         let mut bgra = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: see `shm_source`.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
         for y in 0..(height as usize) {
             let row_start = spec.offset.max(0) as usize + y * stride;

@@ -194,10 +194,9 @@ impl X11Display {
     /// `max` bytes (the reader sees more data than it wants and stops). Writes wait for a
     /// slow reader; a reader that stops reading ends the transfer.
     pub fn read_clipboard_to(&self, mime: &str, fd: &std::os::fd::OwnedFd, max: usize) {
-        let raw = std::os::fd::AsRawFd::as_raw_fd(fd);
         self.read_clipboard_with(mime, max.min(MAX_INCR_BYTES), &mut |chunk| {
             // As patient as the stream draining the pipe to the client.
-            crate::compositor::write_fd_idle(raw, chunk, STREAM_WRITE_IDLE)
+            crate::compositor::write_fd_idle(fd, chunk, STREAM_WRITE_IDLE)
         });
     }
 
