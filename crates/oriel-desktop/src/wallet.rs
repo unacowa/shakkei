@@ -1080,7 +1080,7 @@ mod tests {
     /// Writes a minimal Python fake `org.freedesktop.secrets` service that records its env,
     /// `Lock` calls, and SIGTERM to `log_file`. Uses `busctl`/pure-socket? Even simpler: uses
     /// `gi.repository.Gio` (GLib/GDBus, installed on Linux hosts) or skips if unavailable.
-    fn write_fake_secrets_script(dir: &Path, log_file: &Path) -> Option<PathBuf> {
+    fn write_fake_secrets_script(dir: &Path, log_file: &Path) -> Option<FakeSecrets> {
         let ok = StdCommand::new("python3")
             .args([
                 "-c",
@@ -1093,11 +1093,14 @@ mod tests {
             return None;
         }
         let script = dir.join("fake-secrets.py");
+        let pid_file = dir.join("fake-secrets.pid");
         std::fs::write(
             &script,
             format!(
                 r#"#!/usr/bin/env python3
 import os, signal, sys
+with open({pid:?}, 'w') as f:
+    f.write(str(os.getpid()))
 import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
@@ -1167,13 +1170,55 @@ signal.signal(signal.SIGTERM, on_sigterm)
 loop.run()
 log("EXITED")
 "#,
-                log = log_file.to_str()?
+                log = log_file.to_str()?,
+                pid = pid_file.to_str()?
             ),
         )
         .ok()?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
-        Some(script)
+        Some(FakeSecrets { script, pid_file })
+    }
+
+    /// The fake daemon's script. Dropping it ends the daemon however the test went: the manager
+    /// leaves a daemon that lost its name alone, and Python sees SIGTERM only between GLib
+    /// callbacks, so one could outlive the test (holding whatever it inherited).
+    struct FakeSecrets {
+        script: PathBuf,
+        pid_file: PathBuf,
+    }
+
+    impl Drop for FakeSecrets {
+        fn drop(&mut self) {
+            let Some(pid) = std::fs::read_to_string(&self.pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
+            else {
+                return;
+            };
+            // Only ours: the number may belong to another process by now.
+            let ours = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+                cmdline
+                    .split(|&b| b == 0)
+                    .any(|arg| arg == self.script.as_os_str().as_encoded_bytes())
+            });
+            if !ours {
+                return;
+            }
+            // SAFETY: plain system calls on a process id; a wrong one fails with an error.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            // It is a child of this process unless the runtime reaped it already.
+            for _ in 0..200 {
+                // SAFETY: as above.
+                let gone = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } != 0;
+                if gone || !Path::new(&format!("/proc/{pid}")).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     struct FakeSecretsIface;
@@ -1267,7 +1312,7 @@ log("EXITED")
             user_bus_address: Some(bus.address.clone()),
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: dir.path().join("wayland-1"),
-            daemon_bin: Some(script),
+            daemon_bin: Some(script.script.clone()),
             kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
@@ -1300,7 +1345,7 @@ log("EXITED")
             user_bus_address: Some(bus.address.clone()),
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: wayland_sock.clone(),
-            daemon_bin: Some(script),
+            daemon_bin: Some(script.script.clone()),
             kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
@@ -1347,7 +1392,7 @@ log("EXITED")
             user_bus_address: Some(bus.address.clone()),
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: dir.path().join("wayland-1"),
-            daemon_bin: Some(script),
+            daemon_bin: Some(script.script.clone()),
             kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
