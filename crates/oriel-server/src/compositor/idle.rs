@@ -1,0 +1,46 @@
+//! Whether the user is away, for apps to know, and apps that keep the screen on.
+
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::idle_inhibit::IdleInhibitHandler;
+use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
+
+use super::events::CompositorEvent;
+use super::AppState;
+
+/// Tells apps how long the user has been away (ext-idle-notify-v1), e.g. for a chat app's
+/// presence. With no client connected no input arrives, so the user counts as away.
+impl IdleNotifierHandler for AppState {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        self.idle_notifier_state
+            .as_mut()
+            .expect("only its own global calls this")
+    }
+}
+
+/// Apps ask to keep the screen on while a window shows (see [`crate::idle_inhibit`]).
+impl IdleInhibitHandler for AppState {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.add(surface);
+        self.idle_inhibitors_changed();
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.remove(&surface);
+        self.idle_inhibitors_changed();
+    }
+}
+
+impl AppState {
+    pub(super) fn idle_inhibitors_changed(&mut self) {
+        let surfaces = self.idle_inhibitors.surfaces().to_vec();
+        let windows = surfaces
+            .iter()
+            .filter_map(|surface| self.window_for_surface(surface))
+            .collect();
+        for (window_id, active) in self.idle_inhibitors.set_windows(windows) {
+            let _ = self
+                .event_tx
+                .send(CompositorEvent::IdleInhibit { window_id, active });
+        }
+    }
+}
