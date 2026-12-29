@@ -754,3 +754,133 @@ fn smooth_scroll_antialiased_text_stays_crisp_with_near_mv_skip_and_converges_lo
         );
     }
 }
+
+/// Paragraphs of dark text on white with wide gaps, `offset` pixels down a long page, and a thin
+/// line in each gap if `ruled`.
+fn paragraphs((w, h): (u32, u32), page: u32, offset: u32, ruled: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let wy = y + offset;
+            let cell = (wy / 20 + page).wrapping_mul(7919) ^ (x / 10).wrapping_mul(104_729);
+            let ink = wy % 190 < 100
+                && (3..17).contains(&(wy % 20))
+                && (cell >> ((x % 10 / 2) + (wy % 20 / 4))) & 1 == 1;
+            buf.extend_from_slice(&match ink {
+                true => [30, 30, 30, 255],
+                false if ruled && wy % 190 == 140 => [200, 200, 200, 255],
+                false => [255; 4],
+            });
+        }
+    }
+    buf
+}
+
+/// The largest error in the 16x16 blocks of `src` that are white, as is all within 8 pixels of
+/// them: what rings around letters does not count, wherever it scrolls to.
+fn error_on_plain_blocks(src: &[u8], shown: &[u8], (w, h): (u32, u32)) -> u8 {
+    let row = |buf: &[u8], x: u32, y: u32, len: u32| -> Vec<u8> {
+        buf[((y * w + x) * 4) as usize..][..len as usize * 4].to_vec()
+    };
+    let mut worst = 0;
+    for by in (16..h - 32).step_by(16) {
+        for bx in (16..w - 32).step_by(16) {
+            if (by - 8..by + 24).any(|y| row(src, bx - 8, y, 32) != [255; 128]) {
+                continue;
+            }
+            for y in by..by + 16 {
+                let darkest = row(shown, bx, y, 16).into_iter().min();
+                worst = worst.max(255 - darkest.unwrap());
+            }
+        }
+    }
+    worst
+}
+
+/// The jumps are too far for most of a tile to be found again, as in a fast scroll, and `0` is
+/// another page, as behind another tab.
+const JUMPS: [u32; 9] = [917, 917, 480, 0, 970, 333, 0, 610, 45];
+
+fn check_plain_blocks(size: (u32, u32), mut encode: impl FnMut(&[u8]) -> Vec<u8>) {
+    let mut dec = SmartTileDecoder::new();
+    let (mut page, mut offset) = (0, 200);
+    let first = paragraphs(size, page, offset, false);
+    dec.decode(size.0, size.1, &encode(&first)).unwrap();
+    let mut errors = Vec::new();
+    for (i, jump) in JUMPS.into_iter().enumerate() {
+        page += u32::from(jump == 0) * 1000;
+        offset += if jump == 0 { 77 } else { jump };
+        // The lines go away again while the text only moves.
+        let src = paragraphs(size, page, offset, i % 2 == 0);
+        let shown = dec.decode(size.0, size.1, &encode(&src)).unwrap();
+        errors.push((jump, error_on_plain_blocks(&src, &shown, size)));
+    }
+    assert!(
+        errors.iter().all(|e| e.1 <= 4),
+        "remains of old text on plain blocks: {errors:?}"
+    );
+}
+
+#[test]
+fn text_leaves_no_specks_where_the_page_is_plain_after_a_jump() {
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    let size = (1600, 1200);
+    check_plain_blocks(size, |src| {
+        enc.advance_test_clock(Duration::from_millis(16));
+        enc.encode(size.0, size.1, src, 90).payload.to_vec()
+    });
+}
+
+#[cfg(feature = "gpu-encoder")]
+#[test]
+fn text_leaves_no_specks_where_the_page_is_plain_after_a_jump_on_vram() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping specks test: no wgpu adapter available");
+        return;
+    };
+    let size = (1600, 1200);
+    let extent = wgpu::Extent3d {
+        width: size.0,
+        height: size.1,
+        depth_or_array_layers: 1,
+    };
+    let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("specks_tex"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let frame = vram::GpuTextureFrame {
+        engine: Arc::clone(&engine),
+        view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        texture: texture.clone(),
+        crop_x: 0,
+        crop_y: 0,
+        width: size.0,
+        height: size.1,
+        rb_swizzle: false,
+        external_memory: false,
+        hold: None,
+    };
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    check_plain_blocks(size, |src| {
+        engine.queue().write_texture(
+            texture.as_image_copy(),
+            src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
+            },
+            extent,
+        );
+        enc.advance_test_clock(Duration::from_millis(16));
+        enc.encode_gpu_texture(&frame, 90).unwrap().payload.to_vec()
+    });
+}

@@ -757,6 +757,8 @@ var<workgroup> wg_sad_acc: array<u32, 64>;
 var<workgroup> wg_sad_acc2: array<u32, 64>;
 // Sums of 8 rows of one column: blue and green packed, red.
 var<workgroup> wg_col_sums: array<vec2<i32>, 512>;
+// The least and greatest green of the same pixels: now, and in the moved reference.
+var<workgroup> wg_col_ranges: array<vec4<u32>, 512>;
 var<workgroup> wg_is_skip: u32;
 
 fn sample_hpel_sad_lane(
@@ -889,6 +891,7 @@ fn prepare_vram_tile_mvs(
         var sum_db = 0;
         var sum_dg = 0;
         var sum_dr = 0;
+        var ranges = vec4<u32>(255u, 0u, 255u, 0u);
         for (var py = 0u; py < cmd.th; py = py + 1u) {
             let d_idx = d_base + py * fb_w;
             let cp = prep_cur_bgra[d_idx];
@@ -926,6 +929,11 @@ fn prepare_vram_tile_mvs(
                 let db = cb - i32(sp & 0xFFu);
                 let dg = cg - i32((sp >> 8u) & 0xFFu);
                 let dr = cr - i32((sp >> 16u) & 0xFFu);
+                let green = vec2<u32>((cp >> 8u) & 0xFFu, (sp >> 8u) & 0xFFu);
+                ranges = vec4<u32>(
+                    min(ranges.x, green.x), max(ranges.y, green.x),
+                    min(ranges.z, green.y), max(ranges.w, green.y),
+                );
                 sum_db = sum_db + db;
                 sum_dg = sum_dg + dg;
                 sum_dr = sum_dr + dr;
@@ -937,9 +945,11 @@ fn prepare_vram_tile_mvs(
                 if ((py & 7u) == 7u || py + 1u == cmd.th) {
                     wg_col_sums[(py & 56u) * 8u + lane] =
                         vec2<i32>((sum_db + 2048) | ((sum_dg + 2048) << 12u), sum_dr);
+                    wg_col_ranges[(py & 56u) * 8u + lane] = ranges;
                     sum_db = 0;
                     sum_dg = 0;
                     sum_dr = 0;
+                    ranges = vec4<u32>(255u, 0u, 255u, 0u);
                 }
             }
         }
@@ -953,18 +963,37 @@ fn prepare_vram_tile_mvs(
     let exact_skip = mv_in_bounds && (mv_diff & 1u) == 0u;
     var near_skip = mv_in_bounds && !exact_skip && check_source && (mv_diff & 4u) == 0u;
     if (mv_in_bounds && !exact_skip && !near_skip && allow_near) {
-        // No 8x8 block may differ much on average.
+        // No 8x8 block may differ much on average, or be plain now and not before, or a thin line
+        // that is gone would stay. Limits as in `tile_near_matches_shifted`.
         let px0 = (lane & 7u) * 8u;
         let py0 = lane & 56u;
         if (px0 < cmd.tw && py0 < cmd.th) {
             let px_end = min(px0 + 8u, cmd.tw);
             let blk_px = (px_end - px0) * (min(py0 + 8u, cmd.th) - py0);
             var sum = vec3<i32>(0, 0, 0);
+            var ranges = vec4<u32>(255u, 0u, 255u, 0u);
             for (var px = px0; px < px_end; px = px + 1u) {
                 let c = wg_col_sums[py0 * 8u + px];
                 sum = sum + vec3<i32>((c.x & 4095) - 2048, (c.x >> 12u) - 2048, c.y);
+                let r = wg_col_ranges[py0 * 8u + px];
+                ranges = vec4<u32>(
+                    min(ranges.x, r.x), max(ranges.y, r.y),
+                    min(ranges.z, r.z), max(ranges.w, r.w),
+                );
             }
-            if (any(abs(sum) > vec3<i32>(i32(blk_px) * 14))) {
+            var old_shows = ranges.y - ranges.x <= 2u && ranges.w - ranges.z > 32u;
+            if (old_shows) {
+                // Unless it is the soft edge of a letter, which may come from the next block.
+                let x = cmd.x0 + px0;
+                let y = cmd.y0 + py0;
+                for (var by = max(y, 1u) - 1u; by < min(y + 9u, fb_h); by = by + 1u) {
+                    for (var bx = max(x, 1u) - 1u; bx < min(x + 9u, fb_w); bx = bx + 1u) {
+                        let green = (prep_cur_bgra[by * fb_w + bx] >> 8u) & 0xFFu;
+                        old_shows = old_shows && green <= ranges.x + 2u && green + 2u >= ranges.x;
+                    }
+                }
+            }
+            if (any(abs(sum) > vec3<i32>(i32(blk_px) * 14)) || old_shows) {
                 atomicOr(&wg_mv_diff, 2u);
             }
         }
@@ -985,10 +1014,6 @@ fn prepare_vram_tile_mvs(
             && total_mv_sad <= total_px * 36u
             && total_mv_sad * 3u < total_zero_sad;
         workgroupBarrier();
-    }
-
-    if (mv_in_bounds && !exact_skip && (cmd.flags & 256u) != 0u) {
-        near_skip = true;
     }
 
     if (exact_skip || near_skip) {
@@ -1413,6 +1438,21 @@ fn aq_quant_step(is_y: bool, k: u32, q_scale: u32) -> i32 {
     return i32(clamp((base * q_scale + 50u) / 100u, 1u, 255u));
 }
 
+// Whether 8x8 block `blk` is plain where its prediction is not: specks of the old content would show
+// on it. Limits as in `old_content_would_show`.
+fn old_content_shows(blk: u32, dim: u32) -> bool {
+    let base = (blk / (dim / 8u)) * 8u * dim + (blk % (dim / 8u)) * 8u;
+    var low = vec2<i32>(65535);
+    var high = vec2<i32>(-65535);
+    for (var k = 0u; k < 64u; k = k + 1u) {
+        let px = vwg_y_packed[base + (k >> 3u) * dim + (k & 7u)];
+        let y = vec2<i32>(unpack_i16_lo(px), unpack_i16_hi(px));
+        low = min(low, y);
+        high = max(high, y);
+    }
+    return high.x - low.x <= 2 && high.y - low.y > 16;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn encode_vram_tiles_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -1644,6 +1684,10 @@ fn encode_vram_tiles_batch(
             let cur_y_val = unpack_i16_lo(vwg_y_packed[sidx]);
             my_intra_sad = my_intra_sad + abs(cur_y_val - mean_y);
         }
+    }
+    if (lane < 64u / (scale * scale) && old_content_shows(lane, 64u / scale)) {
+        // More than all of the tile can add up to, so that it is not predicted.
+        my_intra_sad = my_intra_sad - 1048576;
     }
     vwg_intra_sad[lane] = my_intra_sad;
     workgroupBarrier();

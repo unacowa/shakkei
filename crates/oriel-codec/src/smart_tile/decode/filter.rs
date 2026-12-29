@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::smart_tile::decode::dct::TileMvs;
+use crate::smart_tile::decode::frames::Rect;
 use crate::smart_tile::decode::SmartTileDecoder;
 use crate::smart_tile::format::TILE_SIZE;
 use crate::smart_tile::postfilter::cdef::apply_cdef_video_tiles;
@@ -12,7 +13,7 @@ use crate::smart_tile::postfilter::obmc::apply_obmc_video_seams;
 use crate::smart_tile::postfilter::seams::deblock_cross_tile_video_seams;
 
 /// Which filters a frame needs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Filters {
     quality: u8,
     obmc: bool,
@@ -47,6 +48,19 @@ impl SmartTileDecoder {
             seams: has_adjacent_video_seams(scales, cols, rows),
             cdef: any_video && quality <= 68,
         }
+    }
+
+    /// Take note of the filters of the picture to be shown, and add to `damage` the tiles that
+    /// look different by them alone.
+    pub(super) fn show_with(&mut self, filters: Option<Filters>, damage: &mut Vec<Rect>) {
+        let before = std::mem::replace(&mut self.shown_with, filters);
+        // The motion that `obmc` blends by is that of one packet.
+        let blends = |f: Option<Filters>| f.is_some_and(|f| f.obmc);
+        if before == filters && !blends(filters) {
+            return;
+        }
+        let videos = (0..self.tile_video_scale.len()).filter(|&i| self.tile_video_scale[i] > 0);
+        damage.extend(videos.map(|i| self.rect_around(i, 4)));
     }
 
     /// A framebuffer of `display_bgra_ring` that is not on screen, if there is one.

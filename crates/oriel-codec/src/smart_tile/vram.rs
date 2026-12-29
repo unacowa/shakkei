@@ -54,7 +54,7 @@ pub const CMD_FLAG_FORCE_FULLRES: u32 = 1 << 5;
 pub const CMD_FLAG_NO_MV_SKIP: u32 = 1 << 6;
 /// Only copy the tile from the previous reference: added by `execute_encode_pass` itself.
 const CMD_FLAG_CARRY: u32 = 1 << 7;
-/// Move the tile with the scroll, however little that matches.
+/// What the reference holds of the tile is blurred, and may stay so if the tile only moved.
 pub const CMD_FLAG_JUST_MOVE: u32 = 1 << 8;
 /// What the reference holds of the tile is blurred: moving it is not enough, even if the frame
 /// itself only moved.

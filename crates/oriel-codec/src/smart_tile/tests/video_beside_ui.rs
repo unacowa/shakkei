@@ -353,14 +353,15 @@ fn mixed_content_scrolled_video_crops_edges_and_converges_all_static_tiles_on_cp
                         "{label}: video frame {v} ref mismatch"
                     );
                 }
-                if v == 10 {
+                if v == 12 {
                     // Snapshot top border UI strip y=64..96 (inside border tile row ty=1)
-                    // after initial border Half-Res -> Full-Res upgrade has landed.
+                    // after initial border Half-Res -> Full-Res upgrade has landed, and what
+                    // the scroll left beside the video got exact.
                     let start = (64 * w * 4) as usize;
                     let end = (96 * w * 4) as usize;
                     top_border_snapshot = disp[start..end].to_vec();
-                } else if v > 10 {
-                    // Across frames 11..=28, top border UI strip y=64..96 MUST remain
+                } else if v > 12 {
+                    // Across frames 13..=28, top border UI strip y=64..96 MUST remain
                     // 100% frozen untouched (video cropped to 16x16 quadrants even after scroll!).
                     let start = (64 * w * 4) as usize;
                     let end = (96 * w * 4) as usize;
