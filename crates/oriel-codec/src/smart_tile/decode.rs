@@ -11,6 +11,7 @@ use crate::smart_tile::caches::TileRingCache;
 use crate::smart_tile::decode::band::{chunks_are_bands, decode_bands};
 use crate::smart_tile::decode::copies::{PendingTile, PendingTiles};
 use crate::smart_tile::decode::dct::{DctDecodeScratch, TileMvs};
+use crate::smart_tile::decode::frames::{OldFrames, Rect};
 use crate::smart_tile::decode::packet::{
     read_copy_rect, read_frame_mv, read_tile_count, Contents, Header,
 };
@@ -20,15 +21,14 @@ use crate::smart_tile::format::{
     validate_frame_dims, FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_RESIZE_OVERLAP,
     FLAG_TILE_AQ, H264_MAGIC, MAX_DECODED_FRAME_BYTES, TILE_SIZE,
 };
-use crate::smart_tile::pixels::{
-    apply_copy_rect, mark_stale, resize_bgra_preserve_overlap, sync_stale_tiles, CopyRectOp,
-};
+use crate::smart_tile::pixels::{apply_copy_rect, resize_bgra_preserve_overlap, CopyRectOp};
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 
 mod band;
 mod copies;
 mod dct;
 mod filter;
+mod frames;
 pub(super) mod lossless;
 mod packet;
 mod picture;
@@ -38,36 +38,10 @@ pub(super) mod spectral;
 mod tile;
 mod tiles;
 
-/// A framebuffer of `len` bytes that nobody else uses. Its contents are arbitrary.
-fn unused_frame(spare: &mut Vec<Arc<Vec<u8>>>, len: usize) -> Arc<Vec<u8>> {
-    spare.retain(|b| b.len() == len);
-    let frame = match spare.iter().position(|b| Arc::strong_count(b) == 1) {
-        Some(i) => spare.swap_remove(i),
-        None => Arc::new(vec![0; len]),
-    };
-    // One on screen and one waiting to be, at most.
-    spare.truncate(2);
-    frame
-}
-
-/// Mark the tiles that `rects` (`(x, y, w, h)`, inside the frame) touch.
-fn mark_stale_rects(stale: &mut [bool], cols: usize, rects: &[(i32, i32, i32, i32)]) {
-    let tile = TILE_SIZE as usize;
-    for &(x, y, w, h) in rects {
-        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
-        for ty in y / tile..(y + h).div_ceil(tile) {
-            for tx in x / tile..(x + w).div_ceil(tile).min(cols) {
-                mark_stale(stale, ty * cols + tx);
-            }
-        }
-    }
-}
-
 /// What one packet changed so far.
 #[derive(Default)]
 struct Changes {
-    /// Rectangles `(x, y, w, h)`.
-    damage: Vec<(i32, i32, i32, i32)>,
+    damage: Vec<Rect>,
     /// The tiles whose pixels are there, if the packet replaces the whole frame; else empty.
     decoded: Vec<bool>,
     /// The tiles' own motion vectors; empty without a previous frame to move from.
@@ -98,12 +72,8 @@ pub struct SmartTileDecoder {
     /// Quality level of the most recent non-SCC video DCT tile, preserved across lossless refresh
     /// packets so cross-tile deblocking strength does not abruptly pop during refinement.
     last_video_quality: u8,
-    /// Reusable snapshot of `bgra` before the current frame, populated when `FLAG_FRAME_MV | FLAG_PREV_REF` is set.
-    prev_bgra: Arc<Vec<u8>>,
-    /// Framebuffers the UI may still be showing, for later frames to use once it is not.
-    spare_bgra: Vec<Arc<Vec<u8>>>,
-    /// Tiles where `prev_bgra` may differ from `bgra`; empty when nothing is known.
-    prev_stale: Vec<bool>,
+    /// The frame before, for the packets that build on it, and framebuffers for later ones.
+    old: OldFrames,
     /// Lazily allocated DCT plane scratch buffers so lossless frames avoid zeroing ~104 KiB on the stack.
     dct_scratch: Option<Box<DctDecodeScratch>>,
     /// Reusable per-worker DCT scratch pool for parallel row-band decode of `CHUNKED_MAGIC_BIT` packets.
@@ -130,21 +100,33 @@ impl SmartTileDecoder {
 
     /// Give back the framebuffers that only motion needs, after the last one is over.
     pub fn release_spare_frames(&mut self) {
-        self.spare_bgra = Vec::new();
+        self.old = OldFrames::default();
         self.display_bgra_ring = Default::default();
-        self.prev_bgra = Arc::default();
-        self.prev_stale.clear();
     }
 
     /// Decode a `SmartTile` packet into the persistent BGRA framebuffer, returning a shared
-    /// `Arc<Vec<u8>>` (zero-copy when the UI thread has finished presenting the previous frame)
+    /// `Arc<Vec<u8>>` (later packets are decoded into another one while it is in use)
     /// and the list of damaged physical pixel rectangles `(x, y, w, h)` for partial compositor damage.
     pub fn decode_with_damage(
         &mut self,
         width: u32,
         height: u32,
         payload: &[u8],
-    ) -> Result<(Arc<Vec<u8>>, Vec<(i32, i32, i32, i32)>)> {
+    ) -> Result<(Arc<Vec<u8>>, Vec<Rect>)> {
+        let decoded = self.decode_packet(width, height, payload);
+        if decoded.is_err() {
+            // Some tiles may have been written already.
+            self.old.all_changed();
+        }
+        decoded
+    }
+
+    fn decode_packet(
+        &mut self,
+        width: u32,
+        height: u32,
+        payload: &[u8],
+    ) -> Result<(Arc<Vec<u8>>, Vec<Rect>)> {
         let t_start = Instant::now();
         let expected_len = validate_frame_dims(width, height)?;
         let cols = width.div_ceil(TILE_SIZE) as usize;
@@ -170,6 +152,9 @@ impl SmartTileDecoder {
         let mut pending = self.swap_frames(width, height, header, &contents);
         let mut changes = self.fit_frame(width, height, header);
         let mut pos = Header::LEN;
+        if header.num_copy_rects > 0 {
+            self.old.unshare(&mut self.bgra, (width, height), |_| false);
+        }
         for _ in 0..header.num_copy_rects {
             let op = read_copy_rect(&contents.raw, &mut pos, (width, height))?;
             self.copy_rect(op, &mut changes);
@@ -179,14 +164,15 @@ impl SmartTileDecoder {
         } else {
             None
         };
-        // Left empty, so that the next snapshot is a full copy, if decoding fails below.
-        let mut prev_stale = std::mem::take(&mut self.prev_stale);
-        mark_stale_rects(&mut prev_stale, cols, &changes.damage);
+        self.old.changed(cols, &changes.damage);
         if header.has_prev() {
             if pending.tiles.is_empty() {
-                self.snapshot_frame(&mut prev_stale);
+                self.old
+                    .swap_and_copy(&mut self.bgra, (width, height), |_| false);
             }
             changes.mvs.resize(max_tiles, [(0, 0); 4]);
+        } else {
+            self.old.unshare(&mut self.bgra, (width, height), |_| false);
         }
         let num_tiles = read_tile_count(&contents.raw, &mut pos, max_tiles)?;
 
@@ -216,7 +202,7 @@ impl SmartTileDecoder {
                 &contents.chunks,
                 pos,
                 packet,
-                &self.prev_bgra,
+                self.old.prev(),
                 Arc::make_mut(&mut self.bgra).as_mut_slice(),
                 &mut self.parallel_dct_scratch,
             )?;
@@ -233,9 +219,8 @@ impl SmartTileDecoder {
             .and_then(|i| Arc::get_mut(&mut self.display_bgra_ring[i]))
             .map(|d| d.as_mut_slice());
         let bgra = Arc::make_mut(&mut self.bgra);
-        pending.finish(bgra, &self.prev_bgra, packet, shown)?;
-        mark_stale_rects(&mut prev_stale, cols, &changes.damage);
-        self.prev_stale = prev_stale;
+        pending.finish(bgra, self.old.prev(), packet, shown)?;
+        self.old.changed(cols, &changes.damage);
         tracing::debug!(
             tiles = num_tiles,
             decompress_us = t_raw.duration_since(t_start).as_micros() as u64,
@@ -281,11 +266,7 @@ impl SmartTileDecoder {
         if tiles * 2 < max_tiles {
             return PendingTiles::default();
         }
-        self.spare_bgra.push(std::mem::take(&mut self.prev_bgra));
-        let frame = unused_frame(&mut self.spare_bgra, len);
-        self.prev_bgra = std::mem::replace(&mut self.bgra, frame);
-        self.prev_stale.clear();
-        self.prev_stale.resize(max_tiles, false);
+        self.old.swap(&mut self.bgra, max_tiles);
         PendingTiles {
             tiles: vec![PendingTile::Unchanged; max_tiles],
             mv: (dx.into(), dy.into()),
@@ -297,11 +278,12 @@ impl SmartTileDecoder {
     fn fit_frame(&mut self, width: u32, height: u32, header: Header) -> Changes {
         let (old_w, old_h) = (self.width, self.height);
         let len = width as usize * height as usize * 4;
-        let bgra = Arc::make_mut(&mut self.bgra);
         let resized = (width, height) != (old_w, old_h);
-        if !header.has(FLAG_KEYFRAME) && !resized && bgra.len() == len {
+        if !header.has(FLAG_KEYFRAME) && !resized && self.bgra.len() == len {
             return Changes::default();
         }
+        self.old.all_changed();
+        let bgra = Arc::make_mut(&mut self.bgra);
         let cols = width.div_ceil(TILE_SIZE) as usize;
         let rows = height.div_ceil(TILE_SIZE) as usize;
         let mut decoded = vec![false; cols * rows];
@@ -366,24 +348,6 @@ impl SmartTileDecoder {
                 .damage
                 .push((rect.0.into(), rect.1.into(), rect.2.into(), rect.3.into()));
         }
-    }
-
-    /// Make `prev_bgra` the frame as it is now, before tiles are decoded into it.
-    fn snapshot_frame(&mut self, stale: &mut Vec<bool>) {
-        if Arc::get_mut(&mut self.prev_bgra).is_none() {
-            // Still on screen.
-            let frame = unused_frame(&mut self.spare_bgra, self.bgra.len());
-            self.spare_bgra
-                .push(std::mem::replace(&mut self.prev_bgra, frame));
-            stale.clear();
-        }
-        let prev = Arc::get_mut(&mut self.prev_bgra).expect("just made unique");
-        sync_stale_tiles(prev, &self.bgra, stale, self.width, self.height);
-        #[cfg(test)]
-        assert!(
-            *self.prev_bgra == *self.bgra,
-            "a decoded tile was not marked stale"
-        );
     }
 
     /// Take note of a decoded tile.

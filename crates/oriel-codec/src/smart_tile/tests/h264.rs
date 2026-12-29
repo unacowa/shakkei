@@ -35,6 +35,31 @@ fn vram_h264_pictures_stay_in_lockstep_after_releasing_buffers() {
     check_h264_lockstep(true, false, true);
 }
 
+/// Two clients that must end up with the same: one that is done with a picture at once, and one
+/// that still shows the last two.
+#[derive(Default)]
+struct Clients {
+    quick: SmartTileDecoder,
+    slow: SmartTileDecoder,
+    shown: [Arc<Vec<u8>>; 2],
+}
+
+impl Clients {
+    fn decode(&mut self, width: u32, height: u32, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let picture = self.quick.decode(width, height, payload)?;
+        let shown = self.slow.decode_with_damage(width, height, payload)?.0;
+        assert!(*self.slow.bgra == picture, "a shown picture is in the way");
+        self.shown.rotate_left(1);
+        self.shown[1] = shown;
+        Ok(picture)
+    }
+
+    fn release_spare_frames(&mut self) {
+        self.quick.release_spare_frames();
+        self.slow.release_spare_frames();
+    }
+}
+
 fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) {
     let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
         eprintln!("Skipping H.264 test: no wgpu adapter available");
@@ -48,7 +73,7 @@ fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) 
     // A packet whose picture was still being encoded when the next frame came, and its size.
     let mut late: Option<(PendingPicture, u32, u32)> = None;
     let mut in_background = 0;
-    let mut dec = SmartTileDecoder::new();
+    let mut dec = Clients::default();
     let (mut pictures, mut tile_packets, mut moves) = (0, 0, 0);
     // What to do after a step: width, height, page, scroll offset and cursor position.
     enum Then {

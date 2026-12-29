@@ -79,7 +79,7 @@ impl SmartTileDecoder {
             mvs: None,
         };
         let bgra = Arc::make_mut(&mut self.bgra).as_mut_slice();
-        let prev = self.prev_bgra.as_slice();
+        let prev = self.old.prev();
         let spectral_state = if mode.spectral_base {
             None
         } else {

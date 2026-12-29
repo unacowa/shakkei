@@ -73,7 +73,7 @@ impl SmartTileDecoder {
         let scales = &self.tile_video_scale;
         let shown = Arc::get_mut(&mut self.display_bgra_ring[slot]).expect("made unique");
         if filters.obmc {
-            apply_obmc_video_seams(shown, &self.prev_bgra, w, h, cols, rows, scales, mvs);
+            apply_obmc_video_seams(shown, self.old.prev(), w, h, cols, rows, scales, mvs);
         }
         if filters.chroma {
             smooth_scaled_chroma_video_tiles(shown, &self.bgra, w, h, cols, rows, scales);

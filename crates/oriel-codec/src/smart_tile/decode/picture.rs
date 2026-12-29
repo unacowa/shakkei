@@ -7,7 +7,6 @@ use anyhow::{bail, Context, Result};
 
 use crate::smart_tile::decode::SmartTileDecoder;
 use crate::smart_tile::format::{h264_picture_size, H264_HALF_SIZE, TILE_SIZE};
-use crate::smart_tile::pixels::mark_stale;
 use crate::{h264, pool};
 
 impl SmartTileDecoder {
@@ -53,6 +52,9 @@ impl SmartTileDecoder {
         let picture = decoder.as_mut().unwrap().decode(data, columns, rows)?;
         let t_decoded = Instant::now();
 
+        self.old.unshare(&mut self.bgra, (width, height), |tidx| {
+            is_listed(tidx) && !(half_size && keeps_alpha(tidx))
+        });
         let bgra = Arc::make_mut(&mut self.bgra);
         let stride = width as usize * 4;
         let (is_listed, keeps_alpha) = (&is_listed, &keeps_alpha);
@@ -115,7 +117,7 @@ impl SmartTileDecoder {
 
         let mut damage = Vec::new();
         for tidx in (0..max_tiles).filter(|&i| is_listed(i)) {
-            mark_stale(&mut self.prev_stale, tidx);
+            self.old.tile_changed(tidx);
             self.spectral_cache.remove(&tidx);
             let old_scale = std::mem::take(&mut self.tile_video_scale[tidx]);
             let (x0, y0) = (
