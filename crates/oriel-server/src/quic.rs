@@ -2895,6 +2895,10 @@ impl EventForwarder {
                     damage,
                 });
             }
+            CompositorEvent::IdleInhibit { window_id, active } => {
+                let state = oriel_proto::desktop::IdleInhibit::Window { window_id, active };
+                write_control_message(send, &ControlMessage::IdleInhibit(state)).await?;
+            }
             CompositorEvent::SnapshotTaken { .. } => {}
         }
         Ok(())

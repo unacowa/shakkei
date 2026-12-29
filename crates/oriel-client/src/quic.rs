@@ -904,7 +904,8 @@ pub(crate) async fn run_session(
 
     // Remote apps' desktop notifications, shown with the local notification service.
     let (notify_reply_tx, mut notify_reply_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    // The tray items of remote apps, shown on the local session bus.
+    // The tray items of remote apps, shown on the local session bus, and their requests to
+    // keep the screen on, made of the local desktop.
     let desktop_tx = oriel_desktop::local::spawn(
         notify_reply_tx.clone(),
         Arc::new(crate::icon::decode_icon_rgba),
@@ -1315,7 +1316,13 @@ pub(crate) async fn run_session(
                 | ControlMessage::CloseNotification { .. }) => {
                     let _ = notify_tx.send(msg);
                 }
-                msg @ ControlMessage::Tray(_) => {
+                ControlMessage::IdleInhibit(oriel_proto::desktop::IdleInhibit::Window {
+                    window_id,
+                    active,
+                }) => {
+                    let _ = ui_tx.send(ClientUiEvent::IdleInhibit { window_id, active });
+                }
+                msg @ (ControlMessage::Tray(_) | ControlMessage::IdleInhibit(_)) => {
                     let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::ActivateWindow {

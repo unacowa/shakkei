@@ -2,10 +2,12 @@
 //! the local session bus as if local apps had them, and holds the session's requests to keep the
 //! screen on. Everything is gone from the local desktop when the connection ends.
 
+mod inhibit;
 mod tray;
 
 use std::sync::Arc;
 
+use oriel_proto::desktop::IdleInhibit;
 use oriel_proto::ControlMessage;
 use tokio::sync::mpsc;
 
@@ -32,10 +34,14 @@ async fn run(
     decode_icon: IconDecoder,
 ) {
     let mut tray = tray::LocalTray::new(to_server.clone(), decode_icon);
+    let mut inhibit = inhibit::LocalInhibit::default();
     while let Some(msg) = rx.recv().await {
-        if let ControlMessage::Tray(msg) = msg {
-            tray.handle(msg).await;
+        match msg {
+            ControlMessage::Tray(msg) => tray.handle(msg).await,
+            ControlMessage::IdleInhibit(IdleInhibit::Session(wanted)) => inhibit.set(wanted).await,
+            _ => {}
         }
     }
     tray.close().await;
+    inhibit.close().await;
 }

@@ -6,6 +6,7 @@
 
 pub mod apps;
 mod dbus;
+pub mod inhibit;
 pub mod local;
 pub mod notifications;
 pub mod settings_portal;
@@ -45,6 +46,7 @@ impl ClientSender {
 pub struct Desktop {
     pub notifications: notifications::Notifications,
     tray: tray::Tray,
+    inhibit: inhibit::Inhibit,
     last_generation: Arc<AtomicU64>,
 }
 
@@ -56,7 +58,7 @@ impl Desktop {
             warn!(error = %err, "notification service not started; remote apps cannot show notifications");
         }
         if let Err(err) = self.serve_shell(dbus_address) {
-            warn!(error = %format!("{err:#}"), "tray not started");
+            warn!(error = %format!("{err:#}"), "tray and screen saver service not started");
         }
     }
 
@@ -68,6 +70,7 @@ impl Desktop {
             .build()
             .context("failed to connect to the session bus")?;
         self.tray.serve(&conn, &runtime)?;
+        self.inhibit.serve(&conn, &runtime)?;
         Ok(())
     }
 
@@ -80,7 +83,8 @@ impl Desktop {
     ) -> ClientLink {
         let generation = self.last_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let sender = ClientSender { tx, generation };
-        self.tray.attach(sender, tokens);
+        self.tray.attach(sender.clone(), tokens);
+        self.inhibit.attach(sender);
         ClientLink {
             desktop: self.clone(),
             generation,
@@ -106,5 +110,6 @@ impl ClientLink {
 impl Drop for ClientLink {
     fn drop(&mut self) {
         self.desktop.tray.detach(self.generation);
+        self.desktop.inhibit.detach(self.generation);
     }
 }

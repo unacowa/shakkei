@@ -7,6 +7,7 @@ pub mod compositor;
 pub mod damage;
 pub mod downscale;
 pub mod gpu;
+mod idle_inhibit;
 mod link_rate;
 pub mod login_session;
 pub mod media;

@@ -143,6 +143,11 @@ pub enum ClientUiEvent {
         width: u32,
         height: u32,
     },
+    /// See [`oriel_proto::desktop::IdleInhibit::Window`].
+    IdleInhibit {
+        window_id: WindowId,
+        active: bool,
+    },
     WindowParent {
         window_id: WindowId,
         parent_id: Option<WindowId>,
@@ -855,6 +860,7 @@ pub(crate) struct ClientApp {
     primary_selection_source: Option<PrimarySelectionSource>,
     /// The local input method, for the remote apps' text fields.
     text_input: TextInput,
+    idle_inhibit: crate::idle_inhibit::IdleInhibit,
     focused_window_id: WindowId,
     pointer_window_id: WindowId,
     last_button_serial: u32,
@@ -1445,6 +1451,8 @@ impl ClientApp {
                     self.app_icons_requested = true;
                     let _ = self.ctrl_tx.send(ControlMessage::ListApps);
                 }
+                self.idle_inhibit
+                    .window_created(window_id, window.wl_surface(), &self.qh);
                 self.windows.insert(
                     window_id,
                     RemoteWindow {
@@ -1691,7 +1699,12 @@ impl ClientApp {
                     }
                 }
             }
+            ClientUiEvent::IdleInhibit { window_id, active } => {
+                let surface = self.windows.get(&window_id).map(|w| w.window.wl_surface());
+                self.idle_inhibit.set(window_id, active, surface, &self.qh);
+            }
             ClientUiEvent::WindowClosed { window_id } => {
+                self.idle_inhibit.window_closed(window_id);
                 if let Some(win) = self.windows.remove(&window_id) {
                     self.surface_to_remote
                         .remove(&win.window.wl_surface().id().protocol_id());
@@ -4586,6 +4599,7 @@ pub fn run_event_loop(
         .flatten();
     let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
     let text_input = TextInput::bind(&globals, &qh);
+    let idle_inhibit = crate::idle_inhibit::IdleInhibit::bind(&globals, &qh);
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).context("failed to create SlotPool")?;
     let icon_pool =
@@ -4643,6 +4657,7 @@ pub fn run_event_loop(
         primary_selection_device: None,
         primary_selection_source: None,
         text_input,
+        idle_inhibit,
         focused_window_id: 1,
         pointer_window_id: 1,
         last_button_serial: 0,
