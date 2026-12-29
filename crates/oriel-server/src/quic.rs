@@ -30,6 +30,7 @@ use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle, Se
 use crate::damage::FrameDamage;
 use crate::link_rate::LinkRate;
 use crate::media::WindowVideoEncoder;
+use crate::resync::{Resync, Step};
 
 /// A single-use session token waiting to be used.
 #[derive(Debug, Clone)]
@@ -706,8 +707,6 @@ struct Shared {
     xfer_owner: Arc<XferOwner>,
     /// Where files offered by the display client are presented; `None` without FUSE.
     xfer_mount: Option<Arc<XferMount>>,
-    /// The session's latest clipboard offer, for display clients that connect later.
-    clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
     /// Optional Oriel-hosted secrets daemon on the host user bus.
     wallet: Arc<crate::wallet::WalletManager>,
     /// GUI windows currently detached from the display client; remembered across
@@ -770,7 +769,6 @@ pub async fn run_server_with_limits(
         events: event_bus,
         display: Arc::new(Mutex::new(DisplaySlot::default())),
         xfer_owner: Arc::new(XferOwner::new()),
-        clipboard_offer: Arc::default(),
         xfer_mount,
         wallet,
         detached_windows: Arc::default(),
@@ -1192,16 +1190,12 @@ async fn take_over_display(
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A snapshot requested from the compositor whose [`CompositorEvent::SnapshotTaken`]
-/// marker has not been seen on the event stream yet.
-struct PendingSnapshot {
-    sync_id: u64,
-    reply: oneshot::Receiver<Vec<CompositorEvent>>,
-}
-
+/// Ask the compositor for a snapshot. Its [`CompositorEvent::SnapshotTaken`] marker on the
+/// event stream, which `resync` waits for, says when to read the answer.
 fn request_snapshot(
     cmd_tx: &calloop::channel::Sender<CompositorCommand>,
-) -> Result<PendingSnapshot> {
+    resync: &mut Resync,
+) -> Result<oneshot::Receiver<Vec<CompositorEvent>>> {
     let sync_id = NEXT_SYNC_ID.fetch_add(1, Ordering::Relaxed);
     let (reply_tx, reply) = oneshot::channel();
     cmd_tx
@@ -1210,7 +1204,8 @@ fn request_snapshot(
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("compositor is no longer running"))?;
-    Ok(PendingSnapshot { sync_id, reply })
+    resync.await_snapshot(sync_id);
+    Ok(reply)
 }
 
 /// Start the display client's audio bridge: each app's playback goes to the client on a
@@ -1469,7 +1464,8 @@ async fn run_display_session(
     let _ = cmd_tx.send(CompositorCommand::SetDisplayScale {
         scale_factor: initial_scale,
     });
-    let mut pending_snapshot = Some(request_snapshot(&cmd_tx)?);
+    let mut resync = Resync::default();
+    let mut snapshot = Some(request_snapshot(&cmd_tx, &mut resync)?);
 
     // Start bidirectional PipeWire <-> Opus audio bridge if requested.
     let active_audio_streams = Arc::new(AtomicUsize::new(0));
@@ -1513,11 +1509,6 @@ async fn run_display_session(
     // slow work never stalls event forwarding and makes the event receiver lag.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
-    // A client connecting to a session whose clipboard is already set gets it right away.
-    let current_clipboard = shared.clipboard_offer.lock().unwrap().clone();
-    if let Some(msg) = current_clipboard {
-        let _ = out_tx.send(msg);
-    }
     // Desktop notifications from remote apps, the ones queued while no client was connected
     // first. Dropped when the session ends, reporting what the client showed as closed.
     let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
@@ -1550,7 +1541,6 @@ async fn run_display_session(
         conn.clone(),
         selected_codec,
         Arc::clone(&shared.xfer_owner),
-        Arc::clone(&shared.clipboard_offer),
         out_tx.clone(),
         Arc::clone(&shared.detached_windows),
         start_detached,
@@ -1591,32 +1581,28 @@ async fn run_display_session(
                 write_control_message(&mut send, &msg).await?;
             }
             ev = ev_rx.recv() => {
-                match ev {
-                    Ok(CompositorEvent::SnapshotTaken { sync_id })
-                        if pending_snapshot.as_ref().is_some_and(|p| p.sync_id == sync_id) =>
-                    {
-                        let Some(pending) = pending_snapshot.take() else {
+                match ev.map(|ev| resync.take(ev)) {
+                    Ok(Step::Forward(ev)) => fwd.forward(&mut send, ev).await?,
+                    Ok(Step::Wait) => {}
+                    Ok(Step::Snapshot) => {
+                        let Some(reply) = snapshot.take() else {
                             continue;
                         };
-                        let events = pending
-                            .reply
+                        let events = reply
                             .await
                             .context("compositor dropped a snapshot request")?;
+                        let (events, requests) = resync.finish(events);
                         fwd.apply_snapshot(&mut send, events).await?;
+                        for ev in requests {
+                            fwd.forward(&mut send, ev).await?;
+                        }
                     }
-                    // A one-off request, not session state: no snapshot carries it.
-                    Ok(ev @ CompositorEvent::ActivateWindow { .. }) => {
-                        fwd.forward(&mut send, ev).await?
-                    }
-                    // Already reflected in the pending snapshot.
-                    Ok(_) if pending_snapshot.is_some() => {}
-                    Ok(ev) => fwd.forward(&mut send, ev).await?,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // Dropped events may include windows or programs that opened or
                         // closed; prune orphaned frame slots and resync from a snapshot.
                         warn!(skipped, "compositor event receiver lagged; resyncing client");
                         shared.events.prune_orphaned_frames();
-                        pending_snapshot = Some(request_snapshot(&cmd_tx)?);
+                        snapshot = Some(request_snapshot(&cmd_tx, &mut resync)?);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1976,7 +1962,6 @@ fn selection_fetcher(conn: quinn::Connection) -> SelectionFetcher {
 /// itself), so it runs here and not in the session loop.
 fn spawn_clipboard_worker(
     xfer_owner: Arc<XferOwner>,
-    last_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
     out_tx: mpsc::UnboundedSender<ControlMessage>,
 ) -> mpsc::UnboundedSender<CompositorEvent> {
     let (tx, mut rx) = mpsc::unbounded_channel::<CompositorEvent>();
@@ -2061,9 +2046,6 @@ fn spawn_clipboard_worker(
                 }
                 _ => continue,
             };
-            if matches!(msg, ControlMessage::ClipboardOffer { .. }) {
-                *last_offer.lock().unwrap() = Some(msg.clone());
-            }
             if out_tx.send(msg).is_err() {
                 break;
             }
@@ -2090,6 +2072,12 @@ struct EventForwarder {
     detach_initial_snapshot: bool,
     /// Programs (launched apps, window entries) the client shows as live, by launch id.
     live_programs: HashMap<u64, String>,
+    /// The session's clipboard offer and primary selection the client was last told, so
+    /// that a snapshot does not tell them again: the client may have a newer one since.
+    told_clipboard: Option<u64>,
+    told_primary: Option<u64>,
+    /// The client has been sent a snapshot.
+    synced: bool,
     /// Clipboard changes, applied in order by [`spawn_clipboard_worker`].
     clipboard_tx: mpsc::UnboundedSender<CompositorEvent>,
     limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
@@ -2104,7 +2092,6 @@ impl EventForwarder {
         conn: quinn::Connection,
         selected_codec: VideoCodec,
         xfer_owner: Arc<XferOwner>,
-        last_clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
         out_tx: mpsc::UnboundedSender<ControlMessage>,
         detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
         detach_initial_snapshot: bool,
@@ -2114,7 +2101,7 @@ impl EventForwarder {
     ) -> Self {
         Self {
             conn,
-            clipboard_tx: spawn_clipboard_worker(xfer_owner, last_clipboard_offer, out_tx),
+            clipboard_tx: spawn_clipboard_worker(xfer_owner, out_tx),
             selected_codec,
             session_start: Instant::now(),
             video_pipelines: HashMap::new(),
@@ -2124,6 +2111,9 @@ impl EventForwarder {
             detached_windows,
             detach_initial_snapshot,
             live_programs: HashMap::new(),
+            told_clipboard: None,
+            told_primary: None,
+            synced: false,
             limits_rx,
             streaming_limiter,
             link_rate: Arc::default(),
@@ -2392,8 +2382,16 @@ impl EventForwarder {
             .await?;
         }
         for ev in snapshot {
+            if let (false, CompositorEvent::PrimarySelectionText { serial, .. }) =
+                (self.synced, &ev)
+            {
+                // A client that just connected has a selection of its own, and nothing
+                // says the session's is the newer one.
+                self.told_primary = Some(*serial);
+            }
             self.forward(send, ev).await?;
         }
+        self.synced = true;
         for window_id in detached_now {
             write_control_message(
                 send,
@@ -2444,19 +2442,26 @@ impl EventForwarder {
                     return Ok(());
                 }
                 self.popup_parents.insert(window_id, parent_id);
-                self.announced_windows.insert(window_id);
-                write_control_message(
-                    send,
-                    &ControlMessage::PopupCreated {
+                // From a snapshot, a popup the client has is only put where it is now.
+                let message = if self.announced_windows.insert(window_id) {
+                    ControlMessage::PopupCreated {
                         window_id,
                         parent_id,
                         x,
                         y,
                         width,
                         height,
-                    },
-                )
-                .await?;
+                    }
+                } else {
+                    ControlMessage::PopupRepositioned {
+                        window_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
+                };
+                write_control_message(send, &message).await?;
             }
             CompositorEvent::PopupRepositioned {
                 window_id,
@@ -2793,14 +2798,19 @@ impl EventForwarder {
                 )
                 .await?;
             }
+            CompositorEvent::ClipboardOffer { offer_id, .. }
+                if self.told_clipboard.replace(offer_id) == Some(offer_id) => {}
             ev @ (CompositorEvent::ClipboardOffer { .. } | CompositorEvent::DragOffer { .. }) => {
                 let _ = self.clipboard_tx.send(ev);
             }
             CompositorEvent::DragFinished { offer_id } => {
                 write_control_message(send, &ControlMessage::DragFinished { offer_id }).await?;
             }
-            CompositorEvent::PrimarySelectionText { text } => {
-                write_control_message(send, &ControlMessage::PrimarySelectionText { text }).await?;
+            CompositorEvent::PrimarySelectionText { serial, text } => {
+                if self.told_primary.replace(serial) != Some(serial) {
+                    write_control_message(send, &ControlMessage::PrimarySelectionText { text })
+                        .await?;
+                }
             }
             CompositorEvent::AppState {
                 launch_id,
@@ -4551,6 +4561,136 @@ mod tests {
             pixels: crate::gpu::FramePixels::Cpu(bytes),
             damage: FrameDamage::Full,
         }
+    }
+
+    fn numbered_frame(window_id: WindowId, number: u32) -> CompositorEvent {
+        test_frame_event(window_id, Arc::new(number.to_le_bytes().to_vec()))
+    }
+
+    /// What a client was sent: the number of each window's picture, and the requests.
+    #[derive(Default)]
+    struct Sent {
+        pictures: HashMap<WindowId, u32>,
+        requests: Vec<u32>,
+    }
+
+    impl Sent {
+        fn forward(&mut self, ev: CompositorEvent) {
+            match ev {
+                CompositorEvent::FrameCommitted {
+                    window_id,
+                    pixels: crate::gpu::FramePixels::Cpu(bytes),
+                    ..
+                } => {
+                    let number = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    self.pictures.insert(window_id, number);
+                }
+                CompositorEvent::StartResize { edge, .. } => self.requests.push(edge),
+                _ => {}
+            }
+        }
+    }
+
+    /// A client that connects to a busy session, reads at its own pace and at times falls
+    /// behind is sent every request, in order, and ends with the newest picture of each
+    /// window. The bus puts a new picture in the place of an unread one, also of one from
+    /// before the snapshot: dropped there as "the snapshot has it", it was lost.
+    #[tokio::test]
+    async fn no_request_and_no_newest_picture_is_lost_around_a_snapshot() {
+        use futures_util::FutureExt;
+        let mut lagged_runs = 0;
+        for seed in 0..60u64 {
+            let mut state = seed;
+            let mut below = |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            let bus = EventBus::new(if seed % 2 == 0 { 8 } else { 4096 });
+            let mut sub = bus.subscribe();
+            let mut resync = Resync::default();
+            let mut sync_id = 0;
+            // The compositor's side: the newest pictures, and the snapshot not yet read.
+            let mut newest: HashMap<WindowId, u32> = HashMap::new();
+            let mut snapshot: Vec<CompositorEvent> = Vec::new();
+            let mut asked: Vec<u32> = Vec::new();
+            let mut sent = Sent::default();
+            let mut lagged = false;
+            // The first snapshot, as at a connection.
+            let mut take_snapshot = true;
+            for step in 0u32.. {
+                // The session is busy for 400 steps; then the client reads all there is.
+                let busy = step < 400;
+                if !busy && !take_snapshot && step > 400 {
+                    break;
+                }
+                // A snapshot is taken some time after it was asked for: by then the client
+                // has read on. Taken at once, its marker could push out what is unread.
+                if take_snapshot {
+                    take_snapshot = false;
+                    sync_id += 1;
+                    resync.await_snapshot(sync_id);
+                    let pictures = newest.iter();
+                    snapshot = pictures.map(|(&w, &n)| numbered_frame(w, n)).collect();
+                    bus.publish(CompositorEvent::SnapshotTaken { sync_id });
+                }
+                match below(10) {
+                    0..=4 if busy => {
+                        let window_id = below(3);
+                        newest.insert(window_id, step);
+                        bus.publish(numbered_frame(window_id, step));
+                    }
+                    5 | 6 if busy => {
+                        asked.push(step);
+                        bus.publish(CompositorEvent::StartResize {
+                            window_id: below(3),
+                            edge: step,
+                        });
+                    }
+                    _ => {}
+                }
+                let slow = seed % 2 == 0 && below(4) != 0;
+                let reads = match busy {
+                    false => u64::MAX,
+                    true if slow => 0,
+                    true => below(4),
+                };
+                for _ in 0..reads {
+                    // Tokio lets a task that never waits read only so much.
+                    tokio::task::yield_now().await;
+                    match sub.recv().now_or_never() {
+                        None => break,
+                        Some(Err(_)) => {
+                            lagged = true;
+                            bus.prune_orphaned_frames();
+                            take_snapshot = true;
+                        }
+                        Some(Ok(ev)) => match resync.take(ev) {
+                            Step::Forward(ev) => sent.forward(ev),
+                            Step::Wait => {}
+                            Step::Snapshot => {
+                                let (events, requests) =
+                                    resync.finish(std::mem::take(&mut snapshot));
+                                events.into_iter().for_each(|ev| sent.forward(ev));
+                                requests.into_iter().for_each(|ev| sent.forward(ev));
+                            }
+                        },
+                    }
+                }
+            }
+            assert_eq!(sent.pictures, newest, "seed {seed}");
+            if lagged {
+                // What the ring dropped is gone: only state comes back, with the snapshot.
+                lagged_runs += 1;
+            } else {
+                assert_eq!(sent.requests, asked, "seed {seed}");
+            }
+        }
+        assert!(
+            (5..55).contains(&lagged_runs),
+            "{lagged_runs} runs fell behind"
+        );
     }
 
     #[tokio::test]

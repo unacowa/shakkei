@@ -300,7 +300,9 @@ pub enum CompositorEvent {
     DragFinished {
         offer_id: u64,
     },
+    /// The session's primary selection is `text`. `serial` tells one selection from the next.
     PrimarySelectionText {
+        serial: u64,
         text: String,
     },
     AppState {
@@ -325,6 +327,68 @@ pub enum CompositorEvent {
     },
 }
 
+/// How an event reaches a client that was not listening when it was sent: one that just
+/// connected, or one that fell behind. See [`crate::resync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// It tells how the session is. The snapshot tells that too, as far as it is still
+    /// true, so an event from before the snapshot is dropped.
+    State,
+    /// The newest picture of a window (`popup` false) or popup: state, but kept until the
+    /// snapshot, because a later picture can take the place of an unread one.
+    Picture { popup: bool, window_id: WindowId },
+    /// It asks for something once. No snapshot tells it, so it is never dropped, and is
+    /// sent after the snapshot that names its window.
+    Request,
+    /// Where in the stream snapshot `sync_id` was taken.
+    Marker(u64),
+}
+
+impl CompositorEvent {
+    /// Every event is classified here: what is `State` must be in
+    /// `AppState::snapshot_events`.
+    pub(crate) fn replay(&self) -> Replay {
+        match self {
+            Self::WindowCreated { .. }
+            | Self::WindowParent { .. }
+            | Self::PopupCreated { .. }
+            | Self::PopupRepositioned { .. }
+            | Self::SetDecorationMode { .. }
+            | Self::TextField { .. }
+            | Self::WindowConfigured { .. }
+            | Self::WindowClosed { .. }
+            | Self::CursorUpdate { .. }
+            | Self::CursorBitmap { .. }
+            | Self::TabletToolCursorUpdate { .. }
+            | Self::TabletToolCursorBitmap { .. }
+            | Self::ClipboardOffer { .. }
+            | Self::PrimarySelectionText { .. }
+            | Self::AppState { .. }
+            | Self::AppWindow { .. } => Replay::State,
+            Self::FrameCommitted { window_id, .. } => Replay::Picture {
+                popup: false,
+                window_id: *window_id,
+            },
+            Self::PopupFrame { window_id, .. } => Replay::Picture {
+                popup: true,
+                window_id: *window_id,
+            },
+            // The two an app can ask for before anyone listens are also repeated by the
+            // snapshot until a client answers: see `Ledger::ask`.
+            Self::SetMaximized { .. }
+            | Self::SetFullscreen { .. }
+            | Self::StartMove { .. }
+            | Self::StartResize { .. }
+            | Self::SetMinimized { .. }
+            | Self::ShowWindowMenu { .. }
+            | Self::DragOffer { .. }
+            | Self::DragFinished { .. }
+            | Self::ActivateWindow { .. } => Replay::Request,
+            Self::SnapshotTaken { sync_id } => Replay::Marker(*sync_id),
+        }
+    }
+}
+
 /// Fetches type `mime` of the client's selection `offer_id` into the pipe `fd`.
 #[derive(Clone)]
 pub struct SelectionFetcher(pub Arc<dyn Fn(u64, String, OwnedFd) + Send + Sync>);
@@ -338,6 +402,8 @@ impl std::fmt::Debug for SelectionFetcher {
 /// Commands sent from the QUIC server loop to the headless compositor.
 #[derive(Debug)]
 pub enum CompositorCommand {
+    /// A session app's selection was read, on another thread: the event that tells it.
+    SelectionRead(CompositorEvent),
     /// The session (its settings portal, its announcement to the services) is up, so the
     /// initial command can launch without racing the portals it reads settings from.
     SessionReady,
@@ -1322,6 +1388,13 @@ struct AppState {
     text_inputs: TextInputs,
     /// The text field the client was last told of, and its window.
     sent_text_field: Option<(WindowId, TextField)>,
+    /// The pointer's cursor, the session's clipboard and its primary selection as clients
+    /// were last told, for those that connect later.
+    sent_cursor: Option<CompositorEvent>,
+    sent_clipboard: Option<CompositorEvent>,
+    sent_primary: Option<CompositorEvent>,
+    /// Counts the primary selections there have been.
+    primary_serial: u64,
     _pointer_constraints_state: PointerConstraintsState,
     /// Absent if apps are not to know when the user is away.
     idle_notifier_state: Option<IdleNotifierState<Self>>,
@@ -1430,6 +1503,8 @@ struct ServerTabletTool {
     native_buttons: HashSet<u32>,
     cursor_surface: Option<WlSurface>,
     last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
+    /// Its cursor as clients were last told.
+    sent_cursor: Option<CompositorEvent>,
 }
 
 fn tablet_tool_type_to_smithay(tool_type: TabletToolType) -> SmithayTabletToolType {
@@ -1637,40 +1712,65 @@ impl AppState {
         ) {
             return;
         }
-        let bgra_cloned = (*bgra).clone();
+        let (width, height) = (*w, *h);
+        let bgra = (*bgra).clone();
         self.last_cursor_bitmap = Some((
-            *w,
-            *h,
+            width,
+            height,
             logical_w,
             logical_h,
             hotspot_x,
             hotspot_y,
-            bgra_cloned.clone(),
+            bgra.clone(),
         ));
-        let _ = self.event_tx.send(CompositorEvent::CursorBitmap {
+        self.send_cursor(CompositorEvent::CursorBitmap {
             window_id: self.focused_window_id,
-            width: *w,
-            height: *h,
+            width,
+            height,
             logical_width: logical_w,
             logical_height: logical_h,
             hotspot_x,
             hotspot_y,
-            bgra: bgra_cloned.clone(),
+            bgra: bgra.clone(),
         });
-        for (&tool_id, tool) in &self.tablet_tools {
-            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
-                    tool_id,
-                    width: *w,
-                    height: *h,
-                    logical_width: logical_w,
-                    logical_height: logical_h,
-                    hotspot_x,
-                    hotspot_y,
-                    bgra: bgra_cloned.clone(),
-                });
-            }
+        for tool_id in self.emulating_tools() {
+            self.send_cursor(CompositorEvent::TabletToolCursorBitmap {
+                tool_id,
+                width,
+                height,
+                logical_width: logical_w,
+                logical_height: logical_h,
+                hotspot_x,
+                hotspot_y,
+                bgra: bgra.clone(),
+            });
         }
+    }
+
+    /// Tell clients the cursor of the pointer or of a tablet tool, and remember it for
+    /// those that connect later.
+    fn send_cursor(&mut self, event: CompositorEvent) {
+        let sent = match &event {
+            CompositorEvent::TabletToolCursorUpdate { tool_id, .. }
+            | CompositorEvent::TabletToolCursorBitmap { tool_id, .. } => self
+                .tablet_tools
+                .get_mut(tool_id)
+                .map(|tool| &mut tool.sent_cursor),
+            _ => Some(&mut self.sent_cursor),
+        };
+        if let Some(sent) = sent {
+            *sent = Some(event.clone());
+        }
+        let _ = self.event_tx.send(event);
+    }
+
+    /// The tablet tools that act as the pointer in the focused window.
+    fn emulating_tools(&self) -> Vec<u32> {
+        let focused = Some(self.focused_window_id);
+        let emulating =
+            |t: &ServerTabletTool| t.emulating_pointer && t.current_window_id == focused;
+        let tools = self.tablet_tools.iter().filter(|(_, t)| emulating(t));
+        tools.map(|(&tool_id, _)| tool_id).collect()
     }
 
     fn emit_tablet_cursor_surface_bitmap(&mut self, tool_id: u32, surf: &WlSurface) {
@@ -1706,37 +1806,36 @@ impl AppState {
         ) {
             return;
         }
-        let bgra_cloned = (*bgra).clone();
+        let (width, height) = (*w, *h);
+        let bgra = (*bgra).clone();
         tool.last_cursor_bitmap = Some((
-            *w,
-            *h,
+            width,
+            height,
             logical_w,
             logical_h,
             hotspot_x,
             hotspot_y,
-            bgra_cloned.clone(),
+            bgra.clone(),
         ));
-        let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
+        self.send_cursor(CompositorEvent::TabletToolCursorBitmap {
             tool_id,
-            width: *w,
-            height: *h,
+            width,
+            height,
             logical_width: logical_w,
             logical_height: logical_h,
             hotspot_x,
             hotspot_y,
-            bgra: bgra_cloned,
+            bgra,
         });
     }
 
-    fn emit_emulated_tablet_cursor_update(&self, visible: bool, shape_name: &str) {
-        for (&tool_id, tool) in &self.tablet_tools {
-            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
-                    tool_id,
-                    visible,
-                    shape_name: shape_name.to_string(),
-                });
-            }
+    fn emit_emulated_tablet_cursor_update(&mut self, visible: bool, shape_name: &str) {
+        for tool_id in self.emulating_tools() {
+            self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
+                tool_id,
+                visible,
+                shape_name: shape_name.to_string(),
+            });
         }
     }
 
@@ -2987,6 +3086,16 @@ impl AppState {
             CompositorCommand::TextInputEdit { field_id, edit } => {
                 self.text_inputs.edit(field_id, edit);
             }
+            CompositorCommand::SelectionRead(event) => {
+                if self.is_current_selection(&event) {
+                    let sent = match &event {
+                        CompositorEvent::ClipboardOffer { .. } => &mut self.sent_clipboard,
+                        _ => &mut self.sent_primary,
+                    };
+                    *sent = Some(event.clone());
+                    let _ = self.event_tx.send(event);
+                }
+            }
             CompositorCommand::SetClipboard { clip, fetch } => {
                 self.set_host_clipboard(HostClipboard { clip, fetch });
             }
@@ -3018,6 +3127,7 @@ impl AppState {
             }
             CompositorCommand::SetPrimarySelection { clip, fetch } => {
                 let mimes = clip.mime_types();
+                self.primary_serial += 1;
                 self.primary_owner = SelectionOwner::RemoteHost;
                 self.primary_data = Some(HostClipboard { clip, fetch });
                 set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
@@ -3126,7 +3236,31 @@ impl AppState {
             }
         }
         events.extend(self.ledger.snapshot().into_iter().map(Into::into));
+        events.extend(self.sent_cursor.clone());
+        let tools = self.tablet_tools.values();
+        events.extend(tools.filter_map(|tool| tool.sent_cursor.clone()));
+        // Also that there is none: the client may have missed that it went away.
+        let (window_id, field) = match &self.sent_text_field {
+            Some((window_id, field)) => (*window_id, Some(field.clone())),
+            None => (self.focused_window_id, None),
+        };
+        events.push(CompositorEvent::TextField { window_id, field });
+        let selections = [&self.sent_clipboard, &self.sent_primary];
+        let current = |event: &&CompositorEvent| self.is_current_selection(event);
+        events.extend(selections.into_iter().flatten().filter(current).cloned());
         events
+    }
+
+    /// Whether `event` tells a selection that a session app still holds. Not one that was
+    /// replaced since, least of all by the client's: that one is the newer.
+    fn is_current_selection(&self, event: &CompositorEvent) -> bool {
+        match event {
+            CompositorEvent::ClipboardOffer { offer_id, .. } => {
+                self.owned_clipboard_offer == Some(*offer_id)
+            }
+            CompositorEvent::PrimarySelectionText { serial, .. } => *serial == self.primary_serial,
+            _ => false,
+        }
     }
 
     /// The current dialog relationship of toplevel `window_id`, Wayland or X11.
@@ -4979,7 +5113,7 @@ impl SeatHandler for AppState {
             CursorImageStatus::Hidden => {
                 self.cursor_surface = None;
                 self.last_cursor_bitmap = None;
-                let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                self.send_cursor(CompositorEvent::CursorUpdate {
                     window_id: self.focused_window_id,
                     visible: false,
                     shape_name: String::new(),
@@ -4990,7 +5124,7 @@ impl SeatHandler for AppState {
                 self.cursor_surface = None;
                 self.last_cursor_bitmap = None;
                 let shape_name = icon.name().to_string();
-                let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                self.send_cursor(CompositorEvent::CursorUpdate {
                     window_id: self.focused_window_id,
                     visible: true,
                     shape_name: shape_name.clone(),
@@ -5009,7 +5143,7 @@ impl SeatHandler for AppState {
                     self.emit_cursor_surface_bitmap(&surf);
                 } else {
                     self.last_cursor_bitmap = None;
-                    let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                    self.send_cursor(CompositorEvent::CursorUpdate {
                         window_id: self.focused_window_id,
                         visible: true,
                         shape_name: "default".to_string(),
@@ -5293,7 +5427,7 @@ impl ClipboardRequest {
     /// offer.
     fn spawn_reader(
         self,
-        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        read: CalloopSender<CompositorCommand>,
         mut request: impl FnMut(String, OwnedFd) -> bool,
     ) {
         let mut open = |mime: String| -> Option<OwnedFd> {
@@ -5320,12 +5454,13 @@ impl ClipboardRequest {
                 );
                 complete.then(|| String::from_utf8(buf).ok()).flatten()
             });
-            let _ = event_tx.send(CompositorEvent::ClipboardOffer {
+            let offer = CompositorEvent::ClipboardOffer {
                 offer_id,
                 mimes,
                 text,
                 paths,
-            });
+            };
+            let _ = read.send(CompositorCommand::SelectionRead(offer));
         });
     }
 }
@@ -5468,6 +5603,7 @@ impl SelectionHandler for AppState {
             };
         } else {
             self.primary_data = None;
+            self.primary_serial += 1;
             self.primary_owner = if source.is_some() {
                 SelectionOwner::WaylandClient
             } else {
@@ -5527,7 +5663,7 @@ impl AppState {
     fn poll_pending_selections(&mut self) {
         if let Some(req) = self.pending_clipboard.take() {
             let seat = self.seat.clone();
-            req.spawn_reader(self.event_tx.clone(), |mime, fd| {
+            req.spawn_reader(self.cmd_tx.clone(), |mime, fd| {
                 request_data_device_client_selection(&seat, mime, fd).is_ok()
             });
             let _ = self.display_handle.flush_clients();
@@ -5537,11 +5673,12 @@ impl AppState {
                 let write_fd: OwnedFd = write_pipe.into();
                 if request_primary_client_selection(&self.seat, mime, write_fd).is_ok() {
                     let _ = self.display_handle.flush_clients();
-                    let event_tx = self.event_tx.clone();
+                    let (read, serial) = (self.cmd_tx.clone(), self.primary_serial);
                     let read_fd: OwnedFd = read_pipe.into();
                     std::thread::spawn(move || {
                         if let Some(text) = read_selection_fd_bounded(read_fd) {
-                            let _ = event_tx.send(CompositorEvent::PrimarySelectionText { text });
+                            let text = CompositorEvent::PrimarySelectionText { serial, text };
+                            let _ = read.send(CompositorCommand::SelectionRead(text));
                         }
                     });
                 }
@@ -6160,6 +6297,7 @@ impl XwmHandler for AppState {
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), ());
             }
             SelectionTarget::Primary => {
+                self.primary_serial += 1;
                 self.primary_owner = SelectionOwner::X11Client;
                 self.primary_data = None;
                 set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), ());
@@ -6170,7 +6308,7 @@ impl XwmHandler for AppState {
             if let Some(req) = ClipboardRequest::for_mimes(&mime_types) {
                 self.owned_clipboard_offer = Some(req.offer_id);
                 let display = self.x11_display.clone();
-                req.spawn_reader(self.event_tx.clone(), |mime, fd| {
+                req.spawn_reader(self.cmd_tx.clone(), |mime, fd| {
                     let Some(display) = display.clone() else {
                         return false;
                     };
@@ -6190,12 +6328,12 @@ impl XwmHandler for AppState {
                 let write_fd: OwnedFd = write_pipe.into();
                 if let Some(xwm) = self.xwm.as_mut() {
                     if xwm.send_selection(selection, mime, write_fd).is_ok() {
-                        let event_tx = self.event_tx.clone();
+                        let (read, serial) = (self.cmd_tx.clone(), self.primary_serial);
                         let read_fd: OwnedFd = read_pipe.into();
                         std::thread::spawn(move || {
                             if let Some(text) = read_selection_fd_bounded(read_fd) {
-                                let _ =
-                                    event_tx.send(CompositorEvent::PrimarySelectionText { text });
+                                let text = CompositorEvent::PrimarySelectionText { serial, text };
+                                let _ = read.send(CompositorCommand::SelectionRead(text));
                             }
                         });
                     }
@@ -6213,6 +6351,7 @@ impl XwmHandler for AppState {
             }
             SelectionTarget::Primary => {
                 if self.primary_owner == SelectionOwner::X11Client {
+                    self.primary_serial += 1;
                     self.primary_owner = SelectionOwner::None;
                 }
             }
@@ -6327,7 +6466,7 @@ impl TabletSeatHandler for AppState {
                     t.cursor_surface = None;
                     t.last_cursor_bitmap = None;
                 }
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                     tool_id,
                     visible: false,
                     shape_name: String::new(),
@@ -6338,7 +6477,7 @@ impl TabletSeatHandler for AppState {
                     t.cursor_surface = None;
                     t.last_cursor_bitmap = None;
                 }
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                     tool_id,
                     visible: true,
                     shape_name: icon.name().to_string(),
@@ -6365,7 +6504,7 @@ impl TabletSeatHandler for AppState {
                     if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
                         t.last_cursor_bitmap = None;
                     }
-                    let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                    self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                         tool_id,
                         visible: true,
                         shape_name: "default".to_string(),
@@ -6489,6 +6628,7 @@ impl AppState {
                 native_buttons: HashSet::new(),
                 cursor_surface: None,
                 last_cursor_bitmap: None,
+                sent_cursor: None,
             },
         );
     }
@@ -7656,6 +7796,10 @@ fn run_compositor_loop(
         _presentation_state: presentation_state,
         text_inputs: TextInputs::default(),
         sent_text_field: None,
+        sent_cursor: None,
+        sent_clipboard: None,
+        sent_primary: None,
+        primary_serial: 0,
         _pointer_constraints_state: pointer_constraints_state,
         idle_notifier_state,
         output_manager_state,

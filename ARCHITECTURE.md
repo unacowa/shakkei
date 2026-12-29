@@ -28,6 +28,9 @@ A part that cannot say in a line what it must not know is a module, not a crate.
   simulated link can test it.
 - **What was sent can be sent again.** Every event is either state, which a snapshot for a new
   or lagging client carries, or a one-off request, which is never dropped while one is pending.
+  `CompositorEvent::replay` sorts every event into one of the two, `windows.rs` (the ledger)
+  makes both the events of a change and the snapshot from the same state, and `resync.rs`
+  holds back what must wait for a snapshot.
 - **No layer for one implementation.** No trait, process or crate without a second user.
 - **No rules for single applications.**
 

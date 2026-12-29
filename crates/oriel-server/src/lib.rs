@@ -13,6 +13,7 @@ pub mod login_session;
 pub mod media;
 pub mod notifications;
 pub mod quic;
+mod resync;
 pub mod session;
 pub mod settings_portal;
 pub mod shell_env;
