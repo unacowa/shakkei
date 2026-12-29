@@ -178,6 +178,8 @@ pub enum CompositorCommand {
     /// Release every held pointer button and key and clear keyboard focus, e.g. when the
     /// client that was driving input goes away mid-press.
     ReleaseInput,
+    /// The server ends: stop, which takes the display from the apps still there.
+    Stop,
     /// The user clicked notification action `action_key` posted by process `pid`, and the
     /// client's desktop issued `local_token` for raising its window. Replies with the
     /// session token to hand the app (see [`PendingClick`]).
@@ -369,6 +371,8 @@ impl AppState {
             C::NotificationActionDelivered { session_token } => {
                 self.schedule_click_fallback(session_token);
             }
+
+            C::Stop => self.stopping = true,
 
             C::Snapshot { sync_id, reply } => {
                 // The marker goes out on the shared event stream at the exact point the

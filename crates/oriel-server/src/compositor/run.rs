@@ -115,7 +115,7 @@ pub(super) fn run_compositor_loop(
     let mut last_frame_tick = Instant::now() - FRAME_INTERVAL;
     let mut tick_count = 0u64;
 
-    loop {
+    while !state.stopping {
         let timeout = FRAME_INTERVAL.saturating_sub(last_frame_tick.elapsed());
         event_loop.dispatch(timeout, &mut state)?;
         if started.elapsed() >= INITIAL_COMMAND_TIMEOUT {
@@ -143,6 +143,8 @@ pub(super) fn run_compositor_loop(
         state.display_handle.flush_clients()?;
         state.popups.cleanup();
     }
+    info!("headless Wayland compositor stopped");
+    Ok(())
 }
 
 impl AppState {

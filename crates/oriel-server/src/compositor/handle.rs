@@ -24,8 +24,8 @@ pub struct CompositorHandle {
 /// Sends commands to the compositor thread.
 pub type CommandSender = CalloopSender<CompositorCommand>;
 
-/// Resolves once the compositor thread has stopped, however it stopped: returning (on an
-/// error) or panicking, or failing to start.
+/// Resolves once the compositor thread has stopped, however it stopped: asked to, on an error,
+/// panicking, or failing to start.
 /// The session cannot go on without it: its apps have lost their display.
 pub type CompositorExited = tokio::sync::oneshot::Receiver<()>;
 

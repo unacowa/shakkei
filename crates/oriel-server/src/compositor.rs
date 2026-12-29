@@ -101,6 +101,8 @@ struct AppState {
     cmd_tx: CommandSender,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
     start_time: Instant,
+    /// The loop ends (see [`CompositorCommand::Stop`]).
+    stopping: bool,
 
     compositor_state: CompositorState,
     shm_state: ShmState,
@@ -202,6 +204,7 @@ impl AppState {
             cmd_tx,
             event_tx,
             start_time: Instant::now(),
+            stopping: false,
             compositor_state,
             shm_state,
             xdg_shell_state,
