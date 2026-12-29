@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use oriel_proto::{
-    TabletToolFrame, TabletToolType, WindowId, MAX_TABLETS, MAX_TABLET_TOOLS, TABLET_CAP_DISTANCE,
-    TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+    TabletToolFrame, TabletToolType, WindowId, MAX_TABLETS, MAX_TABLET_EVENTS_PER_FRAME,
+    MAX_TABLET_TOOLS, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION,
+    TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
 use smithay::backend::input::{
     Axis, AxisSource, ButtonState, InputTime, TabletToolCapabilities, TabletToolDescriptor,
@@ -21,7 +22,7 @@ use smithay::input::tablet::tool::{
 };
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Serial, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Serial, SERIAL_COUNTER};
 use smithay::wayland::seat::WaylandFocus;
 use tracing::{debug, warn};
 
@@ -37,6 +38,17 @@ pub(super) struct Tablets {
     pub(super) tools: HashMap<u32, ServerTabletTool>,
 }
 
+impl Tablets {
+    /// The tablet `id`, or the first one if that is unknown.
+    fn device(&self, id: Option<u32>) -> Option<Tablet> {
+        let known = id.and_then(|id| self.devices.get(&id));
+        let first = || self.devices.iter().min_by_key(|(&id, _)| id);
+        known
+            .or_else(|| first().map(|(_, device)| device))
+            .map(|(_, tablet)| tablet.clone())
+    }
+}
+
 pub(super) struct ServerTabletTool {
     descriptor: TabletToolDescriptor,
     handle: TabletToolHandle<AppState>,
@@ -50,6 +62,21 @@ pub(super) struct ServerTabletTool {
     native_tip_down: bool,
     native_buttons: HashSet<u32>,
     pub(super) cursor: Cursor,
+}
+
+impl ServerTabletTool {
+    /// Its apps were told that it left.
+    fn left_proximity(&mut self) {
+        self.in_proximity = false;
+        self.native_tip_down = false;
+        self.native_buttons.clear();
+    }
+
+    fn forget_place(&mut self) {
+        self.current_window_id = None;
+        self.active_tablet_id = None;
+        self.last_pos = None;
+    }
 }
 
 fn tablet_tool_type_to_smithay(tool_type: TabletToolType) -> SmithayTabletToolType {
@@ -326,12 +353,8 @@ impl AppState {
                 handle.frame(self, time);
             }
             if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                t.in_proximity = false;
-                t.native_tip_down = false;
-                t.native_buttons.clear();
-                t.current_window_id = None;
-                t.active_tablet_id = None;
-                t.last_pos = None;
+                t.left_proximity();
+                t.forget_place();
             }
         }
     }
@@ -347,6 +370,8 @@ impl AppState {
         }
     }
 
+    /// What a tool did, for the app under it: as a tablet tool if the app knows them,
+    /// otherwise as the pointer.
     pub(super) fn handle_tablet_tool_frame(
         &mut self,
         frame: TabletToolFrame,
@@ -354,263 +379,214 @@ impl AppState {
         time_ms: u32,
     ) {
         let tool_id = frame.tool_id;
-        let Some((
-            handle,
-            prev_tablet_id,
-            prev_window_id,
-            prev_pos,
-            mut in_proximity,
-            mut emulating_pointer,
-        )) = self.tablets.tools.get(&tool_id).map(|t| {
-            (
-                t.handle.clone(),
-                t.active_tablet_id,
-                t.current_window_id,
-                t.last_pos,
-                t.in_proximity,
-                t.emulating_pointer,
-            )
-        })
-        else {
+        let Some(tool) = self.tablets.tools.get_mut(&tool_id) else {
             return;
         };
-
+        let handle = tool.handle.clone();
         let time = InputTime::from_millis(time_ms);
-        let valid_motion = frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite());
+        let motion = frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite());
+        let prev_window_id = tool.current_window_id;
 
-        let tablet_id = frame.proximity_in.map(|(tid, _)| tid).or(prev_tablet_id);
-        let window_id = frame
+        tool.active_tablet_id = frame
             .proximity_in
-            .map(|(_, wid)| wid)
+            .map(|(tablet_id, _)| tablet_id)
+            .or(tool.active_tablet_id);
+        tool.current_window_id = frame
+            .proximity_in
+            .map(|(_, window_id)| window_id)
             .or(frame.window_id)
             .or(prev_window_id);
-        let pos = valid_motion.or(prev_pos);
-
-        if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-            if let Some(tid) = tablet_id {
-                t.active_tablet_id = Some(tid);
-            }
-            if let Some(wid) = window_id {
-                t.current_window_id = Some(wid);
-            }
-            if let Some(p) = pos {
-                t.last_pos = Some(p);
-            }
+        tool.last_pos = motion.or(tool.last_pos);
+        let mut target = ToolTarget {
+            tablet_id: tool.active_tablet_id,
+            window_id: tool.current_window_id,
+            changed_window: tool.current_window_id != prev_window_id,
+            moved: motion.is_some(),
+            focus: None,
+            location: (0.0, 0.0).into(),
+        };
+        let (mut emulating_pointer, in_proximity) = (tool.emulating_pointer, tool.in_proximity);
+        if let (Some(window_id), Some((x, y))) = (target.window_id, tool.last_pos) {
+            (target.focus, target.location) = self.pointer_target(window_id, x, y);
         }
 
-        let (focus, location) = match (window_id, pos) {
-            (Some(wid), Some((x, y))) => self.pointer_target(wid, x, y),
-            _ => (None, (0.0, 0.0).into()),
-        };
-
-        if let Some((ref target, _)) = focus {
-            let is_tablet_aware = target
+        if let Some((surface, _)) = &target.focus {
+            let is_tablet_aware = surface
                 .wl_surface()
                 .and_then(|s| self.display_handle.get_client(s.id()).ok())
                 .is_some_and(|c| handle.client_tools(&c).next().is_some());
             if emulating_pointer && is_tablet_aware {
-                self.release_tablet_emulation(tool_id, serial, time.millis());
+                self.release_tablet_emulation(tool_id, serial, time_ms);
                 emulating_pointer = false;
             } else if !emulating_pointer && !is_tablet_aware {
                 if in_proximity {
                     handle.proximity_out(self, &ProximityOutEvent { serial, time });
                     handle.frame(self, time);
-                    in_proximity = false;
-                    if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                        t.in_proximity = false;
-                        t.native_tip_down = false;
-                        t.native_buttons.clear();
-                    }
                 }
                 emulating_pointer = true;
                 if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
+                    if in_proximity {
+                        t.left_proximity();
+                    }
                     t.emulating_pointer = true;
                 }
             }
         }
 
+        if let Some(window_id) = target.window_id {
+            self.focused_window_id = window_id;
+        }
         if emulating_pointer {
-            if let Some(wid) = window_id {
-                self.focused_window_id = wid;
+            self.emulate_pointer(&frame, target, serial, time_ms);
+        } else {
+            self.forward_tool_frame(&frame, target, &handle, serial, time);
+        }
+    }
+
+    /// Act on `frame` with the pointer.
+    fn emulate_pointer(
+        &mut self,
+        frame: &TabletToolFrame,
+        target: ToolTarget,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        let tool_id = frame.tool_id;
+        let time = InputTime::from_millis(time_ms);
+        if frame.proximity_in.is_some() || target.moved {
+            let tool = self.tablets.tools.get(&tool_id);
+            let place = tool.and_then(|t| Some((t.current_window_id?, t.last_pos?)));
+            if let Some((window_id, (x, y))) = place {
+                self.last_pointer_motion = Some((window_id, x, y));
             }
-            if frame.proximity_in.is_some() || valid_motion.is_some() {
-                if let Some(p) = pos {
-                    if let Some(wid) = window_id {
-                        self.last_pointer_motion = Some((wid, p.0, p.1));
-                    }
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.motion(
+                    self,
+                    target.focus,
+                    &MotionEvent {
+                        location: target.location,
+                        serial,
+                        time,
+                    },
+                );
+                pointer.frame(self);
+            }
+        }
+        if let Some(window_id) = target.window_id {
+            for &tip_down in frame.tip_events.iter().take(MAX_TABLET_EVENTS_PER_FRAME) {
+                let emit = self.tablets.tools.get_mut(&tool_id).and_then(|t| {
+                    oriel_proto::apply_tablet_emulated_tip(
+                        &mut t.emulated_tip_down,
+                        &t.emulated_buttons,
+                        tip_down,
+                    )
+                });
+                if let Some(pressed) = emit {
+                    self.emulated_button(tool_id, window_id, BTN_LEFT, pressed, serial, time_ms);
                 }
+            }
+            for &(button, pressed) in frame.buttons.iter().take(MAX_TABLET_EVENTS_PER_FRAME) {
+                let Some(button) = oriel_proto::map_stylus_button_to_pointer(button) else {
+                    continue;
+                };
+                let emit = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
+                    oriel_proto::apply_tablet_emulated_button(
+                        t.emulated_tip_down,
+                        &mut t.emulated_buttons,
+                        button,
+                        pressed,
+                    )
+                });
+                if emit {
+                    self.emulated_button(tool_id, window_id, button, pressed, serial, time_ms);
+                }
+            }
+        }
+        if let Some((degrees, clicks)) = frame.wheel {
+            let degrees = Some(degrees).filter(|d| d.is_finite() && *d != 0.0);
+            if degrees.is_some() || clicks != 0 {
                 if let Some(pointer) = self.seat.get_pointer() {
-                    pointer.motion(
-                        self,
-                        focus,
-                        &MotionEvent {
-                            location,
-                            serial,
-                            time,
-                        },
-                    );
+                    let mut axis_frame = AxisFrame::new(time).source(AxisSource::Wheel);
+                    if let Some(degrees) = degrees {
+                        axis_frame = axis_frame.value(Axis::Vertical, degrees);
+                    }
+                    if clicks != 0 {
+                        axis_frame = axis_frame.v120(Axis::Vertical, clicks.saturating_mul(120));
+                    }
+                    pointer.axis(self, axis_frame);
                     pointer.frame(self);
                 }
             }
-            for &tip_down in frame
-                .tip_events
-                .iter()
-                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
-            {
-                if let Some(wid) = window_id {
-                    let emit = self.tablets.tools.get_mut(&tool_id).and_then(|t| {
-                        oriel_proto::apply_tablet_emulated_tip(
-                            &mut t.emulated_tip_down,
-                            &t.emulated_buttons,
-                            tip_down,
-                        )
-                    });
-                    if let Some(pressed) = emit {
-                        if pressed {
-                            self.focused_window_id = wid;
-                            self.focus_window_on_press(wid, serial);
-                        }
-                        if !self.pressed_buttons.contains(&BTN_LEFT)
-                            && !self.any_emulated_tool_holds(Some(tool_id), BTN_LEFT)
-                        {
-                            self.emit_raw_pointer_button(serial, time.millis(), BTN_LEFT, pressed);
-                        }
-                    }
-                }
-            }
-            for &(button, pressed) in frame
-                .buttons
-                .iter()
-                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
-            {
-                if let (Some(wid), Some(ptr_btn)) =
-                    (window_id, oriel_proto::map_stylus_button_to_pointer(button))
-                {
-                    let should_emit = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
-                        oriel_proto::apply_tablet_emulated_button(
-                            t.emulated_tip_down,
-                            &mut t.emulated_buttons,
-                            ptr_btn,
-                            pressed,
-                        )
-                    });
-                    if should_emit {
-                        if pressed {
-                            self.focused_window_id = wid;
-                            self.focus_window_on_press(wid, serial);
-                        }
-                        if !self.pressed_buttons.contains(&ptr_btn)
-                            && !self.any_emulated_tool_holds(Some(tool_id), ptr_btn)
-                        {
-                            self.emit_raw_pointer_button(serial, time.millis(), ptr_btn, pressed);
-                        }
-                    }
-                }
-            }
-            if let Some((degrees, clicks)) = frame.wheel {
-                let has_deg = degrees.is_finite() && degrees != 0.0;
-                if has_deg || clicks != 0 {
-                    if let Some(pointer) = self.seat.get_pointer() {
-                        let mut axis_frame = AxisFrame::new(time).source(AxisSource::Wheel);
-                        if has_deg {
-                            axis_frame = axis_frame.value(Axis::Vertical, degrees);
-                        }
-                        if clicks != 0 {
-                            axis_frame =
-                                axis_frame.v120(Axis::Vertical, clicks.saturating_mul(120));
-                        }
-                        pointer.axis(self, axis_frame);
-                        pointer.frame(self);
-                    }
-                }
-            }
-            if frame.proximity_out {
-                self.release_tablet_emulation(tool_id, serial, time.millis());
-                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                    t.current_window_id = None;
-                    t.active_tablet_id = None;
-                    t.last_pos = None;
-                }
-            }
-            return;
         }
+        if frame.proximity_out {
+            self.release_tablet_emulation(tool_id, serial, time_ms);
+            if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
+                t.forget_place();
+            }
+        }
+    }
 
-        if let Some(wid) = window_id {
-            self.focused_window_id = wid;
+    /// A tool that acts as the pointer pressed or released `button`: so does the pointer,
+    /// unless something else holds the button.
+    fn emulated_button(
+        &mut self,
+        tool_id: u32,
+        window_id: WindowId,
+        button: u32,
+        pressed: bool,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        if pressed {
+            self.focused_window_id = window_id;
+            self.focus_window_on_press(window_id, serial);
         }
-
-        let mut axis = TabletAxisFrame::new();
-        let mut has_axis = false;
-        if let Some(p) = frame.pressure {
-            axis = axis.pressure(oriel_proto::tablet_u16_to_unit_f64(p));
-            has_axis = true;
-        }
-        if let Some(d) = frame.distance {
-            axis = axis.distance(oriel_proto::tablet_u16_to_unit_f64(d));
-            has_axis = true;
-        }
-        if let Some((tx, ty)) = frame.tilt {
-            if tx.is_finite() && ty.is_finite() {
-                axis = axis.tilt(tx, ty);
-                has_axis = true;
-            }
-        }
-        if let Some(rot) = frame.rotation {
-            if rot.is_finite() {
-                axis = axis.rotation(rot);
-                has_axis = true;
-            }
-        }
-        if let Some(s) = frame.slider {
-            axis = axis.slider(oriel_proto::tablet_i16_to_signed_unit_f64(s));
-            has_axis = true;
-        }
-        if let Some((deg, clicks)) = frame.wheel {
-            if deg.is_finite() {
-                axis = axis.wheel(deg, clicks);
-                has_axis = true;
-            }
-        }
-        let mut axis_frame = has_axis.then_some(axis);
-
-        let mut did_proximity_in = false;
-        if frame.proximity_in.is_some()
-            || (!in_proximity && focus.is_some() && !frame.proximity_out)
+        if !self.pressed_buttons.contains(&button)
+            && !self.any_emulated_tool_holds(Some(tool_id), button)
         {
-            if in_proximity && frame.proximity_in.is_some() && prev_window_id != window_id {
+            self.emit_raw_pointer_button(serial, time_ms, button, pressed);
+        }
+    }
+
+    /// Pass `frame` on to an app that knows tablet tools.
+    fn forward_tool_frame(
+        &mut self,
+        frame: &TabletToolFrame,
+        target: ToolTarget,
+        handle: &TabletToolHandle<Self>,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        let tool_id = frame.tool_id;
+        let tool = self.tablets.tools.get(&tool_id);
+        let mut in_proximity = tool.is_some_and(|t| t.in_proximity);
+        let mut axes = tool_axes(frame);
+        let mut came_in = false;
+        if frame.proximity_in.is_some()
+            || (!in_proximity && target.focus.is_some() && !frame.proximity_out)
+        {
+            if in_proximity && frame.proximity_in.is_some() && target.changed_window {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
                 handle.frame(self, time);
                 in_proximity = false;
                 if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                    t.in_proximity = false;
-                    t.native_tip_down = false;
-                    t.native_buttons.clear();
+                    t.left_proximity();
                 }
             }
-            let tablet = tablet_id
-                .and_then(|tid| self.tablets.devices.get(&tid))
-                .map(|(_, t)| t.clone())
-                .or_else(|| {
-                    self.tablets
-                        .devices
-                        .iter()
-                        .min_by_key(|(&id, _)| id)
-                        .map(|(_, (_, t))| t.clone())
-                });
-            if let Some(tablet) = tablet {
+            if let Some(tablet) = self.tablets.device(target.tablet_id) {
                 handle.proximity_in(
                     self,
-                    focus.clone(),
+                    target.focus.clone(),
                     tablet,
                     &ProximityInEvent {
-                        location,
-                        axis: axis_frame.take(),
+                        location: target.location,
+                        axis: axes.take(),
                         serial,
                         time,
                     },
                 );
                 in_proximity = true;
-                did_proximity_in = true;
+                came_in = true;
                 if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.in_proximity = true;
                 }
@@ -618,56 +594,43 @@ impl AppState {
         }
 
         if in_proximity {
-            if !did_proximity_in {
-                if valid_motion.is_some() {
+            if !came_in {
+                if target.moved {
                     handle.motion(
                         self,
-                        focus,
+                        target.focus,
                         &TabletMotionEvent {
-                            location,
+                            location: target.location,
                             serial,
                             time,
                         },
                     );
                 }
-                if let Some(ax) = axis_frame.take() {
-                    handle.axis(self, ax);
+                if let Some(axes) = axes {
+                    handle.axis(self, axes);
                 }
             }
-            for &tip_down in frame
-                .tip_events
-                .iter()
-                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
-            {
+            for &tip_down in frame.tip_events.iter().take(MAX_TABLET_EVENTS_PER_FRAME) {
                 let changed = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
-                    let diff = t.native_tip_down != tip_down;
-                    t.native_tip_down = tip_down;
-                    diff
+                    std::mem::replace(&mut t.native_tip_down, tip_down) != tip_down
                 });
                 if !changed {
                     continue;
                 }
                 if tip_down {
-                    if let Some(wid) = window_id {
-                        self.focus_window_on_press(wid, serial);
+                    if let Some(window_id) = target.window_id {
+                        self.focus_window_on_press(window_id, serial);
                     }
                     handle.down(self, &TabletDownEvent { serial, time });
                 } else {
                     handle.up(self, &TabletUpEvent { serial, time });
                 }
             }
-            for &(button, pressed) in frame
-                .buttons
-                .iter()
-                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
-            {
+            for &(button, pressed) in frame.buttons.iter().take(MAX_TABLET_EVENTS_PER_FRAME) {
                 let changed = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
                     if pressed {
-                        if t.native_buttons.len() >= oriel_proto::MAX_TABLET_BUTTONS {
-                            false
-                        } else {
-                            t.native_buttons.insert(button)
-                        }
+                        t.native_buttons.len() < oriel_proto::MAX_TABLET_BUTTONS
+                            && t.native_buttons.insert(button)
                     } else {
                         t.native_buttons.remove(&button)
                     }
@@ -675,12 +638,10 @@ impl AppState {
                 if !changed {
                     continue;
                 }
-                if pressed {
-                    if let Some(wid) = window_id {
-                        self.focus_window_on_press(wid, serial);
-                    }
-                }
                 let state = if pressed {
+                    if let Some(window_id) = target.window_id {
+                        self.focus_window_on_press(window_id, serial);
+                    }
                     ButtonState::Pressed
                 } else {
                     ButtonState::Released
@@ -697,23 +658,58 @@ impl AppState {
             }
             if frame.proximity_out {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
-                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                    t.in_proximity = false;
-                    t.native_tip_down = false;
-                    t.native_buttons.clear();
-                }
             }
             handle.frame(self, time);
         }
         if frame.proximity_out {
             if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
-                t.in_proximity = false;
-                t.native_tip_down = false;
-                t.native_buttons.clear();
-                t.current_window_id = None;
-                t.active_tablet_id = None;
-                t.last_pos = None;
+                t.left_proximity();
+                t.forget_place();
             }
         }
     }
+}
+
+/// Where a tool is.
+struct ToolTarget {
+    tablet_id: Option<u32>,
+    window_id: Option<WindowId>,
+    /// It was over another window before.
+    changed_window: bool,
+    moved: bool,
+    focus: Option<(PointerFocusTarget, Point<f64, Logical>)>,
+    location: Point<f64, Logical>,
+}
+
+/// The pressure, tilt and so on that `frame` tells, if any.
+fn tool_axes(frame: &TabletToolFrame) -> Option<TabletAxisFrame> {
+    let tilt = frame.tilt.filter(|(x, y)| x.is_finite() && y.is_finite());
+    let rotation = frame.rotation.filter(|r| r.is_finite());
+    let wheel = frame.wheel.filter(|(degrees, _)| degrees.is_finite());
+    let any = frame.pressure.is_some()
+        || frame.distance.is_some()
+        || tilt.is_some()
+        || rotation.is_some()
+        || frame.slider.is_some()
+        || wheel.is_some();
+    let mut axes = TabletAxisFrame::new();
+    if let Some(pressure) = frame.pressure {
+        axes = axes.pressure(oriel_proto::tablet_u16_to_unit_f64(pressure));
+    }
+    if let Some(distance) = frame.distance {
+        axes = axes.distance(oriel_proto::tablet_u16_to_unit_f64(distance));
+    }
+    if let Some((x, y)) = tilt {
+        axes = axes.tilt(x, y);
+    }
+    if let Some(rotation) = rotation {
+        axes = axes.rotation(rotation);
+    }
+    if let Some(slider) = frame.slider {
+        axes = axes.slider(oriel_proto::tablet_i16_to_signed_unit_f64(slider));
+    }
+    if let Some((degrees, clicks)) = wheel {
+        axes = axes.wheel(degrees, clicks);
+    }
+    any.then_some(axes)
 }

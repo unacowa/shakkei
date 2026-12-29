@@ -44,7 +44,6 @@ pub(super) fn toplevel_names(surface: &WlSurface) -> (String, String) {
 pub(super) struct TrackedWindow {
     pub(super) window: Window,
     pub(super) scale_factor: f64,
-    pub(super) last_sub_info: Vec<(bool, u32, u32, i32, i32)>,
     /// Inputs of the last composite; an equal signature means the composite would be identical.
     pub(super) last_composite_sig: Option<CompositeSignature>,
     /// The size frames were last downscaled to, if they were (for logging changes).
@@ -100,7 +99,6 @@ impl XdgShellHandler for AppState {
             TrackedWindow {
                 window,
                 scale_factor: initial_scale,
-                last_sub_info: Vec::new(),
                 last_composite_sig: None,
                 downscaled_to: None,
             },

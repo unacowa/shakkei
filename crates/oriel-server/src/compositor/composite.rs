@@ -79,7 +79,7 @@ impl CompositeSignature {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct SurfaceSignature {
     id: ObjectId,
     /// Buffer generation.
@@ -100,6 +100,38 @@ impl SurfaceSignature {
 }
 
 pub(super) type CachedFrame = windows::Frame<FramePixels>;
+
+/// The picture to make of a surface tree.
+struct Layout {
+    /// The size of the root surface, which the picture covers.
+    logical_size: (u32, u32),
+    /// The size the surfaces are put together in, and its scale.
+    composite_size: (u32, u32),
+    scale: (f64, f64),
+    /// The smaller size the result is sent in, if any.
+    downscale_to: Option<(u32, u32)>,
+    signature: CompositeSignature,
+}
+
+impl Layout {
+    fn has_subsurfaces(&self) -> bool {
+        self.signature.surfaces.len() > 1
+    }
+
+    fn frame(&self, pixels: FramePixels) -> CachedFrame {
+        let (width, height) = self.downscale_to.unwrap_or(self.composite_size);
+        CachedFrame {
+            width,
+            height,
+            logical_width: self.logical_size.0,
+            logical_height: self.logical_size.1,
+            geometry: self.signature.geometry,
+            input_bounds: self.signature.input_bounds,
+            opaque: self.signature.opaque,
+            pixels,
+        }
+    }
+}
 
 impl AppState {
     pub(super) fn set_server_downscale(&mut self, enabled: bool) {
@@ -163,21 +195,93 @@ impl AppState {
             }
         }
 
-        let mut buf = vec![0u8; (width * height * 4) as usize];
-        for (pixels, sw, sh, dst) in layers {
-            let srgba = pixels.to_cpu_bgra();
-            let (dst_w, dst_h) = (dst.size.w as u32, dst.size.h as u32);
-            if dst_w == *sw && dst_h == *sh {
-                blit_rgba_over(
-                    &mut buf, width, height, &srgba, *sw, *sh, dst.loc.x, dst.loc.y,
-                );
+        FramePixels::Cpu(Arc::new(blend_layers(width, height, layers)))
+    }
+
+    /// How the tree under `root`, a window or popup shown at `display_scale`, is to be drawn;
+    /// `None` before the root has a picture.
+    fn layout(&self, root: &WlSurface, display_scale: f64, kind: TreeKind) -> Option<Layout> {
+        let root_id = root.id();
+        let &(root_w, root_h, _) = self.buffers.frames.get(&root_id)?;
+        let (log_w, log_h) = surface_logical_size(root, root_w, root_h);
+        let root_scale = scale_of((root_w, root_h), (log_w, log_h));
+
+        let xdg_geo = with_states(root, |states| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+        });
+        let surfaces = self.tree_buffer_signature(root);
+        // Whether some subsurface renders at another scale than the root surface (Firefox:
+        // an integer-scale root surface for the shadow, fractional-scale content on top).
+        let mixed_scale = kind == TreeKind::Window
+            && surfaces.iter().any(|surface| {
+                let scale = scale_of(surface.buffer_size, surface.logical_size);
+                surface.id != root_id
+                    && ((scale.0 - root_scale.0).abs() > 0.01
+                        || (scale.1 - root_scale.1).abs() > 0.01)
+            });
+        // Surfaces at mixed scales are composited at the client's display scale, so each
+        // is resampled at most once: the client shows the frame at that scale. Otherwise
+        // the root's own scale needs no resampling at all.
+        let (scale, composite_size) = if mixed_scale {
+            let scale = (display_scale, display_scale);
+            (scale, size_at((log_w, log_h), scale))
+        } else {
+            (root_scale, (root_w, root_h))
+        };
+        // An app rendering above its window's display scale (an integer-scale app on a
+        // fractional-scale display) is downscaled to that scale here: the client would scale
+        // it down anyway, after it crossed the network.
+        let downscale_to = (self.downscale.enabled && !mixed_scale)
+            .then(|| {
+                downscale_target(
+                    (log_w, log_h),
+                    (root_w, root_h),
+                    root_scale.0.min(root_scale.1),
+                    display_scale,
+                )
+            })
+            .flatten();
+        let sent_scale = downscale_to.map_or(scale, |size| scale_of(size, (log_w, log_h)));
+        let signature = CompositeSignature {
+            surfaces,
+            scale_bits: (sent_scale.0.to_bits(), sent_scale.1.to_bits()),
+            // The whole surface is streamed, drop shadow included, and the client is told
+            // where the window sits inside it, so its own compositor sees the same geometry.
+            geometry: clamp_window_geometry(xdg_geo, log_w, log_h),
+            input_bounds: self.tree_input_bounds(root, log_w, log_h),
+            opaque: self.tree_opaque_rect(root, log_w, log_h),
+        };
+        Some(Layout {
+            logical_size: (log_w, log_h),
+            composite_size,
+            scale,
+            downscale_to,
+            signature,
+        })
+    }
+
+    /// The surfaces of `layout`, bottom to top, each with its place in the composite.
+    fn layers(&self, root: &WlSurface, layout: &Layout) -> Vec<(ObjectId, CompositeLayer)> {
+        let root_id = root.id();
+        let (scale_x, scale_y) = layout.scale;
+        let layer = |surface: &SurfaceSignature| {
+            let &(width, height, ref pixels) = self.buffers.frames.get(&surface.id)?;
+            let x = (f64::from(surface.pos.0) * scale_x).round() as i32;
+            let y = (f64::from(surface.pos.1) * scale_y).round() as i32;
+            let (dst_w, dst_h) = if surface.id == root_id {
+                layout.composite_size
             } else {
-                blit_rgba_over_scaled(
-                    &mut buf, width, height, &srgba, *sw, *sh, dst.loc.x, dst.loc.y, dst_w, dst_h,
-                );
-            }
-        }
-        FramePixels::Cpu(Arc::new(buf))
+                size_at(surface.logical_size, layout.scale)
+            };
+            let dst = Rectangle::new((x, y).into(), (dst_w as i32, dst_h as i32).into());
+            Some((surface.id.clone(), (pixels.clone(), width, height, dst)))
+        };
+        let surfaces = layout.signature.surfaces.iter();
+        surfaces.filter_map(layer).collect()
     }
 
     /// Recomposite every Wayland window and popup, e.g. after a setting that changes how
@@ -257,282 +361,139 @@ impl AppState {
     }
 
     pub(super) fn recomposite_window(&mut self, window_id: WindowId, root_surface: &WlSurface) {
-        let root_id = root_surface.id();
-        let Some((surf_w, surf_h, _)) = self.buffers.frames.get(&root_id) else {
+        let display_scale = self
+            .windows
+            .get(&window_id)
+            .map_or(self.screen.display_scale, |w| w.scale_factor);
+        let Some(layout) = self.layout(root_surface, display_scale, TreeKind::Window) else {
             return;
-        };
-        let surf_w = *surf_w;
-        let surf_h = *surf_h;
-        let (root_log_w, root_log_h) = surface_logical_size(root_surface, surf_w, surf_h);
-        let root_sx = surf_w as f64 / root_log_w as f64;
-        let root_sy = surf_h as f64 / root_log_h as f64;
-
-        let xdg_geo = with_states(root_surface, |states| {
-            states
-                .cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .geometry
-        });
-        // Stream the whole surface, drop shadow included, and tell the client where the
-        // window sits inside it so its own compositor sees the same window geometry.
-        let geometry = clamp_window_geometry(xdg_geo, root_log_w, root_log_h);
-        let input_bounds = self.tree_input_bounds(root_surface, root_log_w, root_log_h);
-        let opaque = self.tree_opaque_rect(root_surface, root_log_w, root_log_h);
-        let (win_log_w, win_log_h) = (geometry.width, geometry.height);
-
-        let mut sub_info = Vec::new();
-        let mut has_subsurfaces = false;
-        // Whether some subsurface renders at another scale than the root surface (Firefox:
-        // an integer-scale root surface for the shadow, fractional-scale content on top).
-        let mut mixed_scale = false;
-        with_surface_tree_downward(
-            root_surface,
-            (0, 0),
-            |surf, states, (ox, oy)| {
-                let (nx, ny) = if surf == root_surface {
-                    (*ox, *oy)
-                } else {
-                    let mut sub_state = states.cached_state.get::<SubsurfaceCachedState>();
-                    let loc = sub_state.current().location;
-                    (ox + loc.x, oy + loc.y)
-                };
-                if let Some((sw, sh, _)) = self.buffers.frames.get(&surf.id()) {
-                    let dst_x = (nx as f64 * root_sx).round() as i32;
-                    let dst_y = (ny as f64 * root_sy).round() as i32;
-                    if surf != root_surface {
-                        has_subsurfaces = true;
-                        let (log_w, log_h) = surface_logical_size_from_states(states, *sw, *sh);
-                        let sub_sx = *sw as f64 / log_w as f64;
-                        let sub_sy = *sh as f64 / log_h as f64;
-                        if (sub_sx - root_sx).abs() > 0.01 || (sub_sy - root_sy).abs() > 0.01 {
-                            mixed_scale = true;
-                        }
-                    }
-                    sub_info.push((surf == root_surface, *sw, *sh, dst_x, dst_y));
-                }
-                TraversalAction::DoChildren((nx, ny))
-            },
-            |_, _, _| {},
-            |_, _, _| true,
-        );
-
-        // Surfaces at mixed scales are composited at the client's display scale, so each
-        // is resampled at most once: the client shows the frame at that scale. Otherwise
-        // the root's own scale needs no resampling at all.
-        let (comp_sx, comp_sy) = if mixed_scale {
-            let scale = self
-                .windows
-                .get(&window_id)
-                .map(|w| w.scale_factor)
-                .unwrap_or(self.screen.display_scale);
-            (scale, scale)
-        } else {
-            (root_sx, root_sy)
-        };
-        let (win_phys_w, win_phys_h) = if mixed_scale {
-            (
-                ((root_log_w as f64 * comp_sx).round() as u32).max(1),
-                ((root_log_h as f64 * comp_sy).round() as u32).max(1),
-            )
-        } else {
-            (surf_w, surf_h)
-        };
-
-        // An app rendering above its window's display scale (an integer-scale app on a
-        // fractional-scale display) is downscaled to that scale here: the client would scale
-        // it down anyway, after it crossed the network.
-        let downscale_to = if self.downscale.enabled && !mixed_scale {
-            let display_scale = self
-                .windows
-                .get(&window_id)
-                .map(|w| w.scale_factor)
-                .unwrap_or(self.screen.display_scale);
-            downscale_target(
-                (root_log_w, root_log_h),
-                (surf_w, surf_h),
-                root_sx.min(root_sy),
-                display_scale,
-            )
-        } else {
-            None
-        };
-        let (frame_w, frame_h) = downscale_to.unwrap_or((win_phys_w, win_phys_h));
-
-        let sig = CompositeSignature {
-            surfaces: self.tree_buffer_signature(root_surface),
-            scale_bits: match downscale_to {
-                Some((w, h)) => (
-                    (f64::from(w) / f64::from(root_log_w)).to_bits(),
-                    (f64::from(h) / f64::from(root_log_h)).to_bits(),
-                ),
-                None => (comp_sx.to_bits(), comp_sy.to_bits()),
-            },
-            geometry,
-            input_bounds,
-            opaque,
         };
         let Some(tracked) = self.windows.get_mut(&window_id) else {
             return;
         };
-        if tracked.last_composite_sig.as_ref() == Some(&sig) {
+        let sig = &layout.signature;
+        if tracked.last_composite_sig.as_ref() == Some(sig) {
             return;
         }
         let prev_sig = tracked.last_composite_sig.replace(sig.clone());
-        let announced = self.ledger.is_announced(window_id);
-
-        // Each buffered surface, bottom to top, with its destination rectangle.
-        let mut layers: Vec<(ObjectId, CompositeLayer)> = Vec::new();
-        with_surface_tree_downward(
-            root_surface,
-            (0, 0),
-            |surf, states, (ox, oy)| {
-                let (nx, ny) = if surf == root_surface {
-                    (*ox, *oy)
-                } else {
-                    let mut sub_state = states.cached_state.get::<SubsurfaceCachedState>();
-                    let loc = sub_state.current().location;
-                    (ox + loc.x, oy + loc.y)
-                };
-                if let Some((sw, sh, spixels)) = self.buffers.frames.get(&surf.id()) {
-                    let (sub_log_w, sub_log_h) = surface_logical_size_from_states(states, *sw, *sh);
-                    let dst_x = (nx as f64 * comp_sx).round() as i32;
-                    let dst_y = (ny as f64 * comp_sy).round() as i32;
-                    let (dst_w, dst_h) = if surf == root_surface {
-                        (win_phys_w, win_phys_h)
-                    } else {
-                        (
-                            ((sub_log_w as f64 * comp_sx).round() as u32).max(1),
-                            ((sub_log_h as f64 * comp_sy).round() as u32).max(1),
-                        )
-                    };
-                    let dst =
-                        Rectangle::new((dst_x, dst_y).into(), (dst_w as i32, dst_h as i32).into());
-                    layers.push((surf.id(), (spixels.clone(), *sw, *sh, dst)));
-                }
-                TraversalAction::DoChildren((nx, ny))
-            },
-            |_, _, _| {},
-            |_, _, _| true,
-        );
-
-        // What changed since the last composite: the surfaces' own damage when they kept their
-        // places, otherwise everything.
-        let same_layout = prev_sig.as_ref().is_some_and(|prev| prev.same_layout(&sig));
-        let mut damage = if same_layout {
-            FrameDamage::empty()
-        } else {
-            FrameDamage::Full
-        };
-        for (id, (_, sw, sh, dst)) in &layers {
-            let surface_damage = self.take_surface_damage(id);
-            if same_layout {
-                damage.merge(surface_damage.placed(*sw, *sh, *dst));
-            }
-        }
-        if downscale_to.is_some() && damage != FrameDamage::Full {
-            let out = DamageRect::from_size((frame_w as i32, frame_h as i32).into());
-            damage = damage.placed(win_phys_w, win_phys_h, out);
-        }
-
-        // The client attached new buffers without damaging anything: nothing to send.
-        let metadata_unchanged = prev_sig
+        let same_layout = prev_sig.as_ref().is_some_and(|prev| prev.same_layout(sig));
+        let same_metadata = prev_sig
             .as_ref()
-            .is_some_and(|prev| prev.same_metadata(&sig));
-        if damage.is_empty() && announced && metadata_unchanged {
-            if !has_subsurfaces && downscale_to.is_none() {
+            .is_some_and(|prev| prev.same_metadata(sig));
+        let announced = self.ledger.is_announced(window_id);
+        if !same_layout {
+            debug!(
+                window_id,
+                size = ?layout.composite_size,
+                geometry = ?sig.geometry,
+                surfaces = ?sig.surfaces,
+                "window surface tree changed"
+            );
+        }
+
+        let layers = self.layers(root_surface, &layout);
+        let damage = self.take_layers_damage(&layers, &layout, same_layout);
+        // The client attached new buffers without damaging anything: nothing to send.
+        if damage.is_empty() && announced && same_metadata {
+            if !layout.has_subsurfaces() && layout.downscale_to.is_none() {
                 // Drop the old buffer for the identical new one, so it can be reused.
-                let pixels = self.buffers.frames[&root_id].2.clone();
+                let pixels = self.buffers.frames[&root_surface.id()].2.clone();
                 self.ledger.replace_pixels(window_id, pixels);
             }
             return;
         }
 
-        let composite: FramePixels = if !has_subsurfaces {
-            // Zero-copy fast path for single-surface windows (both VRAM Dmabuf and SHM).
-            self.buffers.frames[&root_id].2.clone()
-        } else {
-            let layers: Vec<CompositeLayer> = layers.into_iter().map(|(_, layer)| layer).collect();
-            let started = std::time::Instant::now();
-            let count = layers.len();
-            let out = self.composite_layers(win_phys_w, win_phys_h, &layers);
-            debug!(
-                layers = count,
-                composite_us = started.elapsed().as_micros() as u64,
-                "composited window"
-            );
-            out
-        };
-        let in_vram = matches!(composite, FramePixels::Gpu(_));
-        let composite = match downscale_to {
-            Some(out) => {
-                let prev = self
-                    .ledger
-                    .frame(window_id)
-                    .filter(|f| (f.width, f.height) == out)
-                    .map(|f| f.pixels.clone());
-                self.downscale_frame(
-                    &composite,
-                    (win_phys_w, win_phys_h),
-                    out,
-                    prev.as_ref(),
-                    &damage,
-                )
+        let composite = self.draw_window(window_id, root_surface, &layout, layers, &damage);
+        if let Some(tracked) = self.windows.get_mut(&window_id) {
+            if tracked.downscaled_to != layout.downscale_to {
+                debug!(
+                    window_id,
+                    rendered = ?layout.composite_size,
+                    streamed = ?layout.downscale_to.unwrap_or(layout.composite_size),
+                    logical = ?layout.logical_size,
+                    display_scale,
+                    "window frame downscaling changed"
+                );
+                tracked.downscaled_to = layout.downscale_to;
             }
-            None => composite,
-        };
-
-        let Some(tracked) = self.windows.get_mut(&window_id) else {
-            return;
-        };
-        if tracked.downscaled_to != downscale_to {
-            debug!(
-                window_id,
-                rendered = ?(win_phys_w, win_phys_h),
-                streamed = ?(frame_w, frame_h),
-                logical = ?(root_log_w, root_log_h),
-                display_scale = tracked.scale_factor,
-                in_vram,
-                "window frame downscaling changed"
-            );
-            tracked.downscaled_to = downscale_to;
-        }
-        if sub_info != tracked.last_sub_info {
-            debug!(
-                window_id,
-                win_phys_w,
-                win_phys_h,
-                win_log_w,
-                win_log_h,
-                ?geometry,
-                ?sub_info,
-                "window surface tree changed"
-            );
-            tracked.last_sub_info = sub_info;
         }
 
-        let new_frame = CachedFrame {
-            width: frame_w,
-            height: frame_h,
-            logical_width: root_log_w,
-            logical_height: root_log_h,
-            geometry,
-            input_bounds,
-            opaque,
-            pixels: composite,
-        };
-
-        let announcing = !announced;
-        if announcing {
+        if !announced {
             let (title, app_id) = toplevel_names(root_surface);
             self.ledger.set_names(window_id, title, app_id);
         }
-        let events = self.ledger.commit(window_id, new_frame, damage);
+        let frame = layout.frame(composite);
+        let events = self.ledger.commit(window_id, frame, damage);
         self.tell(events);
-        if announcing && self.ledger.is_announced(window_id) {
+        if !announced && self.ledger.is_announced(window_id) {
             // Its own relationship, and those of the dialogs that waited for it.
             self.resync_dialogs();
         }
+    }
+
+    /// What changed of the picture of `layout` since the last one: the surfaces' own damage
+    /// when they kept their places, otherwise everything.
+    fn take_layers_damage(
+        &mut self,
+        layers: &[(ObjectId, CompositeLayer)],
+        layout: &Layout,
+        same_layout: bool,
+    ) -> FrameDamage {
+        let mut damage = if same_layout {
+            FrameDamage::empty()
+        } else {
+            FrameDamage::Full
+        };
+        for (id, (_, width, height, dst)) in layers {
+            let surface_damage = self.take_surface_damage(id);
+            if same_layout {
+                damage.merge(surface_damage.placed(*width, *height, *dst));
+            }
+        }
+        match layout.downscale_to {
+            Some((width, height)) if damage != FrameDamage::Full => {
+                let out = DamageRect::from_size((width as i32, height as i32).into());
+                let (from_w, from_h) = layout.composite_size;
+                damage.placed(from_w, from_h, out)
+            }
+            _ => damage,
+        }
+    }
+
+    /// The pixels of window `window_id`, of which `damage` changed.
+    fn draw_window(
+        &mut self,
+        window_id: WindowId,
+        root_surface: &WlSurface,
+        layout: &Layout,
+        layers: Vec<(ObjectId, CompositeLayer)>,
+        damage: &FrameDamage,
+    ) -> FramePixels {
+        let (width, height) = layout.composite_size;
+        let composite = if layout.has_subsurfaces() {
+            let layers: Vec<CompositeLayer> = layers.into_iter().map(|(_, layer)| layer).collect();
+            let started = std::time::Instant::now();
+            let composite = self.composite_layers(width, height, &layers);
+            debug!(
+                layers = layers.len(),
+                composite_us = started.elapsed().as_micros() as u64,
+                in_vram = matches!(composite, FramePixels::Gpu(_)),
+                "composited window"
+            );
+            composite
+        } else {
+            // Zero-copy fast path for single-surface windows (both VRAM Dmabuf and SHM).
+            self.buffers.frames[&root_surface.id()].2.clone()
+        };
+        let Some(out) = layout.downscale_to else {
+            return composite;
+        };
+        let prev = self
+            .ledger
+            .frame(window_id)
+            .filter(|f| (f.width, f.height) == out)
+            .map(|f| f.pixels.clone());
+        self.downscale_frame(&composite, (width, height), out, prev.as_ref(), damage)
     }
 
     pub(super) fn recomposite_popup(&mut self, window_id: WindowId) {
@@ -540,16 +501,10 @@ impl AppState {
             return;
         };
         let root_surface = popup.surface.wl_surface().clone();
-        let root_id = root_surface.id();
-        let Some((surf_w, surf_h, _)) = self.buffers.frames.get(&root_id) else {
+        let display_scale = self.window_scale_for_surface(&root_surface);
+        let Some(layout) = self.layout(&root_surface, display_scale, TreeKind::Popup) else {
             return;
         };
-        let surf_w = *surf_w;
-        let surf_h = *surf_h;
-        let (root_log_w, root_log_h) = surface_logical_size(&root_surface, surf_w, surf_h);
-        let root_sx = surf_w as f64 / root_log_w as f64;
-        let root_sy = surf_h as f64 / root_log_h as f64;
-
         let acked_geo = with_states(&root_surface, |states| {
             states
                 .data_map
@@ -557,122 +512,73 @@ impl AppState {
                 .and_then(|d| d.lock().ok())
                 .and_then(|attr| attr.last_acked.as_ref().map(|c| c.state.geometry))
         });
-
-        let xdg_geo = with_states(&root_surface, |states| {
-            states
-                .cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .geometry
-        });
-        // Like toplevels, stream the whole popup surface (popovers draw their own shadow)
-        // along with where the popup's window rectangle sits inside it.
-        let geometry = clamp_window_geometry(xdg_geo, root_log_w, root_log_h);
-        let input_bounds = self.tree_input_bounds(&root_surface, root_log_w, root_log_h);
-        let opaque = self.tree_opaque_rect(&root_surface, root_log_w, root_log_h);
-        let (pop_phys_w, pop_phys_h) = (surf_w, surf_h);
-        // Downscaled like its toplevel (see `recomposite_window`).
-        let downscale_to = if self.downscale.enabled {
-            downscale_target(
-                (root_log_w, root_log_h),
-                (surf_w, surf_h),
-                root_sx.min(root_sy),
-                self.window_scale_for_surface(&root_surface),
-            )
-        } else {
-            None
-        };
-        let (frame_w, frame_h) = downscale_to.unwrap_or((pop_phys_w, pop_phys_h));
-
-        let sig = CompositeSignature {
-            surfaces: self.tree_buffer_signature(&root_surface),
-            scale_bits: match downscale_to {
-                Some((w, h)) => (
-                    (f64::from(w) / f64::from(root_log_w)).to_bits(),
-                    (f64::from(h) / f64::from(root_log_h)).to_bits(),
-                ),
-                None => (root_sx.to_bits(), root_sy.to_bits()),
-            },
-            geometry,
-            input_bounds,
-            opaque,
-        };
+        if let Some(g) = acked_geo.filter(|g| g.size.w > 0 && g.size.h > 0) {
+            self.ledger
+                .set_popup_position(window_id, (g.loc.x, g.loc.y));
+        }
         if let Some(popup) = self.popup_windows.get_mut(&window_id) {
-            if let Some(g) = acked_geo {
-                if g.size.w > 0 && g.size.h > 0 {
-                    self.ledger
-                        .set_popup_position(window_id, (g.loc.x, g.loc.y));
-                }
-            }
-            if popup.last_composite_sig.as_ref() == Some(&sig) {
+            if popup.last_composite_sig.as_ref() == Some(&layout.signature) {
                 return;
             }
-            popup.last_composite_sig = Some(sig);
+            popup.last_composite_sig = Some(layout.signature.clone());
         }
 
-        let mut bgra = vec![0u8; (pop_phys_w * pop_phys_h * 4) as usize];
-        with_surface_tree_downward(
-            &root_surface,
-            (0, 0),
-            |surf, states, (ox, oy)| {
-                let (nx, ny) = if surf == &root_surface {
-                    (*ox, *oy)
-                } else {
-                    let mut sub_state = states.cached_state.get::<SubsurfaceCachedState>();
-                    let loc = sub_state.current().location;
-                    (ox + loc.x, oy + loc.y)
-                };
-                if let Some((sw, sh, spixels)) = self.buffers.frames.get(&surf.id()) {
-                    let sbgra = spixels.to_cpu_bgra();
-                    let (sub_log_w, sub_log_h) = surface_logical_size_from_states(states, *sw, *sh);
-                    let dst_x = (nx as f64 * root_sx).round() as i32;
-                    let dst_y = (ny as f64 * root_sy).round() as i32;
-                    let (dst_w, dst_h) = if surf == &root_surface {
-                        (*sw, *sh)
-                    } else {
-                        (
-                            ((sub_log_w as f64 * root_sx).round() as u32).max(1),
-                            ((sub_log_h as f64 * root_sy).round() as u32).max(1),
-                        )
-                    };
-                    if dst_w == *sw && dst_h == *sh {
-                        blit_rgba_over(
-                            &mut bgra, pop_phys_w, pop_phys_h, &sbgra, *sw, *sh, dst_x, dst_y,
-                        );
-                    } else {
-                        blit_rgba_over_scaled(
-                            &mut bgra, pop_phys_w, pop_phys_h, &sbgra, *sw, *sh, dst_x, dst_y,
-                            dst_w, dst_h,
-                        );
-                    }
-                }
-                TraversalAction::DoChildren((nx, ny))
-            },
-            |_, _, _| {},
-            |_, _, _| true,
-        );
-
-        if let Some(out) = downscale_to {
+        // On the CPU: its picture goes over the control stream.
+        let layers = self.layers(&root_surface, &layout).into_iter();
+        let layers: Vec<CompositeLayer> = layers.map(|(_, layer)| layer).collect();
+        let (width, height) = layout.composite_size;
+        let mut bgra = blend_layers(width, height, &layers);
+        if let Some(out) = layout.downscale_to {
             let mut scaled = vec![0u8; (out.0 * out.1 * 4) as usize];
             self.downscale
                 .scaler
-                .downscale(&bgra, (pop_phys_w, pop_phys_h), &mut scaled, out);
+                .downscale(&bgra, (width, height), &mut scaled, out);
             bgra = scaled;
         }
-
-        let new_frame = CachedFrame {
-            width: frame_w,
-            height: frame_h,
-            logical_width: root_log_w,
-            logical_height: root_log_h,
-            geometry,
-            input_bounds,
-            opaque,
-            pixels: FramePixels::Cpu(Arc::new(bgra)),
-        };
-        let events = self.ledger.commit_popup(window_id, new_frame);
+        let frame = layout.frame(FramePixels::Cpu(Arc::new(bgra)));
+        let events = self.ledger.commit_popup(window_id, frame);
         self.tell(events);
     }
+}
+
+/// Put `layers`, bottom to top, onto a transparent `width`x`height` frame.
+fn blend_layers(width: u32, height: u32, layers: &[CompositeLayer]) -> Vec<u8> {
+    let mut buf = vec![0u8; (width * height * 4) as usize];
+    for (pixels, sw, sh, dst) in layers {
+        let srgba = pixels.to_cpu_bgra();
+        let (dst_w, dst_h) = (dst.size.w as u32, dst.size.h as u32);
+        if dst_w == *sw && dst_h == *sh {
+            blit_rgba_over(
+                &mut buf, width, height, &srgba, *sw, *sh, dst.loc.x, dst.loc.y,
+            );
+        } else {
+            blit_rgba_over_scaled(
+                &mut buf, width, height, &srgba, *sw, *sh, dst.loc.x, dst.loc.y, dst_w, dst_h,
+            );
+        }
+    }
+    buf
+}
+
+fn scale_of((width, height): (u32, u32), logical: (u32, u32)) -> (f64, f64) {
+    (
+        f64::from(width) / f64::from(logical.0),
+        f64::from(height) / f64::from(logical.1),
+    )
+}
+
+fn size_at((width, height): (u32, u32), scale: (f64, f64)) -> (u32, u32) {
+    (
+        ((f64::from(width) * scale.0).round() as u32).max(1),
+        ((f64::from(height) * scale.1).round() as u32).max(1),
+    )
+}
+
+/// Only windows are drawn at the display scale when their surfaces' scales differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeKind {
+    Window,
+    Popup,
 }
 
 /// Downscaled frames kept for reuse (see `AppState::downscale_frame`).
