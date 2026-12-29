@@ -57,8 +57,7 @@ struct Cli {
     #[arg(long)]
     max_scale: Option<String>,
 
-    /// Permit `oriel-client trace` to attach immediately (disabled by default until allowed
-    /// from the Oriel client UI).
+    /// Permit `oriel-client trace` to attach, which is refused otherwise.
     #[arg(long)]
     allow_trace: bool,
 

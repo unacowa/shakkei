@@ -367,7 +367,7 @@ fn serve_client(
     if !is_allowed() {
         let _ = writeln!(
             writer,
-            "error: live tracing is disabled (enable \"Allow Live Tracing\" in the Oriel client or start with --allow-trace)"
+            "error: live tracing is disabled (start with --allow-trace)"
         );
         let _ = writer.flush();
         return Ok(());

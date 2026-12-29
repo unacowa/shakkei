@@ -57,8 +57,7 @@ struct Cli {
     #[arg(long)]
     no_xwayland: bool,
 
-    /// Permit `oriel-server trace` to attach immediately (disabled by default until allowed
-    /// from the Oriel client UI).
+    /// Permit `oriel-server trace` to attach, which is refused otherwise.
     #[arg(long)]
     allow_trace: bool,
 
