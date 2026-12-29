@@ -3,7 +3,7 @@
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use oriel_proto::selection::ReceivedClipboard;
+use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::xfer::{parse_file_uri_list, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{ControlMessage, SUPPORTED_TEXT_MIMES};
 use smithay_client_toolkit::data_device_manager::{
@@ -14,6 +14,7 @@ use smithay_client_toolkit::primary_selection::{
     selection::{PrimarySelectionSource, PrimarySelectionSourceHandler},
     PrimarySelectionManagerState,
 };
+use tracing::debug;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::{Connection, QueueHandle};
@@ -70,7 +71,7 @@ impl FileSource {
 
 /// Write selection bytes to `fd` with a bounded `poll(2)` deadline so a stalled
 /// reader cannot pin a worker thread indefinitely.
-pub(super) fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
+fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
     let raw = fd.as_raw_fd();
     let deadline = Instant::now() + SELECTION_IO_TIMEOUT;
     let mut written = 0;
@@ -125,7 +126,7 @@ pub(super) struct Clipboard {
     pub(super) primary_manager: Option<PrimarySelectionManagerState>,
     pub(super) primary_device: Option<PrimarySelectionDevice>,
     pub(super) primary_source: Option<PrimarySelectionSource>,
-    pub(super) primary_text: String,
+    primary_text: String,
 }
 
 impl Clipboard {
@@ -149,25 +150,76 @@ impl Clipboard {
     }
 }
 
-impl ClientApp {
-    /// Set the server's clipboard again if the compositor never took it (see
-    /// `clipboard_confirmed`), now that a window has focus (`serial` from its enter).
-    pub(super) fn reassert_clipboard(&mut self, serial: u32) {
-        if self.clipboard.confirmed {
-            return;
+/// Answer a local app that asks for `mime` of what a remote app offers.
+pub(super) fn serve(
+    clip: &ReceivedClipboard,
+    fetch: &SelectionFetcher,
+    mime: &str,
+    write_pipe: WritePipe,
+) {
+    let fd = OwnedFd::from(write_pipe);
+    match clip.serve(mime) {
+        Serve::Bytes(body) => {
+            std::thread::spawn(move || write_selection_fd_timeout(fd, &body));
         }
-        let (Some(mgr), Some(data_device), Some((clip, _))) = (
-            &self.clipboard.manager,
-            &self.clipboard.device,
-            &self.clipboard.held,
-        ) else {
+        Serve::Fetch(owner_mime) => fetch.fetch(clip.offer_id, owner_mime, fd),
+        Serve::PortalFiles(paths) => crate::xfer::write_portal_key(paths, fd),
+        Serve::Nothing => {}
+    }
+}
+
+impl ClientApp {
+    /// The server's clipboard changed.
+    pub(super) fn clipboard_offered(&mut self, clip: ReceivedClipboard, fetch: SelectionFetcher) {
+        debug!(
+            mimes = ?clip.mimes,
+            text = clip.text.as_ref().map(String::len),
+            files = clip.files.as_ref().map(Vec::len),
+            "server clipboard changed"
+        );
+        // `send_request` answers from `held`, so it changes only along with the source.
+        if self.clipboard.manager.is_some() && self.clipboard.device.is_some() {
+            self.clipboard.held = Some((clip, fetch));
+            self.clipboard.confirmed = false;
+            self.offer_held_clipboard(self.input.last_input_serial);
+        }
+    }
+
+    /// Set the server's clipboard again if the compositor never took it (see
+    /// [`Clipboard::confirmed`]), now that a window has focus (`serial` from its enter).
+    pub(super) fn reassert_clipboard(&mut self, serial: u32) {
+        if !self.clipboard.confirmed {
+            self.offer_held_clipboard(serial);
+        }
+    }
+
+    fn offer_held_clipboard(&mut self, serial: u32) {
+        let clipboard = &mut self.clipboard;
+        let (Some(mgr), Some(device), Some((clip, _))) =
+            (&clipboard.manager, &clipboard.device, &clipboard.held)
+        else {
             return;
         };
         let mut mimes = clip.mime_types();
-        mimes.push(self.clipboard.marker.clone());
+        mimes.push(clipboard.marker.clone());
         let source = mgr.create_copy_paste_source(&self.wl.qh, mimes);
-        source.set_selection(data_device, serial);
-        self.clipboard.source = Some(source);
+        source.set_selection(device, serial);
+        clipboard.source = Some(source);
+    }
+
+    /// Text was selected in a remote app.
+    pub(super) fn primary_offered(&mut self, text: String) {
+        let clipboard = &mut self.clipboard;
+        if text.is_empty() || (clipboard.primary_source.is_some() && text == clipboard.primary_text)
+        {
+            return;
+        }
+        clipboard.primary_text = text;
+        if let (Some(mgr), Some(device)) = (&clipboard.primary_manager, &clipboard.primary_device) {
+            let source = mgr.create_selection_source(&self.wl.qh, SUPPORTED_TEXT_MIMES.to_vec());
+            source.set_selection(device, self.input.last_input_serial);
+            clipboard.primary_source = Some(source);
+        }
     }
 }
 

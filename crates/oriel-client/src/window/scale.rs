@@ -18,6 +18,7 @@ use crate::hosts::RenderScaleCap;
 use super::ClientApp;
 
 pub(super) struct Scale {
+    /// The user's limit.
     pub(super) cap: RenderScaleCap,
     /// The scale the server was last told.
     pub(super) last_sent: f64,
@@ -79,30 +80,8 @@ impl ClientApp {
                     effective_scale = new_effective,
                     "window scale changed -> WindowConfigured"
                 );
-                win.deferred_configure = None;
-                win.last_configure_sent = Some(Instant::now());
+                win.pace.sent(Instant::now());
                 let _ = self.ctrl_tx.send(win.configured_message(window_id));
-            }
-        }
-        self.maybe_send_display_scale();
-    }
-
-    pub(super) fn reapply_scale_cap(&mut self) {
-        let cap = self.scale.cap;
-        for (&window_id, win) in &mut self.windows {
-            let new_effective = cap.apply(win.raw_scale);
-            if (new_effective - win.effective_scale).abs() > 0.005 {
-                win.effective_scale = new_effective;
-                if win.configured {
-                    debug!(
-                        window_id,
-                        effective_scale = new_effective,
-                        "scale cap changed -> WindowConfigured"
-                    );
-                    win.deferred_configure = None;
-                    win.last_configure_sent = Some(Instant::now());
-                    let _ = self.ctrl_tx.send(win.configured_message(window_id));
-                }
             }
         }
         self.maybe_send_display_scale();

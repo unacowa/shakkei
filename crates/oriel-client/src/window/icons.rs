@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use oriel_proto::WindowId;
+use oriel_proto::{ControlMessage, WindowId};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::{
     slot::{Buffer, SlotPool},
@@ -37,10 +37,10 @@ impl Drop for AppliedWindowIcon {
 pub(super) struct Icons {
     manager: Option<XdgToplevelIconManagerV1>,
     pub(super) pool: SlotPool,
-    pub(super) apps: Vec<AppIconEntry>,
-    pub(super) requested: bool,
+    apps: Vec<AppIconEntry>,
+    requested: bool,
     /// `(size, scale, pixels)` of each icon, by app.
-    pub(super) decoded: HashMap<String, Vec<(u32, i32, Vec<u8>)>>,
+    decoded: HashMap<String, Vec<(u32, i32, Vec<u8>)>>,
 }
 
 impl Icons {
@@ -61,6 +61,28 @@ impl Icons {
 }
 
 impl ClientApp {
+    /// The icons come with the server's list of apps, which is only asked for once.
+    pub(super) fn request_app_icons(&mut self) {
+        if self.icons.apps.is_empty() && !self.icons.requested {
+            self.icons.requested = true;
+            let _ = self.ctrl_tx.send(ControlMessage::ListApps);
+        }
+    }
+
+    pub(super) fn app_icons_updated(&mut self, entries: Vec<AppIconEntry>) {
+        self.icons.apps = entries;
+        self.icons.decoded.clear();
+        let pending: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| !w.has_pixel_icon && !w.app_id.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for window_id in pending {
+            self.apply_window_icon(window_id, true);
+        }
+    }
+
     pub(super) fn apply_window_icon(&mut self, window_id: WindowId, commit: bool) {
         let Some(mgr) = self.icons.manager.clone() else {
             return;

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
 use std::time::{Duration, Instant};
 
-use oriel_proto::selection::{ReceivedClipboard, Serve};
+use oriel_proto::selection::ReceivedClipboard;
 use oriel_proto::xfer::{FileOffer, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{ControlMessage, WindowId, SUPPORTED_TEXT_MIMES};
 use smithay_client_toolkit::data_device_manager::{
@@ -23,7 +23,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use super::clipboard::{write_selection_fd_timeout, FileSource, SELECTION_IO_TIMEOUT};
+use super::clipboard::{serve, FileSource, SELECTION_IO_TIMEOUT};
 use super::ClientApp;
 
 /// What happens to a local drag over a remote window after it entered, relayed in order by
@@ -59,20 +59,28 @@ pub(super) struct OutgoingDrag {
 
 /// A local drag over one of our remote windows.
 pub(super) struct IncomingDrag {
-    pub(super) offer_id: u64,
-    pub(super) events: std::sync::mpsc::Sender<IncomingDragEvent>,
+    offer_id: u64,
+    events: std::sync::mpsc::Sender<IncomingDragEvent>,
     dropped: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Drags {
     /// A local drag over one of our windows.
-    pub(super) incoming: Option<IncomingDrag>,
+    incoming: Option<IncomingDrag>,
     /// Relays of local drags dropped on a remote window, by offer id, waiting for the
     /// remote app to finish reading them.
     pub(super) finishing: HashMap<u64, std::sync::mpsc::Sender<IncomingDragEvent>>,
     /// A remote app's drag of files, continued on the local desktop.
     pub(super) outgoing: Option<OutgoingDrag>,
+}
+
+impl Drags {
+    /// Forget relays that already gave up (their receiver is gone).
+    fn forget_given_up(&mut self) {
+        self.finishing
+            .retain(|_, tx| tx.send(IncomingDragEvent::Ping).is_ok());
+    }
 }
 
 /// A local drag that entered remote window `window_id` at `x`/`y`.
@@ -230,6 +238,17 @@ impl ClientApp {
         });
     }
 
+    /// The remote app a local drag was dropped on is done with it, or refused it before.
+    pub(super) fn drag_finished(&mut self, offer_id: u64) {
+        self.drags.forget_given_up();
+        let incoming = self.drags.incoming.as_ref();
+        if let Some(events) = self.drags.finishing.remove(&offer_id) {
+            let _ = events.send(IncomingDragEvent::Finished);
+        } else if let Some(drag) = incoming.filter(|d| d.offer_id == offer_id) {
+            let _ = drag.events.send(IncomingDragEvent::Finished);
+        }
+    }
+
     /// The local drag continuing a remote one is over: unless it was dropped on a remote
     /// window (the session's drag already ended there), end the session's drag without a
     /// drop. The held button is released by then.
@@ -250,10 +269,7 @@ impl ClientApp {
     pub(super) fn end_incoming_drag(&mut self, event: IncomingDragEvent) {
         if let Some(drag) = self.drags.incoming.take() {
             if drag.dropped {
-                // Forget relays that already gave up (their receiver is gone).
-                self.drags
-                    .finishing
-                    .retain(|_, tx| tx.send(IncomingDragEvent::Ping).is_ok());
+                self.drags.forget_given_up();
                 self.drags.finishing.insert(drag.offer_id, drag.events);
             } else {
                 let _ = drag.events.send(event);
@@ -542,53 +558,16 @@ impl DataSourceHandler for ClientApp {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        if let Some(drag) = self
-            .drags
-            .outgoing
-            .as_ref()
-            .filter(|d| d.source.inner() == source)
-        {
-            match drag.clip.serve(&mime) {
-                Serve::Bytes(body) => {
-                    std::thread::spawn(move || {
-                        write_selection_fd_timeout(OwnedFd::from(write_pipe), &body);
-                    });
-                }
-                Serve::Fetch(owner_mime) => {
-                    drag.fetch
-                        .fetch(drag.clip.offer_id, owner_mime, OwnedFd::from(write_pipe));
-                }
-                Serve::PortalFiles(paths) => {
-                    crate::xfer::write_portal_key(paths, OwnedFd::from(write_pipe));
-                }
-                Serve::Nothing => {}
-            }
+        let drag = self.drags.outgoing.as_ref();
+        if let Some(drag) = drag.filter(|d| d.source.inner() == source) {
+            serve(&drag.clip, &drag.fetch, &mime, write_pipe);
             return;
         }
-        if !self
-            .clipboard
-            .source
-            .as_ref()
-            .is_some_and(|s| s.inner() == source)
-        {
-            return;
-        }
-        let Some((clip, fetch)) = &self.clipboard.held else {
-            return;
-        };
-        match clip.serve(&mime) {
-            Serve::Bytes(body) => {
-                std::thread::spawn(move || {
-                    write_selection_fd_timeout(OwnedFd::from(write_pipe), &body);
-                });
+        let ours = self.clipboard.source.as_ref();
+        if ours.is_some_and(|s| s.inner() == source) {
+            if let Some((clip, fetch)) = &self.clipboard.held {
+                serve(clip, fetch, &mime, write_pipe);
             }
-            Serve::Fetch(owner_mime) => {
-                fetch.fetch(clip.offer_id, owner_mime, OwnedFd::from(write_pipe));
-            }
-            Serve::PortalFiles(paths) => {
-                crate::xfer::write_portal_key(paths, OwnedFd::from(write_pipe));
-            }
-            Serve::Nothing => {}
         }
     }
 

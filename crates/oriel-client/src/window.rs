@@ -27,6 +27,7 @@ mod tablet;
 mod ui_channel;
 mod wayland;
 
+pub use cursor::{ActiveCursor, CursorImage};
 pub use run::run_event_loop;
 pub use ui_channel::{create_ui_channel, ClientUiEvent, LatestFrames, UiReceiver, UiSender};
 
@@ -65,7 +66,7 @@ impl Drop for ClientApp {
         self.drags = drag::Drags::default();
         self.clipboard.source = None;
         self.clipboard.primary_source = None;
-        self.cursor.destroy();
+        self.cursor.surface.destroy();
         self.tablets.destroy();
         let _ = self.wl.conn.flush();
         crate::xfer::unregister_live_sources(&self.wl.conn);

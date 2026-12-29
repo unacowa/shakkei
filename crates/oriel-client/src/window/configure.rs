@@ -13,38 +13,85 @@ use smithay_client_toolkit::shell::{
 use tracing::debug;
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::video::Frame;
-
-use super::frames::draw_surface;
-use super::remote::apply_frame_rects;
 use super::ClientApp;
 
 /// Minimum interval between intermediate resize `WindowConfigured` messages during a drag (~30 Hz).
-pub(super) const RESIZE_CONFIGURE_MIN_INTERVAL: Duration = Duration::from_millis(33);
+const MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Safety ceiling for holding a deferred resize configure while waiting for a previous resize frame.
-const RESIZE_CONFIGURE_MAX_WAIT: Duration = Duration::from_millis(120);
+const MAX_WAIT: Duration = Duration::from_millis(120);
+
+/// When the server hears of a window's sizes while the window is being resized: no more often
+/// than the app draws them.
+#[derive(Default)]
+pub(super) struct ConfigurePace {
+    last_sent: Option<Instant>,
+    awaiting_frame: bool,
+    /// The newest `WindowConfigured` that waits for its time.
+    deferred: Option<ControlMessage>,
+}
+
+impl ConfigurePace {
+    fn since_last(&self, now: Instant) -> Duration {
+        self.last_sent
+            .map_or(MAX_WAIT, |t| now.saturating_duration_since(t))
+    }
+
+    /// The window has a new configuration, which is `urgent` or just another size. Returns
+    /// `msg` if the server is to hear of it now.
+    fn configured(
+        &mut self,
+        msg: ControlMessage,
+        now: Instant,
+        urgent: bool,
+        resizing: bool,
+    ) -> Option<ControlMessage> {
+        if !urgent && (self.awaiting_frame || self.since_last(now) < MIN_INTERVAL) {
+            self.deferred = Some(msg);
+            return None;
+        }
+        self.sent(now);
+        self.awaiting_frame = resizing;
+        Some(msg)
+    }
+
+    /// The server was told of the window's configuration in another way.
+    pub(super) fn sent(&mut self, now: Instant) {
+        self.deferred = None;
+        self.last_sent = Some(now);
+    }
+
+    /// The message to send now, if one has waited long enough.
+    fn due(&mut self, now: Instant, resizing: bool) -> Option<ControlMessage> {
+        let since = self.since_last(now);
+        if since < MAX_WAIT && (self.awaiting_frame || since < MIN_INTERVAL) {
+            return None;
+        }
+        let msg = self.deferred.take()?;
+        self.last_sent = Some(now);
+        self.awaiting_frame = resizing;
+        Some(msg)
+    }
+
+    /// The app has drawn. Returns the message to send now, if any.
+    pub(super) fn frame_shown(&mut self, now: Instant, resizing: bool) -> Option<ControlMessage> {
+        self.awaiting_frame = false;
+        self.due(now, resizing)
+    }
+
+    /// Nobody is there to hear what waits.
+    pub(super) fn forget(&mut self) {
+        self.deferred = None;
+        self.awaiting_frame = false;
+    }
+}
 
 impl ClientApp {
     pub(super) fn flush_pending_resizes(&mut self) {
         let now = Instant::now();
         for win in self.windows.values_mut() {
-            if win.deferred_configure.is_none() {
-                continue;
-            }
-            let elapsed = win
-                .last_configure_sent
-                .map_or(RESIZE_CONFIGURE_MAX_WAIT, |t| {
-                    now.saturating_duration_since(t)
-                });
-            let ready = (!win.awaiting_resize_frame && elapsed >= RESIZE_CONFIGURE_MIN_INTERVAL)
-                || elapsed >= RESIZE_CONFIGURE_MAX_WAIT;
-            if ready {
-                if let Some(msg) = win.deferred_configure.take() {
-                    let _ = self.ctrl_tx.send(msg);
-                    win.last_configure_sent = Some(now);
-                    win.awaiting_resize_frame = win.resizing;
-                }
+            if let Some(msg) = win.pace.due(now, win.resizing) {
+                let _ = self.ctrl_tx.send(msg);
             }
         }
     }
@@ -113,47 +160,21 @@ impl WindowHandler for ClientApp {
 
         let frame = win.pending_frame.take();
         if let Some(frame) = &frame {
-            win.apply_frame_rects(&self.wl.compositor_state, &frame.shape);
-        }
-        if let Some(frame) = frame.or_else(|| first.then(|| Frame::blank(new_w, new_h))) {
-            let surf = win.window.wl_surface().clone();
-            draw_surface(
-                &self.wl.shm,
-                self.gpu_buffers.as_mut(),
-                &self.wl.qh,
-                &mut win.shm_buffers,
-                &surf,
-                win.viewport.as_ref(),
-                &frame,
-            );
+            win.show(frame, &self.wl, self.gpu_buffers.as_mut());
+        } else if first {
+            win.show_blank(&self.wl, self.gpu_buffers.as_mut());
         }
 
-        let scale_factor = win.effective_scale;
         if non_size_changed || size_changed || first {
-            let msg = ControlMessage::WindowConfigured {
-                window_id,
-                width: new_w,
-                height: new_h,
-                scale_factor,
-                maximized,
-                fullscreen,
-                activated,
-                tiled,
-                resizing,
-            };
-            let now = Instant::now();
-            let send_now = first
-                || non_size_changed
-                || (!win.awaiting_resize_frame
-                    && win.last_configure_sent.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= RESIZE_CONFIGURE_MIN_INTERVAL
-                    }));
-            if send_now {
+            let msg = win.configured_message(window_id);
+            let urgent = first || non_size_changed;
+            let resizing = size_changed && resizing;
+            if let Some(msg) = win.pace.configured(msg, Instant::now(), urgent, resizing) {
                 debug!(
                     window_id,
                     new_w,
                     new_h,
-                    scale_factor,
+                    scale_factor = win.effective_scale,
                     maximized,
                     fullscreen,
                     activated,
@@ -161,12 +182,7 @@ impl WindowHandler for ClientApp {
                     resizing,
                     "host configure -> WindowConfigured"
                 );
-                win.deferred_configure = None;
-                win.last_configure_sent = Some(now);
-                win.awaiting_resize_frame = size_changed && resizing;
                 let _ = self.ctrl_tx.send(msg);
-            } else {
-                win.deferred_configure = Some(msg);
             }
         }
         if first {
@@ -193,24 +209,7 @@ impl PopupHandler for ClientApp {
         };
         rp.configured = true;
         if let Some(frame) = rp.pending_frame.take() {
-            apply_frame_rects(
-                rp.popup.xdg_surface(),
-                rp.popup.wl_surface(),
-                &self.wl.compositor_state,
-                &frame.shape,
-                &mut rp.input_bounds,
-                &mut rp.opaque,
-            );
-            let surf = rp.popup.wl_surface().clone();
-            draw_surface(
-                &self.wl.shm,
-                self.gpu_buffers.as_mut(),
-                &self.wl.qh,
-                &mut rp.shm_buffers,
-                &surf,
-                rp.viewport.as_ref(),
-                &frame,
-            );
+            rp.show(&frame, &self.wl, self.gpu_buffers.as_mut());
         }
     }
 
@@ -222,5 +221,41 @@ impl PopupHandler for ClientApp {
                 .ctrl_tx
                 .send(ControlMessage::WindowClosed { window_id });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_go_out_no_faster_than_the_app_draws_them() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let msg = |window_id| ControlMessage::ResendWindow { window_id };
+        let id = |msg: Option<ControlMessage>| match msg {
+            Some(ControlMessage::ResendWindow { window_id }) => Some(window_id),
+            _ => None,
+        };
+        let mut pace = ConfigurePace::default();
+        assert_eq!(id(pace.configured(msg(1), at(0), false, true)), Some(1));
+        // Not drawn yet, so the next sizes wait, and only the last of them counts.
+        assert_eq!(id(pace.configured(msg(2), at(40), false, true)), None);
+        assert_eq!(id(pace.configured(msg(3), at(50), false, true)), None);
+        assert_eq!(id(pace.due(at(60), true)), None);
+        assert_eq!(id(pace.frame_shown(at(70), true)), Some(3));
+        // Drawn at once, but the last message is too fresh.
+        assert_eq!(id(pace.frame_shown(at(75), true)), None);
+        assert_eq!(id(pace.configured(msg(4), at(80), false, true)), None);
+        assert_eq!(id(pace.due(at(102), true)), None);
+        assert_eq!(id(pace.due(at(103), true)), Some(4));
+        // An app that does not draw holds nothing up for ever.
+        assert_eq!(id(pace.configured(msg(5), at(150), false, true)), None);
+        assert_eq!(id(pace.due(at(222), true)), None);
+        assert_eq!(id(pace.due(at(223), true)), Some(5));
+        // Being maximized does not wait, and outdates what does.
+        assert_eq!(id(pace.configured(msg(6), at(230), false, true)), None);
+        assert_eq!(id(pace.configured(msg(7), at(231), true, false)), Some(7));
+        assert_eq!(id(pace.due(at(999), false)), None);
     }
 }

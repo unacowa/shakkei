@@ -13,9 +13,10 @@ use smithay_client_toolkit::reexports::calloop::{
 };
 use tokio::sync::mpsc;
 
-use crate::hosts::RenderScaleCap;
 use crate::icon::AppIconEntry;
 use crate::video::{Frame, Mailbox};
+
+use super::cursor::ActiveCursor;
 
 /// Events sent from the QUIC/GStreamer receiver tasks to the Wayland UI thread.
 #[derive(Debug)]
@@ -91,35 +92,13 @@ pub enum ClientUiEvent {
     FrameReady {
         window_id: WindowId,
     },
-    CursorUpdate {
+    CursorChanged {
         window_id: WindowId,
-        visible: bool,
-        shape_name: String,
+        cursor: ActiveCursor,
     },
-    CursorBitmap {
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        hotspot_x: i32,
-        hotspot_y: i32,
-        bgra: Vec<u8>,
-    },
-    TabletToolCursorUpdate {
+    TabletToolCursorChanged {
         tool_id: u32,
-        visible: bool,
-        shape_name: String,
-    },
-    TabletToolCursorBitmap {
-        tool_id: u32,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        hotspot_x: i32,
-        hotspot_y: i32,
-        bgra: Vec<u8>,
+        cursor: ActiveCursor,
     },
     /// The server's clipboard changed (files already presented locally).
     ClipboardOffer {
@@ -142,9 +121,6 @@ pub enum ClientUiEvent {
     },
     AppIconsUpdated {
         entries: Vec<AppIconEntry>,
-    },
-    SetMaxScale {
-        cap: RenderScaleCap,
     },
     /// Nothing has arrived from the server for a while, or something has again.
     LinkPoor(bool),

@@ -6,6 +6,22 @@ use tracing::debug;
 use super::ClientApp;
 
 impl ClientApp {
+    pub(super) fn dialog_parent_changed(
+        &mut self,
+        window_id: WindowId,
+        parent_id: Option<WindowId>,
+        modal: bool,
+    ) {
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        win.dialog_parent = parent_id;
+        win.modal = modal;
+        self.apply_dialog_parent(window_id);
+        // A link changing can unblock others waiting on a loop it would have made.
+        self.apply_waiting_dialog_parents();
+    }
+
     /// The parent window `window_id` can be given on the host compositor now: its remote
     /// parent, once that is mapped (xdg-shell treats an unmapped parent as none) and if
     /// the link makes no loop (a protocol error that would end the connection).
@@ -21,7 +37,7 @@ impl ClientApp {
     /// (`xdg_toplevel.set_parent`, plus `xdg_dialog_v1` for the modal hint), or an
     /// ordinary window while [`Self::dialog_link_target`] has no parent for it.
     /// `true` when its parent on the host changed.
-    pub(super) fn apply_dialog_parent(&mut self, window_id: WindowId) -> bool {
+    fn apply_dialog_parent(&mut self, window_id: WindowId) -> bool {
         let target = self.dialog_link_target(window_id);
         let Some(win) = self.windows.get(&window_id) else {
             return false;

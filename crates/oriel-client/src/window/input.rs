@@ -12,6 +12,7 @@ use smithay_client_toolkit::seat::{
     },
     Capability, SeatHandler, SeatState,
 };
+use tracing::debug;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
@@ -68,6 +69,19 @@ impl Input {
 }
 
 impl ClientApp {
+    /// The cursor for resizing the window, if the pointer is at its edge.
+    fn border_resize_icon(&self, window_id: WindowId, (x, y): (f64, f64)) -> Option<CursorIcon> {
+        let (_, icon) = self.windows.get(&window_id)?.border_resize_edge(x, y)?;
+        Some(icon)
+    }
+
+    fn show_resize_cursor(&mut self, icon: CursorIcon) {
+        self.cursor.border_resize = true;
+        if let Some(tp) = &self.cursor.themed_pointer {
+            let _ = tp.set_cursor(&self.wl.conn, icon);
+        }
+    }
+
     pub(super) fn release_pressed_buttons(&mut self, window_id: WindowId) {
         for button in self.input.pressed_buttons.drain() {
             let _ = self.ctrl_tx.send(ControlMessage::PointerButton {
@@ -77,6 +91,41 @@ impl ClientApp {
             });
         }
     }
+}
+
+/// Tell the server of a scroll event, unless it does nothing.
+fn scrolled(
+    window_id: WindowId,
+    horizontal: &AxisScroll,
+    vertical: &AxisScroll,
+    source: Option<wl_pointer::AxisSource>,
+) -> Option<ControlMessage> {
+    let distance = |a: &AxisScroll| match a.absolute {
+        0.0 => f64::from(a.discrete) * 15.0,
+        distance => distance,
+    };
+    // Older compositors count whole steps only.
+    let steps = |a: &AxisScroll| match a.value120 {
+        0 => a.discrete.saturating_mul(120),
+        v => v,
+    };
+    let source = source.and_then(|s| match s {
+        wl_pointer::AxisSource::Wheel => Some(ScrollSource::Wheel),
+        wl_pointer::AxisSource::Finger => Some(ScrollSource::Finger),
+        wl_pointer::AxisSource::Continuous => Some(ScrollSource::Continuous),
+        wl_pointer::AxisSource::WheelTilt => Some(ScrollSource::WheelTilt),
+        _ => None,
+    });
+    let (dx, dy) = (distance(horizontal), distance(vertical));
+    let stop = (horizontal.stop, vertical.stop);
+    (dx != 0.0 || dy != 0.0 || stop.0 || stop.1).then(|| ControlMessage::PointerAxis {
+        window_id,
+        dx,
+        dy,
+        source,
+        v120: (steps(horizontal), steps(vertical)),
+        stop,
+    })
 }
 
 impl SeatHandler for ClientApp {
@@ -322,18 +371,12 @@ impl PointerHandler for ClientApp {
                     self.cursor.enter_serial = serial;
                     self.input.pointer_window_id = window_id;
                     self.cursor.current = ActiveCursor::Named(CursorIcon::Default);
-                    let resize_icon = self.windows.get(&window_id).and_then(|win| {
-                        win.border_resize_edge(event.position.0, event.position.1)
-                            .map(|(_, icon)| icon)
-                    });
-                    if let Some(icon) = resize_icon {
-                        self.cursor.border_resize = true;
-                        if let Some(tp) = &self.cursor.themed_pointer {
-                            let _ = tp.set_cursor(&self.wl.conn, icon);
+                    match self.border_resize_icon(window_id, event.position) {
+                        Some(icon) => self.show_resize_cursor(icon),
+                        None => {
+                            self.cursor.border_resize = false;
+                            self.apply_active_cursor();
                         }
-                    } else {
-                        self.cursor.border_resize = false;
-                        self.apply_active_cursor();
                     }
                     let _ = self.ctrl_tx.send(ControlMessage::PointerMotion {
                         window_id,
@@ -345,19 +388,13 @@ impl PointerHandler for ClientApp {
                     self.input.pointer_window_id = window_id;
                     // With a button held (a drag in the remote app, which reports positions
                     // outside the window too) the edges are not for resizing.
-                    let resize_icon = self
-                        .windows
-                        .get(&window_id)
-                        .filter(|_| self.input.pressed_buttons.is_empty())
-                        .and_then(|win| {
-                            win.border_resize_edge(event.position.0, event.position.1)
-                                .map(|(_, icon)| icon)
-                        });
+                    let resize_icon = if self.input.pressed_buttons.is_empty() {
+                        self.border_resize_icon(window_id, event.position)
+                    } else {
+                        None
+                    };
                     if let Some(icon) = resize_icon {
-                        self.cursor.border_resize = true;
-                        if let Some(tp) = &self.cursor.themed_pointer {
-                            let _ = tp.set_cursor(&self.wl.conn, icon);
-                        }
+                        self.show_resize_cursor(icon);
                     } else if self.cursor.border_resize {
                         self.cursor.border_resize = false;
                         self.apply_active_cursor();
@@ -411,49 +448,9 @@ impl PointerHandler for ClientApp {
                     vertical,
                     source,
                 } => {
-                    let dx = if horizontal.absolute != 0.0 {
-                        horizontal.absolute
-                    } else {
-                        horizontal.discrete as f64 * 15.0
-                    };
-                    let dy = if vertical.absolute != 0.0 {
-                        vertical.absolute
-                    } else {
-                        vertical.discrete as f64 * 15.0
-                    };
-                    let source = source.and_then(|s| match s {
-                        wl_pointer::AxisSource::Wheel => Some(ScrollSource::Wheel),
-                        wl_pointer::AxisSource::Finger => Some(ScrollSource::Finger),
-                        wl_pointer::AxisSource::Continuous => Some(ScrollSource::Continuous),
-                        wl_pointer::AxisSource::WheelTilt => Some(ScrollSource::WheelTilt),
-                        _ => None,
-                    });
-                    // Older compositors count whole steps only.
-                    let steps = |a: &AxisScroll| match a.value120 {
-                        0 => a.discrete.saturating_mul(120),
-                        v => v,
-                    };
-                    let v120 = (steps(&horizontal), steps(&vertical));
-                    let stop = (horizontal.stop, vertical.stop);
-                    tracing::debug!(
-                        window_id,
-                        time,
-                        dx,
-                        dy,
-                        ?source,
-                        ?v120,
-                        ?stop,
-                        "scroll input"
-                    );
-                    if dx != 0.0 || dy != 0.0 || stop.0 || stop.1 {
-                        let _ = self.ctrl_tx.send(ControlMessage::PointerAxis {
-                            window_id,
-                            dx,
-                            dy,
-                            source,
-                            v120,
-                            stop,
-                        });
+                    if let Some(msg) = scrolled(window_id, &horizontal, &vertical, source) {
+                        debug!(time, ?msg, "scroll input");
+                        let _ = self.ctrl_tx.send(msg);
                     }
                 }
                 PointerEventKind::Leave { .. } => {

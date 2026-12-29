@@ -162,8 +162,7 @@ impl ClientApp {
         self.input.text_input.set_field(0, None);
         self.tint_all(Some(LOST));
         for win in self.windows.values_mut() {
-            win.deferred_configure = None;
-            win.awaiting_resize_frame = false;
+            win.pace.forget();
             win.show_title(true);
         }
     }
@@ -203,12 +202,7 @@ impl ClientApp {
         if self.input.idle_notification.is_some() {
             let _ = self.ctrl_tx.send(ControlMessage::UserIdle { idle: false });
         }
-        for (&tablet_id, tablet) in self.tablets.tablets.iter().filter(|(_, t)| t.announced) {
-            let _ = self.ctrl_tx.send(tablet.added(tablet_id));
-        }
-        for (&tool_id, tool) in self.tablets.tools.iter().filter(|(_, t)| t.announced) {
-            let _ = self.ctrl_tx.send(tool.added(tool_id));
-        }
+        self.tablets.announce(&self.ctrl_tx);
         for (&window_id, win) in self.windows.iter().filter(|(_, w)| w.configured) {
             let _ = self.ctrl_tx.send(win.configured_message(window_id));
         }

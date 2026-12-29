@@ -22,7 +22,7 @@ use tracing::{info, warn};
 use crate::audio::{start_mic_capture, AudioPlaybackSink};
 use crate::link::{KEEP_ALIVE, LOST_AFTER};
 use crate::video::{self, FrameShape, Viewer};
-use crate::window::{ClientUiEvent, UiSender};
+use crate::window::{ActiveCursor, ClientUiEvent, CursorImage, UiSender};
 
 /// This client process's TLS identity: a self-signed certificate made at startup whose
 /// private key never leaves memory. Its fingerprint goes to `oriel-server attach
@@ -891,11 +891,8 @@ pub(crate) async fn run_session(
                     visible,
                     shape_name,
                 } => {
-                    let _ = ui_tx.send(ClientUiEvent::CursorUpdate {
-                        window_id,
-                        visible,
-                        shape_name,
-                    });
+                    let cursor = ActiveCursor::named(visible, &shape_name);
+                    let _ = ui_tx.send(ClientUiEvent::CursorChanged { window_id, cursor });
                 }
                 ControlMessage::CursorBitmap {
                     window_id,
@@ -907,8 +904,7 @@ pub(crate) async fn run_session(
                     hotspot_y,
                     bgra,
                 } => {
-                    let _ = ui_tx.send(ClientUiEvent::CursorBitmap {
-                        window_id,
+                    let cursor = ActiveCursor::Bitmap(CursorImage {
                         width,
                         height,
                         logical_width,
@@ -917,17 +913,15 @@ pub(crate) async fn run_session(
                         hotspot_y,
                         bgra,
                     });
+                    let _ = ui_tx.send(ClientUiEvent::CursorChanged { window_id, cursor });
                 }
                 ControlMessage::TabletToolCursorUpdate {
                     tool_id,
                     visible,
                     shape_name,
                 } => {
-                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorUpdate {
-                        tool_id,
-                        visible,
-                        shape_name,
-                    });
+                    let cursor = ActiveCursor::named(visible, &shape_name);
+                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorChanged { tool_id, cursor });
                 }
                 ControlMessage::TabletToolCursorBitmap {
                     tool_id,
@@ -939,8 +933,7 @@ pub(crate) async fn run_session(
                     hotspot_y,
                     bgra,
                 } => {
-                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorBitmap {
-                        tool_id,
+                    let cursor = ActiveCursor::Bitmap(CursorImage {
                         width,
                         height,
                         logical_width,
@@ -949,6 +942,7 @@ pub(crate) async fn run_session(
                         hotspot_y,
                         bgra,
                     });
+                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorChanged { tool_id, cursor });
                 }
                 msg @ (ControlMessage::ClipboardOffer { .. }
                 | ControlMessage::RemoteDragStart { .. }) => {

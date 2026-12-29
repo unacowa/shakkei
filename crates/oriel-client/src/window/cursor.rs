@@ -1,36 +1,123 @@
 //! The pointer's cursor, as the remote apps set it.
 
-use ::wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as CursorShape;
 use anyhow::{Context, Result};
-use oriel_proto::MAX_CURSOR_DIM;
+use oriel_proto::{WindowId, MAX_CURSOR_DIM};
 use smithay_client_toolkit::seat::pointer::{CursorIcon, ThemedPointer};
 use smithay_client_toolkit::shm::{slot::SlotPool, Shm};
 use wayland_client::protocol::{wl_shm, wl_surface};
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::{
+    cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as CursorShape,
+    viewporter::client::wp_viewport::WpViewport,
+};
 
+use super::frames::set_logical_size;
+use super::wayland::Wayland;
 use super::ClientApp;
 
-#[derive(Clone)]
-pub(super) enum ActiveCursor {
+/// A picture for a cursor, premultiplied BGRA.
+#[derive(Debug, Clone)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    pub bgra: Vec<u8>,
+}
+
+impl CursorImage {
+    /// Its bytes, if its size makes sense and it is all there.
+    fn pixels(&self) -> Option<&[u8]> {
+        let sizes = 1..=MAX_CURSOR_DIM;
+        if !sizes.contains(&self.width) || !sizes.contains(&self.height) {
+            return None;
+        }
+        let len = self.width.checked_mul(self.height)?.checked_mul(4)?;
+        self.bgra.get(..len as usize)
+    }
+}
+
+/// What a remote app wants a cursor to look like.
+#[derive(Debug, Clone)]
+pub enum ActiveCursor {
     Hidden,
     Named(CursorIcon),
-    Bitmap {
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        hotspot_x: i32,
-        hotspot_y: i32,
-        bgra: Vec<u8>,
-    },
+    Bitmap(CursorImage),
+}
+
+impl ActiveCursor {
+    pub(crate) fn named(visible: bool, shape_name: &str) -> Self {
+        if visible {
+            Self::Named(shape_name.parse().unwrap_or(CursorIcon::Default))
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+/// Shows the pictures of one cursor.
+#[derive(Default)]
+pub(super) struct CursorSurface {
+    surface: Option<wl_surface::WlSurface>,
+    viewport: Option<WpViewport>,
+}
+
+impl CursorSurface {
+    /// Show `image`, with `set_cursor` making the surface the cursor. `false` if it is no
+    /// valid picture.
+    pub(super) fn show(
+        &mut self,
+        image: &CursorImage,
+        pool: &mut SlotPool,
+        wl: &Wayland,
+        set_cursor: impl FnOnce(&wl_surface::WlSurface),
+    ) -> bool {
+        let Some(pixels) = image.pixels() else {
+            return false;
+        };
+        let surface = self
+            .surface
+            .get_or_insert_with(|| wl.compositor_state.create_surface(&wl.qh));
+        if self.viewport.is_none() {
+            self.viewport = wl
+                .viewporter
+                .as_ref()
+                .map(|vp| vp.get_viewport(surface, &wl.qh, ()));
+        }
+        let (width, height) = (image.width as i32, image.height as i32);
+        let format = wl_shm::Format::Argb8888;
+        if let Ok((buffer, canvas)) = pool.create_buffer(width, height, width * 4, format) {
+            canvas[..pixels.len()].copy_from_slice(pixels);
+            set_logical_size(
+                surface,
+                self.viewport.as_ref(),
+                (image.width, image.height),
+                (image.logical_width, image.logical_height),
+            );
+            if buffer.attach_to(surface).is_ok() {
+                set_cursor(surface);
+                surface.damage_buffer(0, 0, width, height);
+                surface.commit();
+            }
+        }
+        true
+    }
+
+    pub(super) fn destroy(&mut self) {
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        if let Some(surf) = self.surface.take() {
+            surf.destroy();
+        }
+    }
 }
 
 /// The pointer and what it looks like.
 pub(super) struct Cursor {
     pub(super) themed_pointer: Option<ThemedPointer>,
-    /// Shows [`ActiveCursor::Bitmap`].
-    surface: Option<wl_surface::WlSurface>,
-    viewport: Option<WpViewport>,
+    pub(super) surface: CursorSurface,
     /// What the remote app wants.
     pub(super) current: ActiveCursor,
     pub(super) enter_serial: u32,
@@ -44,22 +131,12 @@ impl Cursor {
     pub(super) fn new(shm: &Shm) -> Result<Self> {
         Ok(Self {
             themed_pointer: None,
-            surface: None,
-            viewport: None,
+            surface: CursorSurface::default(),
             current: ActiveCursor::Named(CursorIcon::Default),
             enter_serial: 0,
             border_resize: false,
             pool: SlotPool::new(1920 * 1080 * 4, shm).context("failed to create SlotPool")?,
         })
-    }
-
-    pub(super) fn destroy(&mut self) {
-        if let Some(vp) = self.viewport.take() {
-            vp.destroy();
-        }
-        if let Some(surf) = self.surface.take() {
-            surf.destroy();
-        }
     }
 }
 
@@ -106,85 +183,58 @@ pub(super) fn cursor_icon_to_wp_shape(icon: CursorIcon, version: u32) -> CursorS
 }
 
 impl ClientApp {
+    /// The remote app of `window_id` wants another cursor.
+    pub(super) fn cursor_changed(&mut self, window_id: WindowId, cursor: ActiveCursor) {
+        if window_id == self.input.pointer_window_id || window_id == self.input.focused_window_id {
+            self.cursor.current = cursor;
+            if !self.cursor.border_resize {
+                self.apply_active_cursor();
+            }
+        }
+    }
+
     pub(super) fn apply_active_cursor(&mut self) {
-        let Some(tp) = &self.cursor.themed_pointer else {
+        let cursor = &mut self.cursor;
+        let Some(tp) = &cursor.themed_pointer else {
             return;
         };
-        match &self.cursor.current {
+        match &cursor.current {
             ActiveCursor::Hidden => {
                 let _ = tp.hide_cursor();
             }
             ActiveCursor::Named(icon) => {
                 let _ = tp.set_cursor(&self.wl.conn, *icon);
             }
-            ActiveCursor::Bitmap {
-                width,
-                height,
-                logical_width,
-                logical_height,
-                hotspot_x,
-                hotspot_y,
-                bgra,
-            } => {
-                let w = *width;
-                let h = *height;
-                let lw = (*logical_width).max(1);
-                let lh = (*logical_height).max(1);
-                let byte_len = w
-                    .checked_mul(h)
-                    .and_then(|px| px.checked_mul(4))
-                    .map(|n| n as usize);
-                let Some(byte_len) = byte_len else {
+            ActiveCursor::Bitmap(image) => {
+                let (serial, x, y) = (cursor.enter_serial, image.hotspot_x, image.hotspot_y);
+                let set = |surface: &_| tp.pointer().set_cursor(serial, Some(surface), x, y);
+                if !cursor.surface.show(image, &mut cursor.pool, &self.wl, set) {
                     let _ = tp.set_cursor(&self.wl.conn, CursorIcon::Default);
-                    return;
-                };
-                if w == 0
-                    || h == 0
-                    || w > MAX_CURSOR_DIM
-                    || h > MAX_CURSOR_DIM
-                    || bgra.len() < byte_len
-                {
-                    let _ = tp.set_cursor(&self.wl.conn, CursorIcon::Default);
-                    return;
-                }
-                let surf = self
-                    .cursor
-                    .surface
-                    .get_or_insert_with(|| self.wl.compositor_state.create_surface(&self.wl.qh))
-                    .clone();
-                if self.cursor.viewport.is_none() {
-                    if let Some(vp_mgr) = &self.wl.viewporter {
-                        self.cursor.viewport = Some(vp_mgr.get_viewport(&surf, &self.wl.qh, ()));
-                    }
-                }
-                let stride = (w * 4) as i32;
-                if let Ok((buffer, canvas)) = self.cursor.pool.create_buffer(
-                    w as i32,
-                    h as i32,
-                    stride,
-                    wl_shm::Format::Argb8888,
-                ) {
-                    canvas[..byte_len].copy_from_slice(&bgra[..byte_len]);
-                    if let Some(vp) = &self.cursor.viewport {
-                        surf.set_buffer_scale(1);
-                        vp.set_destination(lw as i32, lh as i32);
-                    } else if w % lw == 0 && h % lh == 0 && (w / lw) == (h / lh) {
-                        surf.set_buffer_scale((w / lw).max(1) as i32);
-                    } else {
-                        surf.set_buffer_scale(1);
-                    }
-                    tp.pointer().set_cursor(
-                        self.cursor.enter_serial,
-                        Some(&surf),
-                        *hotspot_x,
-                        *hotspot_y,
-                    );
-                    if buffer.attach_to(&surf).is_ok() {
-                        surf.damage_buffer(0, 0, w as i32, h as i32);
-                        surf.commit();
-                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_picture_of_a_sane_size_is_shown() {
+        let image = |width, height, len| CursorImage {
+            width,
+            height,
+            logical_width: width,
+            logical_height: height,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra: vec![0; len],
+        };
+        assert_eq!(image(2, 3, 30).pixels().map(<[u8]>::len), Some(24));
+        assert!(image(2, 3, 23).pixels().is_none());
+        assert!(image(0, 3, 23).pixels().is_none());
+        assert!(image(MAX_CURSOR_DIM + 1, 1, 1 << 20).pixels().is_none());
+        assert!(image(u32::MAX, u32::MAX, 4).pixels().is_none());
     }
 }

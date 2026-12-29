@@ -23,13 +23,14 @@ use wayland_protocols::xdg::{
 use crate::shm_buffers::SurfaceBuffers;
 use crate::video::{Frame, FrameShape};
 
+use super::configure::ConfigurePace;
 use super::icons::AppliedWindowIcon;
 use super::stats_overlay::StatsOverlay;
 
 pub(super) struct RemoteWindow {
     pub(super) window: Window,
     pub(super) viewport: Option<WpViewport>,
-    pub(super) fractional_scale: Option<WpFractionalScaleV1>,
+    fractional_scale: Option<WpFractionalScaleV1>,
     pub(super) raw_scale: f64,
     pub(super) effective_scale: f64,
     pub(super) has_fractional_scale: bool,
@@ -45,18 +46,16 @@ pub(super) struct RemoteWindow {
     pub(super) activated: bool,
     pub(super) tiled: bool,
     pub(super) resizing: bool,
-    pub(super) last_configure_sent: Option<Instant>,
-    pub(super) awaiting_resize_frame: bool,
-    pub(super) deferred_configure: Option<ControlMessage>,
+    pub(super) pace: ConfigurePace,
     pub(super) pending_frame: Option<Frame>,
     pub(super) pending_resize_prev: Option<((u32, u32), Instant)>,
     pub(super) shm_buffers: SurfaceBuffers,
     /// Logical size of the last frame shown, and the window and input rectangles inside
     /// it. Frames include the app's drop shadow around the window rectangle.
-    pub(super) frame_size: (u32, u32),
+    frame_size: (u32, u32),
     pub(super) geometry: FrameRect,
-    pub(super) input_bounds: Option<FrameRect>,
-    pub(super) opaque: Option<FrameRect>,
+    input_bounds: Option<FrameRect>,
+    opaque: Option<FrameRect>,
     /// The remote window this one is a dialog of, kept while the link can't be made yet
     /// (see [`ClientApp::dialog_link_target`]) so it is made once it can.
     pub(super) dialog_parent: Option<WindowId>,
@@ -70,6 +69,49 @@ pub(super) struct RemoteWindow {
 }
 
 impl RemoteWindow {
+    pub(super) fn new(
+        window: Window,
+        viewport: Option<WpViewport>,
+        fractional_scale: Option<WpFractionalScaleV1>,
+        (raw_scale, effective_scale): (f64, f64),
+        (title, app_id): (String, String),
+        (width, height): (u32, u32),
+    ) -> Self {
+        Self {
+            window,
+            viewport,
+            fractional_scale,
+            raw_scale,
+            effective_scale,
+            has_fractional_scale: false,
+            title,
+            app_id,
+            applied_icon: None,
+            has_pixel_icon: false,
+            configured: false,
+            width: width.max(64),
+            height: height.max(64),
+            maximized: false,
+            fullscreen: false,
+            activated: true,
+            tiled: false,
+            resizing: false,
+            pace: ConfigurePace::default(),
+            pending_frame: None,
+            pending_resize_prev: None,
+            shm_buffers: SurfaceBuffers::default(),
+            frame_size: (0, 0),
+            geometry: FrameRect::full(0, 0),
+            input_bounds: None,
+            opaque: None,
+            dialog_parent: None,
+            host_parent: None,
+            modal: false,
+            xdg_dialog: None,
+            stats_overlay: None,
+        }
+    }
+
     /// Tells the server the size, scale and state the window has here.
     pub(super) fn configured_message(&self, window_id: WindowId) -> ControlMessage {
         ControlMessage::WindowConfigured {
@@ -153,6 +195,21 @@ pub(super) struct RemotePopup {
     /// Input region last set on the popup's surface (`None`: the whole surface).
     pub(super) input_bounds: Option<FrameRect>,
     pub(super) opaque: Option<FrameRect>,
+}
+
+impl RemotePopup {
+    pub(super) fn new(popup: Popup, viewport: Option<WpViewport>) -> Self {
+        Self {
+            popup,
+            viewport,
+            configured: false,
+            pending_frame: None,
+            shm_buffers: SurfaceBuffers::default(),
+            next_token: 1,
+            input_bounds: None,
+            opaque: None,
+        }
+    }
 }
 
 impl Drop for RemotePopup {
