@@ -29,17 +29,6 @@ use super::ClientApp;
 
 pub(super) const SELECTION_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Read UTF-8 text from a selection pipe with a bounded `poll(2)` deadline, so a
-/// misbehaving owner cannot leak threads or RAM. `None` unless it sent everything: a file
-/// list cut mid-path could name a different file.
-fn read_selection_fd_complete(fd: OwnedFd) -> Option<String> {
-    let (buf, complete) = oriel_proto::read_selection_fd(fd, SELECTION_IO_TIMEOUT);
-    complete
-        .then(|| String::from_utf8(buf).ok())
-        .flatten()
-        .filter(|s| !s.is_empty())
-}
-
 /// Where to read the files of a local selection or drag from.
 pub(super) struct FileSource {
     uri_list: OwnedFd,
@@ -63,7 +52,7 @@ impl FileSource {
 
     /// Register the readable files for transfer in `slot` (blocking).
     pub(super) fn read(self, slot: OfferSlot) -> Option<(u64, Vec<oriel_proto::xfer::FileEntry>)> {
-        let paths = read_selection_fd_complete(self.uri_list)
+        let paths = oriel_proto::read_whole_selection_text(self.uri_list, SELECTION_IO_TIMEOUT)
             .and_then(|body| parse_file_uri_list(&body))?;
         crate::xfer::OWNER.offer(slot, &paths)
     }

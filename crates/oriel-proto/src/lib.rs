@@ -213,6 +213,17 @@ pub fn read_selection_fd(
     read_selection_fd_max(fd, timeout, MAX_SELECTION_BYTES)
 }
 
+/// The text of a selection pipe, or `None` unless its owner sent everything: a file list cut
+/// mid-path could name a different file.
+pub fn read_whole_selection_text(
+    fd: std::os::fd::OwnedFd,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let (buf, complete) = read_selection_fd(fd, timeout);
+    let text = String::from_utf8(buf).ok()?;
+    (complete && !text.is_empty()).then_some(text)
+}
+
 /// [`read_selection_fd`] with a limit of `max` bytes.
 pub fn read_selection_fd_max(
     fd: std::os::fd::OwnedFd,
