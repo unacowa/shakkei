@@ -574,6 +574,20 @@ fn a_client_that_stops_reading_is_not_a_slow_link() {
 }
 
 #[test]
+fn a_slow_link_keeps_its_quality_over_pauses() {
+    let mut sim = Sim::new(vec![(0.0, 20.0 * MBIT)], 40.0);
+    sim.scroll = Some((1.8, 1.7));
+    sim.refinements = 40;
+    let sent = sim.run(11.0);
+    show("slow, scrolled", &sent, 11.0);
+    let late = since(&sent, 3.0);
+    // A frame as good as on a fast link after each pause would take 77 ms to get through.
+    assert!(median_quality(&late) < 70);
+    assert!(longest_queue_ms(&late) < 50.0);
+    assert!(slowest_shown_ms(&late) < 100.0);
+}
+
+#[test]
 fn a_long_round_trip_keeps_the_frame_rate() {
     let mut sim = Sim::new(vec![(0.0, 200.0 * MBIT)], 100.0);
     let sent = sim.run(6.0);

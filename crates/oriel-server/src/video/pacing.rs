@@ -323,7 +323,11 @@ impl Pacer {
         } else {
             IDLE_QUALITY_RESET
         };
-        if idle_for >= idle_reset_delay
+        // Once the link's rate is known, it says what the next frame can be: raising the quality
+        // here would send one frame the link has to queue.
+        let rate_known = self.link_rate().frame_budget().is_some();
+        if !rate_known
+            && idle_for >= idle_reset_delay
             && self
                 .since_congestion(at.now)
                 .is_none_or(|t| t >= idle_reset_delay)
@@ -335,8 +339,10 @@ impl Pacer {
 
     /// The window got its exact pixels. `waited`: they had to wait for room on the network.
     pub(crate) fn refined(&mut self, now: Instant, max_quality: u8, waited: bool) {
-        self.quality
-            .refined(max_quality, !waited && self.congestion_cooled(now));
+        if self.link_rate().frame_budget().is_none() {
+            self.quality
+                .refined(max_quality, !waited && self.congestion_cooled(now));
+        }
     }
 
     /// A frame is about to be written. Returns how large a frame the link carries in a frame's
