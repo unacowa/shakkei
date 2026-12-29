@@ -24,7 +24,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,12 @@ const SECRETS_BUS_NAME: &str = "org.freedesktop.secrets";
 const SECRETS_OBJECT_PATH: &str = "/org/freedesktop/secrets";
 const SECRETS_SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
 
+/// KWallet's older interface, still what KDE-aware apps ask for. Since Plasma 6.13 it is a process
+/// of its own, `kwalletd6`, in front of `ksecretd`. The user bus cannot start it by itself without
+/// a desktop: it is a GUI program too, and exits when it has no display.
+const KWALLET_BUS_NAME: &str = "org.kde.kwalletd6";
+const KSECRETD_BUS_NAME: &str = "org.kde.ksecretd";
+
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -49,7 +55,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 static UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Current state pushed to connected clients via [`oriel_proto::ControlMessage::SecretsStatus`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WalletSnapshot {
     pub state: SecretsServiceState,
     pub error: Option<String>,
@@ -67,6 +73,8 @@ pub struct WalletConfig {
     pub wayland_socket: PathBuf,
     /// Secrets daemon executable to launch (`ksecretd`, or `kwalletd6` fallback).
     pub daemon_bin: Option<PathBuf>,
+    /// `kwalletd6`, run next to `ksecretd` (see [`KWALLET_BUS_NAME`]).
+    pub kwallet_bin: Option<PathBuf>,
     /// Extra arguments passed to `daemon_bin` (empty in production; used by tests).
     pub daemon_args: Vec<String>,
     /// Prefer launching via `systemd-run --user` so `ksecretd`'s `SessionCloseWatcher` stays
@@ -82,6 +90,7 @@ impl WalletConfig {
             host_runtime_dir: host_runtime_dir.to_path_buf(),
             wayland_socket,
             daemon_bin: find_wallet_daemon(),
+            kwallet_bin: find_in_path("kwalletd6"),
             daemon_args: Vec::new(),
             use_systemd_run: true,
         }
@@ -146,6 +155,8 @@ struct HostedWallet {
 #[derive(Default)]
 struct Inner {
     hosted: Option<HostedWallet>,
+    /// `kwalletd6`, if Oriel started it.
+    kwallet: Option<HostedProcess>,
     /// True while [`WalletManager::start`] is actively launching and awaiting ownership.
     starting: bool,
 }
@@ -157,6 +168,9 @@ pub struct WalletManager {
     op_lock: Mutex<()>,
     inner: Mutex<Inner>,
     status_tx: watch::Sender<WalletSnapshot>,
+    /// See [`WalletManager::keep_running`].
+    keep: AtomicBool,
+    unlock_lock: Mutex<()>,
 }
 
 impl WalletManager {
@@ -172,6 +186,8 @@ impl WalletManager {
             op_lock: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
             status_tx,
+            keep: AtomicBool::new(false),
+            unlock_lock: Mutex::new(()),
         });
         if mgr.config.user_bus_address.is_some() {
             let watcher = Arc::clone(&mgr);
@@ -197,12 +213,15 @@ impl WalletManager {
                 host_runtime_dir: PathBuf::new(),
                 wayland_socket: PathBuf::new(),
                 daemon_bin: None,
+                kwallet_bin: None,
                 daemon_args: Vec::new(),
                 use_systemd_run: false,
             },
             op_lock: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
             status_tx,
+            keep: AtomicBool::new(false),
+            unlock_lock: Mutex::new(()),
         })
     }
 
@@ -280,7 +299,7 @@ impl WalletManager {
 
         // Initial probe after subscribing so we never miss a transition.
         let initial_owner = get_name_owner(&dbus, SECRETS_BUS_NAME).await;
-        self.handle_owner_change(initial_owner.as_deref()).await;
+        self.owner_changed(initial_owner.as_deref()).await;
 
         while let Some(signal) = stream.next().await {
             let Ok(args) = signal.args() else {
@@ -290,7 +309,21 @@ impl WalletManager {
                 continue;
             }
             let new_owner = args.new_owner().as_ref().map(|u| u.as_str());
-            self.handle_owner_change(new_owner).await;
+            self.owner_changed(new_owner).await;
+        }
+    }
+
+    async fn owner_changed(self: &Arc<Self>, new_owner: Option<&str>) {
+        let was_external = self.snapshot().state == SecretsServiceState::RunningExternal;
+        self.handle_owner_change(new_owner).await;
+        // A desktop session that ended took its daemon along; this session goes on. A hosted
+        // daemon that exits is not restarted here, so one that keeps failing cannot loop.
+        if was_external
+            && self.snapshot().state == SecretsServiceState::Stopped
+            && self.keep.load(Ordering::Relaxed)
+        {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move { mgr.start().await });
         }
     }
 
@@ -328,10 +361,121 @@ impl WalletManager {
         }
     }
 
+    /// [`start`](Self::start) one now, and again if a desktop session's daemon goes away. For
+    /// sessions whose apps must never run without the user's secrets.
+    ///
+    /// Also unlocks it, waiting for the user to answer its prompt, as a desktop login unlocks its
+    /// own before any app runs: an app whose own request is dismissed goes on without its
+    /// secrets. One that another desktop session runs is left to that session.
+    pub async fn keep_running(&self) -> WalletSnapshot {
+        self.keep.store(true, Ordering::Relaxed);
+        self.start().await;
+        let mut status = self.snapshot();
+        let ours = match status.state {
+            SecretsServiceState::RunningHosted => true,
+            // There is no other session next to a login session: D-Bus started it for this one.
+            SecretsServiceState::RunningExternal => crate::session::is_login_session(),
+            _ => false,
+        };
+        if ours && status.error.is_none() {
+            // One prompt at a time; later callers find it unlocked.
+            let _unlock = self.unlock_lock.lock().await;
+            status.error = self.unlock_default_collection().await.err();
+        }
+        status
+    }
+
+    async fn unlock_default_collection(&self) -> Result<(), String> {
+        let addr = self.config.user_bus_address.as_deref().unwrap_or_default();
+        let conn = connect_bus(addr).await.map_err(|e| e.to_string())?;
+        let path: OwnedObjectPath = secrets_call(&conn, "ReadAlias", &"default").await?;
+        if path.as_str() == "/" {
+            return Ok(()); // no collection yet, so nothing to lose
+        }
+        let (_, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
+            secrets_call(&conn, "Unlock", &vec![path]).await?;
+        if prompt.as_str() == "/" {
+            return Ok(());
+        }
+        let prompt = zbus::Proxy::new(
+            &conn,
+            SECRETS_BUS_NAME,
+            prompt,
+            "org.freedesktop.Secret.Prompt",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut completed = prompt
+            .receive_signal("Completed")
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut owner = prompt
+            .receive_owner_changed()
+            .await
+            .map_err(|e| e.to_string())?;
+        prompt
+            .call_method("Prompt", &"")
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::select! {
+            Some(signal) = completed.next() => {
+                let (dismissed, _): (bool, OwnedValue) =
+                    signal.body().deserialize().map_err(|e| e.to_string())?;
+                if dismissed {
+                    Err("the password store was left locked".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Some(None) = owner.next() => {
+                Err("the password store exited".into())
+            }
+            else => Err("the user bus went away".into()),
+        }
+    }
+
     /// Start the hosted secrets daemon on the host user bus if none is currently running.
     pub async fn start(&self) {
         let _op = self.op_lock.lock().await;
+        self.start_secrets().await;
+        if let Err(err) = self.start_kwallet().await {
+            warn!(error = %err, "failed to start KWallet's older interface");
+            self.publish(self.snapshot().state, Some(err));
+        }
+    }
 
+    /// Start `kwalletd6` where `ksecretd` runs without it.
+    async fn start_kwallet(&self) -> Result<(), String> {
+        let (Some(addr), Some(bin)) = (
+            self.config.user_bus_address.as_deref(),
+            self.config.kwallet_bin.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let conn = connect_bus(addr).await.map_err(|e| e.to_string())?;
+        let dbus = DBusProxy::new(&conn).await.map_err(|e| e.to_string())?;
+        if get_name_owner(&dbus, KSECRETD_BUS_NAME).await.is_none()
+            || get_name_owner(&dbus, KWALLET_BUS_NAME).await.is_some()
+        {
+            return Ok(());
+        }
+        let mut process = self.spawn_daemon(addr, bin).await?;
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        while get_name_owner(&dbus, KWALLET_BUS_NAME).await.is_none() {
+            if tokio::time::Instant::now() >= deadline {
+                stop_process(&mut process, &self.config.host_runtime_dir, Some(addr)).await;
+                return Err(format!(
+                    "{} did not claim {KWALLET_BUS_NAME}",
+                    bin.display()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.inner.lock().await.kwallet = Some(process);
+        Ok(())
+    }
+
+    async fn start_secrets(&self) {
         let Some(addr) = self.config.user_bus_address.as_deref() else {
             self.publish(
                 SecretsServiceState::Unavailable {
@@ -574,10 +718,18 @@ impl WalletManager {
     async fn stop_inner(&self, is_shutdown: bool) {
         let _op = self.op_lock.lock().await;
 
-        let hosted = {
+        let (hosted, kwallet) = {
             let mut inner = self.inner.lock().await;
-            inner.hosted.take()
+            (inner.hosted.take(), inner.kwallet.take())
         };
+        if let Some(mut kwallet) = kwallet {
+            stop_process(
+                &mut kwallet,
+                &self.config.host_runtime_dir,
+                self.config.user_bus_address.as_deref(),
+            )
+            .await;
+        }
         let Some(mut hosted) = hosted else {
             return;
         };
@@ -670,6 +822,24 @@ async fn get_name_owner(dbus: &DBusProxy<'_>, name: &str) -> Option<String> {
         .ok()
         .map(|u| u.to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Call `method` of `org.freedesktop.Secret.Service`.
+async fn secrets_call<B, R>(conn: &Connection, method: &str, body: &B) -> Result<R, String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: serde::de::DeserializeOwned + zbus::zvariant::Type,
+{
+    conn.call_method(
+        Some(SECRETS_BUS_NAME),
+        SECRETS_OBJECT_PATH,
+        Some(SECRETS_SERVICE_IFACE),
+        method,
+        body,
+    )
+    .await
+    .and_then(|reply| reply.body().deserialize())
+    .map_err(|e| format!("{method} failed: {e}"))
 }
 
 /// Call `org.freedesktop.Secret.Service.Lock` on every collection so `ksecretd` flushes
@@ -1024,6 +1194,7 @@ log("EXITED")
             host_runtime_dir: PathBuf::from("/nonexistent"),
             wayland_socket: PathBuf::from("/nonexistent/wayland-1"),
             daemon_bin: None,
+            kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
         });
@@ -1055,6 +1226,7 @@ log("EXITED")
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: dir.path().join("wayland-1"),
             daemon_bin: Some(PathBuf::from("/bin/false")),
+            kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
         });
@@ -1070,6 +1242,43 @@ log("EXITED")
         // Dropping the external owner transitions to `Stopped`.
         drop(ext_conn);
         wait_for_state(&mut rx, SecretsServiceState::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn kept_wallet_is_hosted_when_the_external_one_goes_away() {
+        let Some(bus) = TestBus::start() else {
+            return;
+        };
+        let dir = TestDir::new("keep");
+        let Some(script) = write_fake_secrets_script(dir.path(), &dir.path().join("log")) else {
+            return;
+        };
+        let ext_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name(SECRETS_BUS_NAME)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mgr = WalletManager::start_manager(WalletConfig {
+            user_bus_address: Some(bus.address.clone()),
+            host_runtime_dir: dir.path().to_path_buf(),
+            wayland_socket: dir.path().join("wayland-1"),
+            daemon_bin: Some(script),
+            kwallet_bin: None,
+            daemon_args: Vec::new(),
+            use_systemd_run: false,
+        });
+        let mut rx = mgr.subscribe();
+        assert_eq!(
+            mgr.keep_running().await.state,
+            SecretsServiceState::RunningExternal
+        );
+        wait_for_state(&mut rx, SecretsServiceState::RunningExternal).await;
+
+        drop(ext_conn);
+        wait_for_state(&mut rx, SecretsServiceState::RunningHosted).await;
+        mgr.shutdown().await;
     }
 
     #[tokio::test]
@@ -1089,6 +1298,7 @@ log("EXITED")
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: wayland_sock.clone(),
             daemon_bin: Some(script),
+            kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
         });
@@ -1135,6 +1345,7 @@ log("EXITED")
             host_runtime_dir: dir.path().to_path_buf(),
             wayland_socket: dir.path().join("wayland-1"),
             daemon_bin: Some(script),
+            kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
         });

@@ -9,6 +9,7 @@ mod gpu_buffers;
 pub mod hosts;
 pub mod icon;
 pub mod launcher;
+pub mod link;
 pub mod media;
 pub mod notify;
 pub mod pty;
@@ -21,6 +22,7 @@ mod shm_buffers;
 pub mod stats;
 #[cfg(feature = "gtk4")]
 pub mod symbolic_icon;
+pub mod text_input;
 pub mod traffic;
 pub mod window;
 pub mod xfer;

@@ -42,7 +42,8 @@ fn shared_mic_ringbuf() -> &'static Arc<Mutex<VecDeque<u8>>> {
 }
 
 struct IsolatedPwEnv {
-    runtime_dir: PathBuf,
+    /// `None` when the devices are in the user's own PipeWire.
+    runtime_dir: Option<PathBuf>,
     devices_quit_tx: Mutex<Option<pw::channel::Sender<()>>>,
     daemons: Mutex<Vec<Child>>,
 }
@@ -74,11 +75,12 @@ pub fn isolated_pw_runtime_dir() -> Option<&'static Path> {
     ISOLATED_PW
         .get()
         .and_then(|res| res.as_ref().ok())
-        .map(|env| env.runtime_dir.as_path())
+        .and_then(|env| env.runtime_dir.as_deref())
 }
 
 /// Ensures the isolated private PipeWire + WirePlumber + pipewire-pulse stack is running
-/// inside the current isolated session `XDG_RUNTIME_DIR`.
+/// inside the current isolated session `XDG_RUNTIME_DIR`. A login session uses the user's own
+/// stack, where Oriel's devices are next to the hardware's (as gnome-remote-desktop's are).
 pub fn ensure_virtual_audio_devices() -> Result<()> {
     let res = ISOLATED_PW.get_or_init(init_isolated_pipewire);
     match res {
@@ -138,6 +140,13 @@ fn spawn_audio_daemon(
 }
 
 fn init_isolated_pipewire() -> std::result::Result<IsolatedPwEnv, String> {
+    if crate::session::is_login_session() {
+        return Ok(IsolatedPwEnv {
+            runtime_dir: None,
+            devices_quit_tx: Mutex::new(Some(start_virtual_devices()?)),
+            daemons: Mutex::new(Vec::new()),
+        });
+    }
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| "XDG_RUNTIME_DIR is not set for isolated PipeWire session".to_string())?;
@@ -193,42 +202,16 @@ fn init_isolated_pipewire() -> std::result::Result<IsolatedPwEnv, String> {
     //    they are immediately selected as default devices (and never replaced
     //    by WirePlumber's fallback `auto_null` sink or torn down across client
     //    reconnects).
-    let (dev_quit_tx, dev_quit_rx) = pw::channel::channel();
-    let (dev_ready_tx, dev_ready_rx) =
-        std::sync::mpsc::channel::<std::result::Result<(), String>>();
-    if let Err(err) = std::thread::Builder::new()
-        .name("pw-server-devices".to_string())
-        .spawn(move || {
-            if let Err(err) = run_virtual_devices_loop(dev_quit_rx, &dev_ready_tx) {
-                tracing::warn!(error = %err, "server PipeWire virtual devices loop exited");
-            }
-        })
-    {
-        for child in &mut daemons {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        return Err(format!("failed to spawn pw-server-devices thread: {err}"));
-    }
-    match dev_ready_rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
+    let dev_quit_tx = match start_virtual_devices() {
+        Ok(quit_tx) => quit_tx,
+        Err(err) => {
             for child in &mut daemons {
                 let _ = child.kill();
                 let _ = child.wait();
             }
             return Err(err);
         }
-        Err(err) => {
-            for child in &mut daemons {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(format!(
-                "pw-server-devices thread exited before initializing: {err}"
-            ));
-        }
-    }
+    };
 
     // 3. Start virtual-only WirePlumber and pipewire-pulse.
     match spawn_audio_daemon(
@@ -285,10 +268,28 @@ fn init_isolated_pipewire() -> std::result::Result<IsolatedPwEnv, String> {
     );
 
     Ok(IsolatedPwEnv {
-        runtime_dir,
+        runtime_dir: Some(runtime_dir),
         devices_quit_tx: Mutex::new(Some(dev_quit_tx)),
         daemons: Mutex::new(daemons),
     })
+}
+
+/// Register the virtual sink and source on a thread of their own, until the sender is used.
+fn start_virtual_devices() -> std::result::Result<pw::channel::Sender<()>, String> {
+    let (quit_tx, quit_rx) = pw::channel::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    std::thread::Builder::new()
+        .name("pw-server-devices".to_string())
+        .spawn(move || {
+            if let Err(err) = run_virtual_devices_loop(quit_rx, &ready_tx) {
+                tracing::warn!(error = %err, "server PipeWire virtual devices loop exited");
+            }
+        })
+        .map_err(|err| format!("failed to spawn pw-server-devices thread: {err}"))?;
+    ready_rx
+        .recv()
+        .map_err(|err| format!("pw-server-devices thread exited before initializing: {err}"))??;
+    Ok(quit_tx)
 }
 
 fn run_virtual_devices_loop(

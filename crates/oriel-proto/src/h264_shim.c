@@ -19,7 +19,7 @@ struct oriel_h264_enc {
     int64_t pts;
 };
 
-struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads) {
+struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads, int compact) {
     struct oriel_h264_enc *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     x264_param_t *p = &e->param;
@@ -33,10 +33,18 @@ struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads) {
     p->i_slice_count = threads;
     p->i_keyint_max = X264_KEYINT_MAX_INFINITE;
     p->i_scenecut_threshold = 0;
-    // Each picture brings its own quantizer. Rate control would blur the most changed ones.
+    // Each picture brings its own quantizer. Rate control would blur the most changed ones, and
+    // costs time. x264 clamps those quantizers to the ones it derives here for I, P and B
+    // pictures: the largest ratios it takes spread them 20 steps to either side, from 15 to 51.
     p->rc.i_rc_method = X264_RC_CQP;
-    p->rc.i_qp_constant = 22; // unset is an error, and 0 would mean lossless
-    p->rc.f_ip_factor = 1.0f;
+    p->rc.i_qp_constant = 35;
+    p->rc.f_ip_factor = 10.0f;
+    p->rc.f_pb_factor = 10.0f;
+    // Text and edges need small blocks: these make a picture up to a third smaller, in about the
+    // same time.
+    p->analyse.inter = X264_ANALYSE_I4x4 | X264_ANALYSE_I8x8;
+    // Packs tighter, but its time grows with the size of the picture on both sides.
+    p->b_cabac = compact;
     p->vui.b_fullrange = 1;
     p->vui.i_colmatrix = 1;
     p->b_repeat_headers = 1;

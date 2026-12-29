@@ -20,6 +20,8 @@ use anyhow::{Context, Result};
 use calloop::channel::{self, Channel, Sender as CalloopSender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
+use oriel_proto::config;
+use oriel_proto::text_input::{TextField, TextInputEdit};
 use oriel_proto::{
     FrameRect, LaunchState, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM,
     MAX_TABLETS, MAX_TABLET_TOOLS, SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE,
@@ -46,6 +48,7 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
     Mode as KdeDecorationMode, OrgKdeKwinServerDecoration,
@@ -120,6 +123,7 @@ use smithay::input::tablet::tool::{
 };
 use smithay::input::tablet::{Tablet, TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
 use smithay::wayland::tablet_manager::TabletManagerState;
+use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -140,6 +144,7 @@ use crate::gpu::{
     Readback,
 };
 use crate::shm_frames::{ShmFrames, ShmSource};
+use crate::text_input::{TextInputData, TextInputHandler, TextInputs};
 use calloop::timer::{TimeoutAction, Timer};
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::sync::Fence as _;
@@ -212,6 +217,11 @@ pub enum CompositorEvent {
     SetDecorationMode {
         window_id: WindowId,
         server_side: bool,
+    },
+    /// See [`oriel_proto::ControlMessage::TextField`].
+    TextField {
+        window_id: WindowId,
+        field: Option<TextField>,
     },
     WindowConfigured {
         window_id: WindowId,
@@ -348,6 +358,10 @@ pub enum CompositorCommand {
     SetServerDownscale {
         enabled: bool,
     },
+    /// See [`oriel_proto::ControlMessage::UserIdle`].
+    SetUserIdle {
+        idle: bool,
+    },
     CloseWindow {
         window_id: WindowId,
     },
@@ -409,6 +423,11 @@ pub enum CompositorCommand {
     KeyboardLeave {
         window_id: WindowId,
     },
+    /// See [`oriel_proto::ControlMessage::TextInputEdit`].
+    TextInputEdit {
+        field_id: u32,
+        edit: TextInputEdit,
+    },
     /// The client's clipboard changed; types not held locally are fetched with `fetch`.
     SetClipboard {
         clip: ReceivedClipboard,
@@ -455,6 +474,10 @@ pub enum CompositorCommand {
         launch_id: u64,
         force: bool,
     },
+    /// Reply with the open windows, for `oriel-server windows`.
+    ListWindows {
+        reply: tokio::sync::oneshot::Sender<Vec<WindowInfo>>,
+    },
     AppExited {
         launch_id: u64,
         code: i32,
@@ -488,6 +511,25 @@ pub enum CompositorCommand {
     NotificationActionDelivered {
         session_token: String,
     },
+}
+
+impl CompositorCommand {
+    /// Whether the user caused this command with an input device, so they are not idle.
+    fn is_user_input(&self) -> bool {
+        matches!(
+            self,
+            Self::PointerMotion { .. }
+                | Self::PointerButton { .. }
+                | Self::PointerAxis { .. }
+                | Self::TabletToolFrame(_)
+                | Self::KeyEvent { .. }
+                | Self::KeyRepeat { .. }
+                | Self::TextInputEdit { .. }
+                | Self::DragStart { .. }
+                | Self::DragMotion { .. }
+                | Self::DragDrop
+        )
+    }
 }
 
 /// How long after a notification click its app may activate a window.
@@ -629,6 +671,33 @@ impl PartialEq for CachedFrame {
 }
 impl Eq for CachedFrame {}
 
+/// The title and app ID a toplevel has now, empty if it set none.
+fn toplevel_names(surface: &WlSurface) -> (String, String) {
+    with_states(surface, |states| {
+        let data = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|d| d.lock().ok());
+        data.map(|d| {
+            (
+                d.title.clone().unwrap_or_default(),
+                d.app_id.clone().unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default()
+    })
+}
+
+/// An open window, as `oriel-server windows` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub title: String,
+    pub app_id: String,
+    /// The app's process, if known. A service manager can tell from it which app this is.
+    pub pid: Option<i32>,
+}
+
 struct TrackedWindow {
     window_id: WindowId,
     window: Window,
@@ -734,14 +803,22 @@ impl KeyboardTarget<AppState> for KeyboardFocusTarget {
         serial: Serial,
     ) {
         match self {
-            Self::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Self::Wayland(s) => {
+                KeyboardTarget::enter(s, seat, data, keys, serial);
+                data.text_inputs.set_focus(Some(s));
+                data.text_field_changed();
+            }
             Self::X11(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
         }
     }
 
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial) {
         match self {
-            Self::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Self::Wayland(s) => {
+                data.text_inputs.set_focus(None);
+                data.text_field_changed();
+                KeyboardTarget::leave(s, seat, data, serial);
+            }
             Self::X11(s) => KeyboardTarget::leave(s, seat, data, serial),
         }
     }
@@ -1185,7 +1262,12 @@ struct AppState {
     fractional_scale_manager_state: FractionalScaleManagerState,
     viewporter_state: ViewporterState,
     _presentation_state: PresentationState,
+    text_inputs: TextInputs,
+    /// The text field the client was last told of, and its window.
+    sent_text_field: Option<(WindowId, TextField)>,
     _pointer_constraints_state: PointerConstraintsState,
+    /// Absent if apps are not to know when the user is away.
+    idle_notifier_state: Option<IdleNotifierState<Self>>,
     output_manager_state: OutputManagerState,
     xwayland_shell_state: XWaylandShellState,
     xdg_activation_state: XdgActivationState,
@@ -2605,6 +2687,11 @@ impl AppState {
     fn handle_command(&mut self, cmd: CompositorCommand) {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.start_time.elapsed().as_millis() as u32;
+        if cmd.is_user_input() {
+            if let Some(idle) = &mut self.idle_notifier_state {
+                idle.notify_activity(&self.seat);
+            }
+        }
         match cmd {
             CompositorCommand::ConfigureWindow {
                 window_id,
@@ -2642,6 +2729,13 @@ impl AppState {
                     );
                     self.display_scale = scale;
                     self.update_output_and_xwayland_scale();
+                }
+            }
+            // Nobody counts as idle while the user is active on the client's computer; the
+            // idle time then starts over from the moment they stopped.
+            CompositorCommand::SetUserIdle { idle } => {
+                if let Some(state) = &mut self.idle_notifier_state {
+                    state.set_is_inhibited(!idle && config::get().presence.follows_client());
                 }
             }
             CompositorCommand::SetServerDownscale { enabled } => {
@@ -2869,6 +2963,10 @@ impl AppState {
                     let target = self.keyboard_focus_target_for_window(window_id);
                     sync_keyboard_enter(self, &keyboard, target, &pressed_keys, serial, time_ms);
                 }
+                // The client forgot the field, or never knew it, and the focus may not have
+                // moved here.
+                self.sent_text_field = None;
+                self.text_field_changed();
             }
             CompositorCommand::KeyboardLeave { window_id } => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
@@ -2882,6 +2980,9 @@ impl AppState {
                         clear_keyboard_focus_and_keys(self, &keyboard, serial, time_ms);
                     }
                 }
+            }
+            CompositorCommand::TextInputEdit { field_id, edit } => {
+                self.text_inputs.edit(field_id, edit);
             }
             CompositorCommand::SetClipboard { clip, fetch } => {
                 self.set_host_clipboard(HostClipboard { clip, fetch });
@@ -2931,6 +3032,9 @@ impl AppState {
                 name,
                 exec,
             } => self.launch_app(launch_id, name, exec),
+            CompositorCommand::ListWindows { reply } => {
+                let _ = reply.send(self.list_windows());
+            }
             CompositorCommand::TerminateApp { launch_id, force } => {
                 if launch_id >= WINDOW_LAUNCH_ID_BASE {
                     let wid = launch_id & !WINDOW_LAUNCH_ID_BASE;
@@ -2977,6 +3081,9 @@ impl AppState {
                 self.schedule_click_fallback(session_token);
             }
             CompositorCommand::ReleaseInput => {
+                if let Some(state) = &mut self.idle_notifier_state {
+                    state.set_is_inhibited(false);
+                }
                 self.release_all_tablets_and_tools(serial, time_ms);
                 if let Some(pointer) = self.seat.get_pointer() {
                     let held: Vec<u32> = self.pressed_buttons.drain().collect();
@@ -3002,7 +3109,7 @@ impl AppState {
 
     /// Events that re-create and paint a single announced toplevel window (Wayland or
     /// X11) and any open popups attached to it, used when a client reattaches a detached
-    /// window.
+    /// window. Of a popup, only its frame.
     fn window_snapshot_events(&self, window_id: WindowId) -> Vec<CompositorEvent> {
         let mut events = Vec::new();
         if let Some(tracked) = self.windows.get(&window_id) {
@@ -3125,6 +3232,29 @@ impl AppState {
                     }
                 }
             }
+        }
+        if events.is_empty() {
+            let popup = self.popup_windows.get(&window_id);
+            let x11_popup = self.x11_popups.get(&window_id);
+            let frame = popup
+                .filter(|p| p.announced)
+                .and_then(|p| p.latest_bgra.as_ref())
+                .or_else(|| {
+                    x11_popup
+                        .filter(|p| p.announced)
+                        .and_then(|p| p.latest_bgra.as_ref())
+                });
+            events.extend(frame.map(|frame| CompositorEvent::PopupFrame {
+                window_id,
+                width: frame.width,
+                height: frame.height,
+                logical_width: frame.logical_width,
+                logical_height: frame.logical_height,
+                geometry: frame.geometry,
+                input_bounds: frame.input_bounds,
+                opaque: frame.opaque,
+                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
+            }));
         }
         events
     }
@@ -3290,6 +3420,7 @@ impl AppState {
         // After every window is announced, so each parent already exists on the client.
         // Plain windows too: a resyncing client may have missed the message that unlinked
         // one.
+        // A client that kept its windows also takes the first of these as the end of the list.
         let dialogs = self
             .windows
             .values()
@@ -3541,6 +3672,27 @@ impl AppState {
         FramePixels::Cpu(buf)
     }
 
+    /// Tell the client the new title or app ID of a window it already shows. Neither comes with
+    /// a frame: an app may change them while its contents stay the same.
+    fn sync_toplevel_names(&mut self, surface: &ToplevelSurface) {
+        let Some(&window_id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+            return;
+        };
+        let Some(tracked) = self.windows.get_mut(&window_id).filter(|w| w.announced) else {
+            return;
+        };
+        let (title, app_id) = toplevel_names(surface.wl_surface());
+        tracked.last_title.clone_from(&title);
+        tracked.last_app_id.clone_from(&app_id);
+        let _ = self.event_tx.send(CompositorEvent::WindowCreated {
+            window_id,
+            title,
+            app_id,
+            width: tracked.last_width,
+            height: tracked.last_height,
+        });
+    }
+
     fn recomposite_window(&mut self, window_id: WindowId, root_surface: &WlSurface) {
         let root_id = root_surface.id();
         let Some((surf_w, surf_h, _)) = self.surface_buffers.get(&root_id) else {
@@ -3551,20 +3703,6 @@ impl AppState {
         let (root_log_w, root_log_h) = surface_logical_size(root_surface, surf_w, surf_h);
         let root_sx = surf_w as f64 / root_log_w as f64;
         let root_sy = surf_h as f64 / root_log_h as f64;
-
-        let (title, app_id) = with_states(root_surface, |states| {
-            let guard = states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|d| d.lock().ok());
-            match guard {
-                Some(data) => (
-                    data.title.clone().unwrap_or_default(),
-                    data.app_id.clone().unwrap_or_default(),
-                ),
-                None => (String::new(), String::new()),
-            }
-        });
 
         let xdg_geo = with_states(root_surface, |states| {
             states
@@ -3741,7 +3879,7 @@ impl AppState {
         if damage.is_empty() && announced && metadata_unchanged {
             if !has_subsurfaces && downscale_to.is_none() {
                 // Drop the old buffer for the identical new one, so it can be reused.
-                let pixels = self.surface_buffers.get(&root_id).unwrap().2.clone();
+                let pixels = self.surface_buffers[&root_id].2.clone();
                 if let Some(frame) = self
                     .windows
                     .get_mut(&window_id)
@@ -3755,7 +3893,7 @@ impl AppState {
 
         let composite: FramePixels = if !has_subsurfaces {
             // Zero-copy fast path for single-surface windows (both VRAM Dmabuf and SHM).
-            self.surface_buffers.get(&root_id).unwrap().2.clone()
+            self.surface_buffers[&root_id].2.clone()
         } else {
             let layers: Vec<CompositeLayer> = layers.into_iter().map(|(_, layer)| layer).collect();
             let started = std::time::Instant::now();
@@ -3837,6 +3975,7 @@ impl AppState {
             tracked.announced = true;
             tracked.last_width = win_log_w;
             tracked.last_height = win_log_h;
+            let (title, app_id) = toplevel_names(root_surface);
             tracked.last_title = title.clone();
             tracked.last_app_id = app_id.clone();
             let _ = self.event_tx.send(CompositorEvent::WindowCreated {
@@ -4833,6 +4972,12 @@ impl AppState {
 fn shm_source<T>(buffer: &WlBuffer, f: impl FnOnce(&ShmSource) -> T) -> Option<T> {
     with_buffer_contents(buffer, |ptr, len, spec| {
         f(&ShmSource {
+            // SAFETY: smithay keeps the `len` bytes at `ptr` mapped while this closure runs, and
+            // handles the SIGBUS if the app truncates them. The app may write to them meanwhile,
+            // which Rust does not allow for a slice, strictly speaking. Any byte is a valid `u8`,
+            // so what can happen in practice is a torn frame, which the app's next commit
+            // replaces, and `f` only compares and copies the pixels. `read_shm_buffer` does the
+            // same. Copying through the raw pointer first would be sound, at the cost of a copy.
             bytes: unsafe { std::slice::from_raw_parts(ptr, len) },
             offset: spec.offset.max(0) as usize,
             stride: spec.stride.max(0) as usize,
@@ -4937,6 +5082,38 @@ impl BufferHandler for AppState {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
 }
 
+impl TextInputHandler for AppState {
+    fn text_inputs(&mut self) -> &mut TextInputs {
+        &mut self.text_inputs
+    }
+
+    fn text_field_changed(&mut self) {
+        let field = self.text_inputs.field().and_then(|(surface, field)| {
+            let &window_id = self.surface_to_window.get(&surface.id())?;
+            Some((window_id, field))
+        });
+        if field
+            == self
+                .sent_text_field
+                .as_ref()
+                .map(|(id, field)| (*id, field))
+        {
+            return;
+        }
+        let field = field.map(|(window_id, field)| (window_id, field.clone()));
+        let left = self.sent_text_field.take();
+        let (window_id, field) = match (&field, left) {
+            (Some((window_id, field)), _) => (*window_id, Some(field.clone())),
+            (None, Some((window_id, _))) => (window_id, None),
+            (None, None) => return,
+        };
+        self.sent_text_field = field.clone().map(|field| (window_id, field));
+        let _ = self
+            .event_tx
+            .send(CompositorEvent::TextField { window_id, field });
+    }
+}
+
 impl DrmSyncobjHandler for AppState {
     fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
         self.syncobj_state.as_mut()
@@ -5024,6 +5201,14 @@ impl XdgShellHandler for AppState {
         if let Some(&window_id) = self.surface_to_window.get(&surface.wl_surface().id()) {
             self.sync_dialog_of(window_id);
         }
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_toplevel_names(&surface);
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_toplevel_names(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -6902,6 +7087,15 @@ impl TabletSeatHandler for AppState {
 /// the user's own desktop. The global is offered because toolkits may use it without checking.
 /// `zwp_relative_pointer_manager_v1` is not, as relative motion is of use only with a real lock.
 impl PointerConstraintsHandler for AppState {}
+/// Tells apps how long the user has been away (ext-idle-notify-v1), e.g. for a chat app's
+/// presence. With no client connected no input arrives, so the user counts as away.
+impl IdleNotifierHandler for AppState {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        self.idle_notifier_state
+            .as_mut()
+            .expect("only its own global calls this")
+    }
+}
 
 impl AppState {
     fn handle_tablet_added(
@@ -7688,12 +7882,37 @@ impl AppState {
             (w.window_id, pid)
         });
         let x11 = self.x11_windows.values().filter(|w| w.announced).map(|w| {
-            (
-                w.window_id,
-                w.surface.pid().and_then(|p| i32::try_from(p).ok()),
-            )
+            // Not every X11 app sets `_NET_WM_PID`; the X server knows its clients' processes.
+            let pid = w.surface.pid().or_else(|| w.surface.get_client_pid().ok());
+            let pid = pid.and_then(|p| i32::try_from(p).ok());
+            (w.window_id, pid.filter(|&p| p > 0))
         });
         wayland.chain(x11).collect()
+    }
+
+    /// The announced toplevels that are not dialogs of another window, oldest first.
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        let mut windows: Vec<WindowInfo> = self
+            .window_pids()
+            .into_iter()
+            .filter_map(|(id, pid)| {
+                let (title, app_id, dialog_of) = match self.windows.get(&id) {
+                    Some(w) => (&w.last_title, &w.last_app_id, w.dialog_of),
+                    None => {
+                        let w = self.x11_windows.get(&id)?;
+                        (&w.last_title, &w.last_app_id, w.dialog_of)
+                    }
+                };
+                dialog_of.parent_id.is_none().then(|| WindowInfo {
+                    id,
+                    title: title.clone(),
+                    app_id: app_id.clone(),
+                    pid,
+                })
+            })
+            .collect();
+        windows.sort_unstable_by_key(|w| w.id);
+        windows
     }
 
     /// The most recently focused (else newest) window of process `pid`, or failing that, of
@@ -7806,6 +8025,9 @@ impl XdgActivationHandler for AppState {
 }
 
 delegate_dispatch2!(AppState);
+
+/// Sends commands to the compositor thread.
+pub type CommandSender = CalloopSender<CompositorCommand>;
 
 /// Resolves once the compositor thread has stopped, however it stopped: returning (on an
 /// error) or panicking, or failing to start.
@@ -8005,7 +8227,10 @@ fn run_compositor_loop(
     let fractional_scale_manager_state = FractionalScaleManagerState::new::<AppState>(&dh);
     let viewporter_state = ViewporterState::new::<AppState>(&dh);
     let presentation_state = PresentationState::new::<AppState>(&dh, libc::CLOCK_MONOTONIC as u32);
+    dh.create_global::<AppState, ZwpTextInputManagerV3, _>(1, TextInputData);
     let pointer_constraints_state = PointerConstraintsState::new::<AppState>(&dh);
+    let tells_apps = config::get().presence.tells_apps();
+    let idle_notifier_state = tells_apps.then(|| IdleNotifierState::new(&dh, loop_handle.clone()));
     let output_manager_state = OutputManagerState::new_with_xdg_output::<AppState>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<AppState>(&dh);
     let xdg_activation_state = XdgActivationState::new::<AppState>(&dh);
@@ -8147,7 +8372,10 @@ fn run_compositor_loop(
         fractional_scale_manager_state,
         viewporter_state,
         _presentation_state: presentation_state,
+        text_inputs: TextInputs::default(),
+        sent_text_field: None,
         _pointer_constraints_state: pointer_constraints_state,
+        idle_notifier_state,
         output_manager_state,
         xwayland_shell_state,
         xdg_activation_state,
@@ -9553,6 +9781,36 @@ mod tests {
                 RecordedKeyboardEvent::Modifiers(2, false, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn only_input_from_the_user_counts_as_activity() {
+        for cmd in [
+            CompositorCommand::PointerMotion {
+                window_id: 1,
+                x: 0.0,
+                y: 0.0,
+            },
+            CompositorCommand::KeyEvent {
+                window_id: 1,
+                keycode: 30,
+                pressed: true,
+            },
+            CompositorCommand::DragDrop,
+        ] {
+            assert!(cmd.is_user_input(), "{cmd:?}");
+        }
+        // Sent by the client or the server on its own, also while the user is away.
+        for cmd in [
+            CompositorCommand::SessionReady,
+            CompositorCommand::SetDisplayScale { scale_factor: 1.5 },
+            CompositorCommand::SetUserIdle { idle: false },
+            CompositorCommand::PointerLeave { window_id: 1 },
+            CompositorCommand::KeyboardLeave { window_id: 1 },
+            CompositorCommand::ReleaseInput,
+        ] {
+            assert!(!cmd.is_user_input(), "{cmd:?}");
+        }
     }
 
     #[test]

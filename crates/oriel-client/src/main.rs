@@ -4,13 +4,13 @@
 //! renders rootless remote windows & native `xdg_popup`s via `smithay-client-toolkit`,
 //! bridges local PipeWire audio, and supports remote PTYs + GTK4/libadwaita launcher.
 
-use oriel_client::{audio, launcher, pty, quic, window, xfer};
+use oriel_client::{audio, launcher, link, pty, quic, window, xfer};
 
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oriel_proto::ControlMessage;
+use oriel_proto::{config, ControlMessage};
 use tokio::sync::mpsc;
 use tracing::error;
 use tracing_subscriber::layer::SubscriberExt;
@@ -35,6 +35,11 @@ struct Cli {
     /// given in $ORIEL_URI.
     #[arg(long, value_name = "-")]
     uri: Option<String>,
+
+    /// Keep the windows when the connection is lost, and connect again with the URI this shell
+    /// command prints. It exits with status 3 if the server has ended, which closes them.
+    #[arg(long, value_name = "COMMAND", requires = "uri")]
+    reconnect: Option<String>,
 
     /// Server UDP address (if not using a URI); the token goes in $ORIEL_TOKEN.
     #[arg(long)]
@@ -133,6 +138,10 @@ enum ClientSubcommand {
         command: Option<String>,
     },
 
+    /// Show the settings in effect (from `~/.config/oriel/config.toml`) and any mistakes in
+    /// them. Fails if there are any.
+    Config,
+
     /// Attach to a running client's live tracing stream without restarting it.
     Trace {
         /// Filter directive (e.g. `oriel_client::audio=debug`, `debug`).
@@ -155,6 +164,7 @@ enum ClientSubcommand {
 }
 
 fn main() -> Result<()> {
+    oriel_proto::heap::share();
     let cli = Cli::parse();
     if let Some(ClientSubcommand::Trace {
         filter,
@@ -177,7 +187,12 @@ fn main() -> Result<()> {
         );
     }
 
-    oriel_client::stats::set_visible(cli.stats);
+    let settings = config::load();
+    if matches!(cli.subcommand, Some(ClientSubcommand::Config)) {
+        print!("{}", settings.describe(&["client"]));
+        std::process::exit(i32::from(!settings.problems.is_empty()));
+    }
+    oriel_client::stats::set_visible(cli.stats || settings.config.client.show_statistics);
     if cli.allow_trace {
         oriel_proto::live_trace::set_allowed(true);
     }
@@ -187,6 +202,7 @@ fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter))
         .with(live_layer)
         .init();
+    settings.install();
 
     let is_long_lived_session = !matches!(
         cli.subcommand,
@@ -219,7 +235,9 @@ fn main() -> Result<()> {
         xfer::unmount_on_termination_signals();
     }
     let result = match cli.subcommand {
-        Some(ClientSubcommand::Trace { .. }) => unreachable!("handled above"),
+        Some(ClientSubcommand::Trace { .. } | ClientSubcommand::Config) => {
+            unreachable!("handled above")
+        }
         Some(ClientSubcommand::PtyAttach {
             socket,
             uri,
@@ -310,6 +328,7 @@ fn main() -> Result<()> {
                 scale_cap,
                 initial_exec,
                 pty_sock,
+                None,
             )
         }
         None => {
@@ -331,11 +350,13 @@ fn main() -> Result<()> {
                     effective_scale_cap,
                     None,
                     None,
+                    cli.reconnect,
                 )
             } else if let (Some(server), Some(fp)) = (cli.server, cli.fingerprint) {
                 let token = env_token
                     .with_context(|| format!("--server/--fingerprint need {TOKEN_ENV} set"))?;
-                run_gui_session(server, fp, token, true, effective_scale_cap, None, None)
+                let scale_cap = effective_scale_cap;
+                run_gui_session(server, fp, token, true, scale_cap, None, None, None)
             } else {
                 launcher::run_launcher(cli_max_scale)
             }
@@ -354,17 +375,21 @@ fn run_gui_session(
     max_scale: RenderScaleCap,
     initial_exec: Option<String>,
     pty_socket_path: Option<std::path::PathBuf>,
+    reconnect: Option<String>,
 ) -> Result<()> {
     let (ui_tx, ui_rx) = window::create_ui_channel();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
 
     let settings = load_client_settings();
-    let _ = ctrl_tx.send(ControlMessage::ServerDownscale {
-        enabled: settings.downscale_hidpi,
-    });
-    let _ = ctrl_tx.send(ControlMessage::StreamLimits(
-        settings.effective_stream_limits(None),
-    ));
+    let greeting = [
+        ControlMessage::ServerDownscale {
+            enabled: settings.downscale_hidpi,
+        },
+        ControlMessage::StreamLimits(settings.effective_stream_limits(None)),
+    ];
+    for message in &greeting {
+        let _ = ctrl_tx.send(message.clone());
+    }
     if let Some(exec) = initial_exec {
         let _ = ctrl_tx.send(ControlMessage::LaunchApp {
             launch_id: 0,
@@ -381,6 +406,12 @@ fn run_gui_session(
                 .build()
                 .expect("failed to build tokio runtime");
             rt.block_on(async move {
+                if let Some(command) = reconnect {
+                    let server = (server, fingerprint, token);
+                    link::stay_connected(server, &command, ctrl_rx, &greeting, &ui_tx).await;
+                    let _ = ui_tx.send(ClientUiEvent::Disconnected);
+                    return;
+                }
                 if let Err(err) = quic::run_client(
                     server,
                     fingerprint,

@@ -308,6 +308,27 @@ fn rgba_to_centered_argb8888(
     Some(out)
 }
 
+/// Mark a square premultiplied ARGB8888 icon as that of a remote app: a blue disc with a white
+/// rim in the bottom right corner.
+pub fn add_remote_badge(argb: &mut [u8], size: u32) {
+    const BLUE: [f32; 3] = [216.0, 78.0, 29.0]; // B, G, R
+    let radius = size as f32 * 0.25;
+    let rim = size as f32 * 0.045;
+    let center = size as f32 - radius;
+    for (i, pixel) in argb.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size, i as u32 / size);
+        let distance = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
+        let disc = (radius - distance + 0.5).clamp(0.0, 1.0);
+        let inner = (radius - rim - distance + 0.5).clamp(0.0, 1.0);
+        for (c, value) in pixel.iter_mut().enumerate() {
+            let badge = BLUE
+                .get(c)
+                .map_or(255.0, |blue| blue * inner + 255.0 * (1.0 - inner));
+            *value = (badge * disc + f32::from(*value) * (1.0 - disc)).round() as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +343,29 @@ mod tests {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    #[test]
+    fn remote_badge_covers_only_the_bottom_right_corner() {
+        for size in [64u32, 128] {
+            let mut icon = vec![0u8; (size * size * 4) as usize];
+            add_remote_badge(&mut icon, size);
+            let at = |x: u32, y: u32| {
+                let i = ((y * size + x) * 4) as usize;
+                [icon[i], icon[i + 1], icon[i + 2], icon[i + 3]]
+            };
+            let center = size - size / 4;
+            assert_eq!(at(center, center), [216, 78, 29, 255]);
+            assert_eq!(at(size - 2, center), [255; 4], "rim");
+            assert_eq!(at(size - 1, size - 1), [0; 4], "corner outside the disc");
+            assert_eq!(at(size / 2, size / 2), [0; 4], "the icon itself");
+            // Premultiplied: no color exceeds the alpha.
+            assert!(icon
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3].iter().all(|c| *c <= p[3])));
         }
     }
 

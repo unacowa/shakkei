@@ -2,6 +2,20 @@
 //! with `/dev/udmabuf`. With `wl_shm` the compositor first copies each frame to a texture, which
 //! at 4K takes long enough on an integrated GPU to put many frames on screen a refresh later.
 
+#![warn(
+    unsafe_op_in_unsafe_fn,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::panic,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::reexports::client::backend::ObjectData;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::{self, WlBuffer};
@@ -9,7 +23,7 @@ use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing::{debug, info};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
@@ -26,40 +40,40 @@ const PITCH_ALIGN: usize = 256;
 const MIN_PIXELS: u64 = 1_000_000;
 
 /// What the host compositor offers for sharing memory with its GPU.
-pub struct GpuBuffers {
+pub(crate) struct GpuBuffers {
     dmabuf: ZwpLinuxDmabufV1,
     /// The compositor takes linear ARGB images, and none was refused so far.
     usable: bool,
 }
 
 impl GpuBuffers {
-    pub fn new(dmabuf: ZwpLinuxDmabufV1) -> Self {
+    pub(crate) fn new(dmabuf: ZwpLinuxDmabufV1) -> Self {
         Self {
             dmabuf,
             usable: false,
         }
     }
 
-    pub fn suits(&self, width: u32, height: u32) -> bool {
+    pub(crate) fn suits(&self, width: u32, height: u32) -> bool {
         self.usable && u64::from(width) * u64::from(height) >= MIN_PIXELS
     }
 
     /// Do without from now on.
-    pub fn give_up(&mut self, why: &str) {
+    pub(crate) fn give_up(&mut self, why: &str) {
         info!(why, "the compositor's GPU can't read frames in place");
         self.usable = false;
     }
 
     /// Ask the compositor to import `memory`; the answer arrives in the returned [`Import`].
-    pub fn import(&self, memory: &Memory, qh: &QueueHandle<ClientApp>) -> Arc<Import> {
+    pub(crate) fn import(&self, memory: &Memory, qh: &QueueHandle<ClientApp>) -> Arc<Import> {
         let import = Arc::new(Import::default());
         let params = self
             .dmabuf
             .create_params(qh, ImportAnswer(Arc::clone(&import)));
-        params.add(memory.dmabuf.as_fd(), 0, 0, memory.pitch as u32, 0, 0);
+        params.add(memory.dmabuf.as_fd(), 0, 0, memory.pitch, 0, 0);
         params.create(
-            memory.width as i32,
-            memory.height as i32,
+            memory.width,
+            memory.height,
             ARGB8888,
             zwp_linux_buffer_params_v1::Flags::empty(),
         );
@@ -68,10 +82,10 @@ impl GpuBuffers {
 }
 
 /// The memory of one frame.
-pub struct Memory {
-    width: u32,
-    height: u32,
-    pub pitch: usize,
+pub(crate) struct Memory {
+    width: i32,
+    height: i32,
+    pitch: u32,
     map: *mut u8,
     len: usize,
     dmabuf: OwnedFd,
@@ -82,70 +96,97 @@ unsafe impl Send for Memory {}
 
 impl Memory {
     /// Slow for a large frame (the kernel clears and pins its pages): not for the UI thread.
-    pub fn new(width: u32, height: u32) -> io::Result<Self> {
+    pub(crate) fn new(width: u32, height: u32) -> io::Result<Self> {
+        let too_large = |_| io::Error::from(io::ErrorKind::InvalidInput);
         let pitch = (width as usize * 4).next_multiple_of(PITCH_ALIGN);
         let len = (pitch * height as usize).next_multiple_of(4096);
-        // SAFETY: plain system calls; every returned descriptor is checked before it is owned.
-        unsafe {
-            let own = |fd: i32| {
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(OwnedFd::from_raw_fd(fd))
-            };
-            let memfd = own(libc::memfd_create(
-                c"oriel-frame".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            ))?;
-            if libc::ftruncate(memfd.as_raw_fd(), len as libc::off_t) != 0
-                || libc::fcntl(
-                    memfd.as_raw_fd(),
-                    libc::F_ADD_SEALS,
-                    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
-                ) != 0
-            {
+        let owned = |fd: i32| {
+            if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let device = own(libc::open(
-                c"/dev/udmabuf".as_ptr(),
-                libc::O_RDWR | libc::O_CLOEXEC,
-            ))?;
-            let create = UdmabufCreate {
-                memfd: memfd.as_raw_fd() as u32,
-                flags: UDMABUF_FLAGS_CLOEXEC,
-                offset: 0,
-                size: len as u64,
-            };
-            let dmabuf = own(libc::ioctl(device.as_raw_fd(), UDMABUF_CREATE, &create))?;
-            let map = libc::mmap(
+            // SAFETY: a system call just returned this descriptor, and nothing else has it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        let done = |result: i32| {
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: the name is a C string.
+        let memfd = owned(unsafe {
+            libc::memfd_create(
+                c"oriel-frame".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        })?;
+        let fd = memfd.as_raw_fd();
+        let size = libc::off_t::try_from(len).map_err(too_large)?;
+        // SAFETY: plain system call.
+        done(unsafe { libc::ftruncate(fd, size) })?;
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        // SAFETY: `F_ADD_SEALS` takes an int.
+        done(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) })?;
+        // SAFETY: the path is a C string.
+        let device =
+            owned(unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) })?;
+        let create = UdmabufCreate {
+            memfd: u32::try_from(fd).map_err(too_large)?,
+            flags: UDMABUF_FLAGS_CLOEXEC,
+            offset: 0,
+            size: len as u64,
+        };
+        // SAFETY: `UDMABUF_CREATE` reads a `UdmabufCreate`.
+        let dmabuf = owned(unsafe { libc::ioctl(device.as_raw_fd(), UDMABUF_CREATE, &create) })?;
+        let (width, height) = (
+            i32::try_from(width).map_err(too_large)?,
+            i32::try_from(height).map_err(too_large)?,
+        );
+        let pitch = u32::try_from(pitch).map_err(too_large)?;
+        // SAFETY: a new mapping at an address of the kernel's choice.
+        let map = unsafe {
+            libc::mmap(
                 std::ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_POPULATE,
-                memfd.as_raw_fd(),
+                fd,
                 0,
-            );
-            if map == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                width,
-                height,
-                pitch,
-                map: map.cast(),
-                len,
-                dmabuf,
-            })
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
         }
+        Ok(Self {
+            width,
+            height,
+            pitch,
+            map: map.cast(),
+            len,
+            dmabuf,
+        })
+    }
+
+    /// How many bytes the rows are apart.
+    pub(crate) fn pitch(&self) -> usize {
+        self.pitch as usize
     }
 
     /// Let `write` change the pixels, once the GPU has finished reading them. The compositor
     /// may release a buffer earlier than that.
-    pub fn write(&mut self, write: impl FnOnce(&mut [u8])) {
+    pub(crate) fn write(&mut self, write: impl FnOnce(&mut [u8])) {
         self.sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
         // SAFETY: the mapping is `len` bytes long and borrowed exclusively.
         write(unsafe { std::slice::from_raw_parts_mut(self.map, self.len) });
         self.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    }
+
+    /// Let `read` look at the pixels, which the GPU only reads, too.
+    pub(crate) fn read(&mut self, read: impl FnOnce(&[u8])) {
+        self.sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+        // SAFETY: the mapping is `len` bytes long and borrowed exclusively.
+        read(unsafe { std::slice::from_raw_parts(self.map, self.len) });
+        self.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     }
 
     fn sync(&self, flags: u64) {
@@ -182,16 +223,17 @@ const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
 const UDMABUF_CREATE: libc::Ioctl = 0x4018_7542;
 /// `_IOW('b', 0, struct dma_buf_sync)`.
 const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200;
+const DMA_BUF_SYNC_READ: u64 = 1;
 const DMA_BUF_SYNC_WRITE: u64 = 2;
 const DMA_BUF_SYNC_START: u64 = 0;
 const DMA_BUF_SYNC_END: u64 = 4;
 
 /// The compositor's answer to an import request.
 #[derive(Default)]
-pub struct Import(Mutex<ImportState>);
+pub(crate) struct Import(Mutex<ImportState>);
 
 #[derive(Default)]
-pub enum ImportState {
+pub(crate) enum ImportState {
     #[default]
     Waiting,
     Done(WlBuffer),
@@ -199,8 +241,8 @@ pub enum ImportState {
 }
 
 impl Import {
-    pub fn take(&self) -> ImportState {
-        std::mem::take(&mut self.0.lock().unwrap())
+    pub(crate) fn take(&self) -> ImportState {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -221,21 +263,21 @@ struct ImportAnswer(Arc<Import>);
 struct Held(AtomicBool);
 
 /// Whether the compositor still holds `buffer`.
-pub fn is_held(buffer: &WlBuffer) -> bool {
+pub(crate) fn is_held(buffer: &WlBuffer) -> bool {
     buffer
         .data::<Held>()
         .is_none_or(|h| h.0.load(Ordering::Relaxed))
 }
 
 /// Note that `buffer` is being attached; its release clears this.
-pub fn hold(buffer: &WlBuffer) {
+pub(crate) fn hold(buffer: &WlBuffer) {
     if let Some(held) = buffer.data::<Held>() {
         held.0.store(true, Ordering::Relaxed);
     }
 }
 
 /// User data of the `zwp_linux_dmabuf_v1` global.
-pub struct Formats;
+pub(crate) struct Formats;
 
 impl Dispatch2<ZwpLinuxDmabufV1, ClientApp> for Formats {
     fn event(
@@ -272,7 +314,7 @@ impl Dispatch2<ZwpLinuxBufferParamsV1, ClientApp> for ImportAnswer {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => ImportState::Done(buffer),
             _ => ImportState::Refused,
         };
-        *self.0 .0.lock().unwrap() = answer;
+        *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = answer;
         params.destroy();
     }
 

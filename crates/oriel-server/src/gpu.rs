@@ -1040,6 +1040,8 @@ impl GpuImporter {
         drop(evicted);
         if evicted_count > 0 {
             zc.engine.poll_device();
+            // Its own cache would keep their memory until the next frame.
+            let _ = self.renderer.cleanup_texture_cache();
         }
         zc.engine.trim_idle_scratch(max_idle);
         evicted_count + fallback_evicted
@@ -1145,7 +1147,7 @@ fn allocate_zero_copy_slot(
 /// readback (including Y-orientation, channel order, and pooled second-frame cache invalidation).
 #[allow(clippy::unnecessary_cast)]
 fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCopyConfig> {
-    let dev_id = node.dev_id() as u64;
+    let dev_id = node.dev_id();
     let engine = engine_for_drm_dev(dev_id)?;
     if !engine.supports_dmabuf() {
         debug!("Vulkan adapter does not advertise DMA-BUF external memory; using CPU readback");
@@ -1624,6 +1626,10 @@ mod tests {
         };
 
         let mut win_enc = WindowVideoEncoder::new(VideoCodec::SmartTile);
+        // Pictures would come later than the packet they are for; this is about the tiles.
+        if let WindowVideoEncoder::SmartTile(enc) = &mut win_enc {
+            enc.set_h264(false);
+        }
         let mut dec = SmartTileDecoder::new();
 
         // Frame 0: Keyframe

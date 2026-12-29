@@ -5,6 +5,20 @@
 //! (along with the tiles it missed while others were written). Frames still being read are never
 //! modified.
 
+#![warn(
+    unsafe_op_in_unsafe_fn,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::panic,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
 use std::sync::Arc;
 
 use crate::damage::{DamageRect, FrameDamage};
@@ -112,6 +126,10 @@ impl ShmFrames {
         let buffer = match free {
             Some(i) => {
                 let mut buffer = self.buffers.remove(i);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "found by `get_mut` above, and nobody can have cloned it since"
+                )]
                 let out = Arc::get_mut(&mut buffer.pixels).expect("checked to be unshared");
                 copy_tiles(src, out, &buffer.stale, cols);
                 buffer.stale.fill(false);
@@ -230,7 +248,12 @@ fn damaged_tiles(
     cols: usize,
     rows: usize,
 ) -> Vec<bool> {
-    let Some(rects) = damage.clipped_rects(width as u32, height as u32) else {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the size of a `wl_shm` buffer, which the protocol gives as i32"
+    )]
+    let (frame_width, frame_height) = (width as u32, height as u32);
+    let Some(rects) = damage.clipped_rects(frame_width, frame_height) else {
         return vec![true; cols * rows];
     };
     let mut tiles = vec![false; cols * rows];
@@ -254,9 +277,15 @@ fn tile_damage(tiles: &[bool], width: usize, height: usize, cols: usize) -> Fram
         if let Some((x0, x1, y0, y1)) = open {
             let (x, y) = (x0 * TILE, y0 * TILE);
             let (w, h) = ((x1 * TILE).min(width) - x, (y1 * TILE).min(height) - y);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "inside a `wl_shm` buffer, whose size the protocol gives as i32"
+            )]
+            let int = |n: usize| n as i32;
             damage.add(DamageRect::new(
-                (x as i32, y as i32).into(),
-                (w as i32, h as i32).into(),
+                (int(x), int(y)).into(),
+                (int(w), int(h)).into(),
             ));
         }
     };
@@ -278,6 +307,11 @@ fn tile_damage(tiles: &[bool], width: usize, height: usize, cols: usize) -> Fram
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small numbers chosen by the tests"
+)]
 mod tests {
     use super::*;
 

@@ -250,7 +250,7 @@ struct Account {
 fn account() -> Option<Account> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut result: *mut libc::passwd = std::ptr::null_mut();
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
     let rc = unsafe {
         libc::getpwuid_r(
             libc::getuid(),

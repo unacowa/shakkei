@@ -1,5 +1,19 @@
 //! Streaming statistics of each window, with the lines Moonlight's overlay shows.
 
+#![warn(
+    unsafe_op_in_unsafe_fn,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::panic,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -273,8 +287,13 @@ pub fn draw(lines: &[String], scale: f64) -> Option<(u32, u32, Vec<u8>)> {
         .map(|l| cr.text_extents(l).map(|e| e.x_advance()));
     let text_width = widths.collect::<Result<Vec<_>, _>>().ok()?;
     let text_width = text_width.into_iter().fold(0.0, f64::max);
-    let width = (text_width + 2.0 * pad).ceil() as i32;
-    let height = (line * lines.len() as f64 + 2.0 * pad).ceil() as i32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "saturates, and cairo refuses such a size"
+    )]
+    let pixels = |length: f64| length.ceil() as i32;
+    let width = pixels(text_width + 2.0 * pad);
+    let height = pixels(line * lines.len() as f64 + 2.0 * pad);
 
     let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
     let cr = cairo::Context::new(&image).ok()?;
@@ -287,11 +306,12 @@ pub fn draw(lines: &[String], scale: f64) -> Option<(u32, u32, Vec<u8>)> {
         cr.show_text(text).ok()?;
     }
     drop(cr);
+    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     let row = width as usize * 4;
-    let stride = image.stride() as usize;
+    let stride = usize::try_from(image.stride()).ok()?;
     let data = image.data().ok()?;
     let pixels = data.chunks(stride).flat_map(|r| &r[..row]).copied();
-    Some((width as u32, height as u32, pixels.collect()))
+    Some((width, height, pixels.collect()))
 }
 
 #[cfg(not(feature = "gtk4"))]
@@ -348,7 +368,12 @@ mod tests {
         let (w, h, bgra) = draw(&lines, 1.75).unwrap();
         assert_eq!(bgra.len(), (w * h * 4) as usize);
         assert!(w > 200 && h > 90);
-        let bright = bgra.chunks_exact(4).filter(|p| p[1] > 150).count();
+        let bright = bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 150)
+            .count();
         assert!(bright > 200, "no text");
         assert_eq!(bgra[..4], [0, 0, 0, 166]);
     }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use oriel_proto::selection::{ReceivedClipboard, Serve};
+use oriel_proto::text_input::{TextField, TextInputEdit};
 use oriel_proto::xfer::{parse_file_uri_list, FileOffer, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{
     ControlMessage, FrameRect, ScrollSource, TabletToolFrame, TabletToolType, WindowId,
@@ -17,7 +18,7 @@ use oriel_proto::{
 };
 use smithay_client_toolkit::reexports::calloop::channel::{self, Channel, Sender as CalloopSender};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::{
     activation::{ActivationHandler, ActivationState},
@@ -39,7 +40,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{
             cursor_shape::CursorShapeManager, AxisScroll, CursorIcon, PointerEvent,
             PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
@@ -71,6 +72,10 @@ use wayland_client::{
         wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface,
     },
     Connection, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
 };
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape as CursorShape, WpCursorShapeDeviceV1,
@@ -114,12 +119,19 @@ use wayland_protocols::xdg::toplevel_icon::v1::client::{
     xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
     xdg_toplevel_icon_v1::XdgToplevelIconV1,
 };
+use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::{
+    self, XdgToplevelTagManagerV1,
+};
 
 use crate::gpu_buffers::{Formats, GpuBuffers};
 use crate::hosts::RenderScaleCap;
-use crate::icon::{decode_icon_argb8888, match_app_icon, AppIconEntry};
+use crate::icon::{add_remote_badge, decode_icon_argb8888, match_app_icon, AppIconEntry};
 use crate::shm_buffers::SurfaceBuffers;
 use crate::stats;
+use crate::text_input::{TextInput, TextInputHandler};
+
+mod keep;
+use keep::Keep;
 
 /// Events sent from the QUIC/GStreamer receiver tasks to the Wayland UI thread.
 #[derive(Debug)]
@@ -183,6 +195,11 @@ pub enum ClientUiEvent {
         window_id: WindowId,
         server_side: bool,
     },
+    /// See [`ControlMessage::TextField`].
+    TextField {
+        window_id: WindowId,
+        field: Option<TextField>,
+    },
     WindowClosed {
         window_id: WindowId,
     },
@@ -244,6 +261,16 @@ pub enum ClientUiEvent {
     },
     SetMaxScale {
         cap: RenderScaleCap,
+    },
+    /// Nothing has arrived from the server for a while, or something has again.
+    LinkPoor(bool),
+    /// The connection is gone. The windows stay, waiting for `LinkRestored`.
+    LinkLost,
+    /// There is a new connection, which `ctrl_tx` leads to.
+    LinkRestored {
+        ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
+        /// The windows are those from before: the server has been running all the time.
+        same_server: bool,
     },
     Disconnected,
 }
@@ -369,6 +396,22 @@ pub struct UiReceiver {
 /// The S key's evdev code, for the shortcut that toggles the statistics.
 const KEY_S: u32 = 31;
 
+/// What window rules of the compositor can match to treat remote windows differently, like
+/// giving them another title bar color.
+const WINDOW_TAG: &str = "oriel";
+
+/// The app id a window gets here. A marked one differs from that of the same app on this
+/// computer: task bars take the icon from the app installed here, and group by app id.
+/// Its last part is still the app's own name, which is what tools that treat apps differently
+/// often compare (xremap).
+fn shown_app_id(app_id: &str, mark: bool) -> String {
+    if mark {
+        format!("oriel.{app_id}")
+    } else {
+        app_id.to_owned()
+    }
+}
+
 /// Holds an `xdg_toplevel_icon_v1` and its backing `wl_shm` buffers.
 /// `Drop` destroys the icon object before releasing the backing buffers, as required
 /// by the `xdg-toplevel-icon-v1` protocol (`no_buffer` error).
@@ -395,6 +438,9 @@ struct PendingFrame {
     damage: Vec<(i32, i32, i32, i32)>,
 }
 
+/// The user counts as idle after this long without input (what Chromium uses, too).
+const USER_IDLE_AFTER_MS: u32 = 5000;
+
 /// Minimum interval between intermediate resize `WindowConfigured` messages during a drag (~30 Hz).
 const RESIZE_CONFIGURE_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -408,6 +454,7 @@ struct RemoteWindow {
     raw_scale: f64,
     effective_scale: f64,
     has_fractional_scale: bool,
+    title: String,
     app_id: String,
     applied_icon: Option<AppliedWindowIcon>,
     has_pixel_icon: bool,
@@ -462,6 +509,21 @@ impl Drop for StatsOverlay {
 }
 
 impl RemoteWindow {
+    /// Tells the server the size, scale and state the window has here.
+    fn configured_message(&self, window_id: WindowId) -> ControlMessage {
+        ControlMessage::WindowConfigured {
+            window_id,
+            width: self.width,
+            height: self.height,
+            scale_factor: self.effective_scale,
+            maximized: self.maximized,
+            fullscreen: self.fullscreen,
+            activated: self.activated,
+            tiled: self.tiled,
+            resizing: self.resizing,
+        }
+    }
+
     /// Whether the app takes pointer input outside its window rectangle: the resize margin
     /// apps that draw their own shadow (GTK, libadwaita, Firefox, Chromium) keep there, to
     /// start edge resizes themselves.
@@ -614,6 +676,17 @@ struct ClientTablet {
     announced: bool,
 }
 
+impl ClientTablet {
+    fn added(&self, tablet_id: u32) -> ControlMessage {
+        ControlMessage::TabletAdded {
+            tablet_id,
+            name: self.name.clone(),
+            usb_id: self.usb_id,
+            path: self.path.clone(),
+        }
+    }
+}
+
 struct ClientTabletTool {
     proxy: ZwpTabletToolV2,
     tool_type: TabletToolType,
@@ -632,6 +705,18 @@ struct ClientTabletTool {
     cursor_surface: Option<wl_surface::WlSurface>,
     cursor_viewport: Option<WpViewport>,
     pending: TabletToolFrame,
+}
+
+impl ClientTabletTool {
+    fn added(&self, tool_id: u32) -> ControlMessage {
+        ControlMessage::TabletToolAdded {
+            tool_id,
+            tool_type: self.tool_type,
+            hardware_serial: self.hardware_serial,
+            hardware_id_wacom: self.hardware_id_wacom,
+            capabilities: self.capabilities,
+        }
+    }
 }
 
 fn cursor_icon_to_wp_shape(icon: CursorIcon, version: u32) -> CursorShape {
@@ -676,6 +761,40 @@ fn cursor_icon_to_wp_shape(icon: CursorIcon, version: u32) -> CursorShape {
     }
 }
 
+/// Ctrl+Alt+Shift+S toggles the statistics instead of reaching the app.
+#[derive(Default)]
+struct StatsShortcut {
+    /// Ctrl, Alt and Shift are held.
+    modifiers: bool,
+    /// The key of the shortcut is held; its release is not for the app either.
+    held: Option<u32>,
+}
+
+impl StatsShortcut {
+    /// Whether this press is the shortcut's.
+    fn press(&mut self, key: u32) -> bool {
+        let ours = self.modifiers && key == KEY_S;
+        if ours {
+            self.held = Some(key);
+        }
+        ours
+    }
+
+    /// Whether this release ends the shortcut.
+    fn release(&mut self, key: u32) -> bool {
+        let ours = self.held == Some(key);
+        if ours {
+            self.held = None;
+        }
+        ours
+    }
+
+    /// The keyboard went to another window, which gets the releases from here on.
+    fn leave(&mut self) {
+        self.held = None;
+    }
+}
+
 pub(crate) struct ClientApp {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -688,19 +807,22 @@ pub(crate) struct ClientApp {
     /// `xdg_activation_v1`, for raising windows with tokens the local desktop issued.
     activation: Option<ActivationState>,
     toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
+    /// See [`oriel_proto::config::Client::mark_windows`].
+    mark_windows: bool,
     dialog_manager: Option<XdgWmDialogV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
     subcompositor: Option<SubcompositorState>,
     presentation: Option<WpPresentation>,
-    /// Absent when the compositor has no `linux-dmabuf`, or `ORIEL_SHM_ONLY` is set.
+    idle_notifier: Option<ExtIdleNotifierV1>,
+    /// Tells when the user stops and resumes using this computer, in any app.
+    idle_notification: Option<ExtIdleNotificationV1>,
+    /// Absent when the compositor has no `linux-dmabuf`, or the user wants none (`gpu_buffers`).
     pub(crate) gpu_buffers: Option<GpuBuffers>,
     /// When the statistics were last drawn.
     stats_drawn: Option<Instant>,
-    /// Ctrl, Alt and Shift are held.
-    shortcut_modifiers: bool,
-    /// The key of a shortcut of ours is held; its release is not for the app either.
-    shortcut_key: Option<u32>,
+    stats_shortcut: StatsShortcut,
     tablet_manager: Option<ZwpTabletManagerV2>,
     cursor_shape_manager: Option<CursorShapeManager>,
     tablet_seat: Option<ZwpTabletSeatV2>,
@@ -715,6 +837,7 @@ pub(crate) struct ClientApp {
     pool: SlotPool,
     icon_pool: SlotPool,
     app_icons: Vec<AppIconEntry>,
+    app_icons_requested: bool,
     decoded_icon_cache: HashMap<String, Vec<(u32, i32, Vec<u8>)>>,
     conn: Connection,
     qh: QueueHandle<Self>,
@@ -723,13 +846,6 @@ pub(crate) struct ClientApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     /// Drives the local key repeat timer (see `ControlMessage::KeyRepeat`).
     loop_handle: LoopHandle<'static, ClientApp>,
-    /// The local compositor's `repeat_info` reported repeat as disabled (rate 0). KDE
-    /// Plasma does this even with key repeat enabled, and the toolkit then never repeats.
-    local_repeat_disabled: bool,
-    /// Repeat keys ourselves when `local_repeat_disabled`; `ORIEL_FORCE_KEY_REPEAT=0` opts out.
-    fallback_repeat_enabled: bool,
-    /// Our own repeat timer for the held key (evdev code), used in that case.
-    fallback_repeat: Option<(u32, RegistrationToken)>,
     themed_pointer: Option<ThemedPointer>,
     custom_cursor_surface: Option<wl_surface::WlSurface>,
     custom_cursor_viewport: Option<WpViewport>,
@@ -737,6 +853,8 @@ pub(crate) struct ClientApp {
     copy_paste_source: Option<CopyPasteSource>,
     primary_selection_device: Option<PrimarySelectionDevice>,
     primary_selection_source: Option<PrimarySelectionSource>,
+    /// The local input method, for the remote apps' text fields.
+    text_input: TextInput,
     focused_window_id: WindowId,
     pointer_window_id: WindowId,
     last_button_serial: u32,
@@ -752,6 +870,7 @@ pub(crate) struct ClientApp {
     latest_frames: LatestFrameMap,
 
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
+    keep: Keep,
     /// The server's clipboard our `copy_paste_source` offers.
     clipboard: Option<(ReceivedClipboard, crate::xfer::SelectionFetcher)>,
     /// The compositor echoed `copy_paste_source` back as the selection, so it took it. A
@@ -1116,7 +1235,10 @@ impl ClientApp {
                 if let Some(entry) = self.app_icons.iter().find(|e| e.id == entry_id) {
                     let mut decoded: Vec<(u32, i32, Vec<u8>)> = Vec::new();
                     for (size, scale) in [(64u32, 1i32), (128u32, 2i32)] {
-                        if let Some(argb) = decode_icon_argb8888(&entry.icon_data, size) {
+                        if let Some(mut argb) = decode_icon_argb8888(&entry.icon_data, size) {
+                            if self.mark_windows {
+                                add_remote_badge(&mut argb, size);
+                            }
                             decoded.push((size, scale, argb));
                         }
                     }
@@ -1250,6 +1372,9 @@ impl ClientApp {
     }
 
     fn handle_ui_event(&mut self, event: ClientUiEvent) {
+        if !self.keep_before(&event) {
+            return;
+        }
         match event {
             ClientUiEvent::WindowCreated {
                 window_id,
@@ -1260,11 +1385,14 @@ impl ClientApp {
             } => {
                 if let Some(existing) = self.windows.get_mut(&window_id) {
                     if !title.is_empty() {
-                        existing.window.set_title(title);
+                        existing.title = title;
+                        existing.show_title(false);
                     }
                     let app_id_changed = !app_id.is_empty() && existing.app_id != app_id;
                     if app_id_changed {
-                        existing.window.set_app_id(app_id.clone());
+                        existing
+                            .window
+                            .set_app_id(shown_app_id(&app_id, self.mark_windows));
                         existing.app_id = app_id;
                         existing.applied_icon = None;
                         existing.has_pixel_icon = false;
@@ -1291,17 +1419,33 @@ impl ClientApp {
                     WindowDecorations::RequestClient,
                     &self.qh,
                 );
-                window.set_title(if title.is_empty() {
+                let title = if title.is_empty() {
                     format!("Oriel #{window_id}")
                 } else {
                     title
-                });
+                };
+                window.set_title(&title);
                 if !app_id.is_empty() {
-                    window.set_app_id(app_id.clone());
+                    window.set_app_id(shown_app_id(&app_id, self.mark_windows));
+                }
+                if let Some(tags) = &self.toplevel_tag_manager {
+                    // Lets tools on this desktop tell the windows `oriel-server windows` lists.
+                    tags.set_toplevel_description(
+                        window.xdg_toplevel(),
+                        format!("Oriel window {window_id}"),
+                    );
+                    if self.mark_windows {
+                        tags.set_toplevel_tag(window.xdg_toplevel(), WINDOW_TAG.into());
+                    }
                 }
 
                 self.surface_to_remote.insert(surf_id, window_id);
                 let has_app_id = !app_id.is_empty();
+                if has_app_id && self.app_icons.is_empty() && !self.app_icons_requested {
+                    // The launcher asks for the apps, and so the icons, itself.
+                    self.app_icons_requested = true;
+                    let _ = self.ctrl_tx.send(ControlMessage::ListApps);
+                }
                 self.windows.insert(
                     window_id,
                     RemoteWindow {
@@ -1311,6 +1455,7 @@ impl ClientApp {
                         raw_scale: initial_raw,
                         effective_scale: initial_effective,
                         has_fractional_scale: false,
+                        title,
                         app_id,
                         applied_icon: None,
                         has_pixel_icon: false,
@@ -1528,6 +1673,9 @@ impl ClientApp {
                         .show_window_menu(seat, self.last_button_serial, (x, y));
                 }
             }
+            ClientUiEvent::TextField { window_id, field } => {
+                self.text_input.set_field(window_id, field);
+            }
             ClientUiEvent::SetDecorationMode {
                 window_id,
                 server_side,
@@ -1538,7 +1686,10 @@ impl ClientApp {
                     } else {
                         DecorationMode::Client
                     }));
-                    win.window.commit();
+                    // Otherwise the next picture's commit does: see `ClientApp::tint`.
+                    if win.pending_resize_prev.is_none() {
+                        win.window.commit();
+                    }
                 }
             }
             ClientUiEvent::WindowClosed { window_id } => {
@@ -1642,7 +1793,7 @@ impl ClientApp {
                             presentation.feedback(&surf, &self.qh, drawn);
                         }
                         draw_surface(
-                            &mut self.pool,
+                            &self.shm,
                             self.gpu_buffers.as_mut(),
                             &self.qh,
                             &mut win.shm_buffers,
@@ -1684,7 +1835,7 @@ impl ClientApp {
                         );
                         let surf = rp.popup.wl_surface().clone();
                         draw_surface(
-                            &mut self.pool,
+                            &self.shm,
                             self.gpu_buffers.as_mut(),
                             &self.qh,
                             &mut rp.shm_buffers,
@@ -1872,6 +2023,12 @@ impl ClientApp {
                     self.reapply_scale_cap();
                 }
             }
+            ClientUiEvent::LinkPoor(poor) => self.link_poor(poor),
+            ClientUiEvent::LinkLost => self.link_lost(),
+            ClientUiEvent::LinkRestored {
+                ctrl_tx,
+                same_server,
+            } => self.link_restored(ctrl_tx, same_server),
             ClientUiEvent::Disconnected => {
                 debug!("server disconnected; exiting Wayland client loop");
                 self.exit = true;
@@ -1927,17 +2084,7 @@ impl ClientApp {
                 );
                 win.deferred_configure = None;
                 win.last_configure_sent = Some(Instant::now());
-                let _ = self.ctrl_tx.send(ControlMessage::WindowConfigured {
-                    window_id,
-                    width: win.width,
-                    height: win.height,
-                    scale_factor: new_effective,
-                    maximized: win.maximized,
-                    fullscreen: win.fullscreen,
-                    activated: win.activated,
-                    tiled: win.tiled,
-                    resizing: win.resizing,
-                });
+                let _ = self.ctrl_tx.send(win.configured_message(window_id));
             }
         }
         self.maybe_send_display_scale();
@@ -1957,17 +2104,7 @@ impl ClientApp {
                     );
                     win.deferred_configure = None;
                     win.last_configure_sent = Some(Instant::now());
-                    let _ = self.ctrl_tx.send(ControlMessage::WindowConfigured {
-                        window_id,
-                        width: win.width,
-                        height: win.height,
-                        scale_factor: new_effective,
-                        maximized: win.maximized,
-                        fullscreen: win.fullscreen,
-                        activated: win.activated,
-                        tiled: win.tiled,
-                        resizing: win.resizing,
-                    });
+                    let _ = self.ctrl_tx.send(win.configured_message(window_id));
                 }
             }
         }
@@ -2058,7 +2195,7 @@ fn dialog_link_target(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_surface(
-    pool: &mut SlotPool,
+    shm: &Shm,
     gpu: Option<&mut GpuBuffers>,
     qh: &QueueHandle<ClientApp>,
     buffers: &mut SurfaceBuffers,
@@ -2082,7 +2219,8 @@ fn draw_surface(
     }
     let started = Instant::now();
     let size = (width, height);
-    if buffers.attach(surface, pool, gpu, qh, size, format, bgra, damage) {
+    let damage = if buffers.forget_tint() { &[] } else { damage };
+    if buffers.attach(surface, shm, gpu, qh, size, format, bgra, damage) {
         tracing::debug!(
             width,
             height,
@@ -2246,6 +2384,11 @@ impl WindowHandler for ClientApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
         let surf_id = window.wl_surface().id().protocol_id();
         if let Some(&window_id) = self.surface_to_remote.get(&surf_id) {
+            if self.keep.lost {
+                // Out of the way for now. It comes back with the connection if the app runs on.
+                self.close_locally([window_id]);
+                return;
+            }
             let _ = self
                 .ctrl_tx
                 .send(ControlMessage::WindowClosed { window_id });
@@ -2311,7 +2454,7 @@ impl WindowHandler for ClientApp {
             );
             let surf = win.window.wl_surface().clone();
             draw_surface(
-                &mut self.pool,
+                &self.shm,
                 self.gpu_buffers.as_mut(),
                 &self.qh,
                 &mut win.shm_buffers,
@@ -2329,7 +2472,7 @@ impl WindowHandler for ClientApp {
             let blank = vec![0u8; (new_w * new_h * 4) as usize];
             let surf = win.window.wl_surface().clone();
             draw_surface(
-                &mut self.pool,
+                &self.shm,
                 self.gpu_buffers.as_mut(),
                 &self.qh,
                 &mut win.shm_buffers,
@@ -2423,7 +2566,7 @@ impl PopupHandler for ClientApp {
             );
             let surf = rp.popup.wl_surface().clone();
             draw_surface(
-                &mut self.pool,
+                &self.shm,
                 self.gpu_buffers.as_mut(),
                 &self.qh,
                 &mut rp.shm_buffers,
@@ -2474,6 +2617,13 @@ impl SeatHandler for ClientApp {
             self.seat = Some(seat.clone());
         }
         self.ensure_tablet_seat(qh, &seat);
+        if self.idle_notification.is_none() {
+            if let Some(notifier) = &self.idle_notifier {
+                self.idle_notification =
+                    Some(notifier.get_idle_notification(USER_IDLE_AFTER_MS, &seat, qh, ()));
+                let _ = self.ctrl_tx.send(ControlMessage::UserIdle { idle: false });
+            }
+        }
         if self.data_device.is_none() {
             if let Some(mgr) = &self.data_device_manager_state {
                 self.data_device = Some(mgr.get_data_device(qh, &seat));
@@ -2485,6 +2635,7 @@ impl SeatHandler for ClientApp {
             }
         }
         if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.text_input.add_seat(&seat, qh);
             // Held keys repeat here, at the local compositor's delay and rate, rather than
             // in the remote apps: there a release delayed by the network would make an app
             // repeat a key that was only tapped.
@@ -2528,6 +2679,7 @@ impl SeatHandler for ClientApp {
             if let Some(kbd) = self.keyboard.take() {
                 kbd.release();
             }
+            self.text_input.remove_seat();
         }
         if capability == Capability::Pointer {
             self.themed_pointer = None;
@@ -2535,33 +2687,6 @@ impl SeatHandler for ClientApp {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-/// Fallback repeat timing (KDE's defaults).
-const FALLBACK_REPEAT_DELAY: Duration = Duration::from_millis(600);
-const FALLBACK_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
-
-impl ClientApp {
-    fn start_fallback_repeat(&mut self, keycode: u32) {
-        self.stop_fallback_repeat();
-        let timer = Timer::from_duration(FALLBACK_REPEAT_DELAY);
-        let token = self.loop_handle.insert_source(timer, move |_, _, app| {
-            let _ = app.ctrl_tx.send(ControlMessage::KeyRepeat {
-                window_id: app.focused_window_id,
-                keycode,
-            });
-            TimeoutAction::ToDuration(FALLBACK_REPEAT_INTERVAL)
-        });
-        if let Ok(token) = token {
-            self.fallback_repeat = Some((keycode, token));
-        }
-    }
-
-    fn stop_fallback_repeat(&mut self) {
-        if let Some((_, token)) = self.fallback_repeat.take() {
-            self.loop_handle.remove(token);
-        }
-    }
 }
 
 impl KeyboardHandler for ClientApp {
@@ -2603,7 +2728,7 @@ impl KeyboardHandler for ClientApp {
         let _ = self
             .ctrl_tx
             .send(ControlMessage::KeyboardLeave { window_id });
-        self.stop_fallback_repeat();
+        self.stats_shortcut.leave();
     }
 
     fn press_key(
@@ -2615,8 +2740,7 @@ impl KeyboardHandler for ClientApp {
         event: KeyEvent,
     ) {
         self.last_input_serial = serial;
-        if self.shortcut_modifiers && event.raw_code == KEY_S {
-            self.shortcut_key = Some(event.raw_code);
+        if self.stats_shortcut.press(event.raw_code) {
             stats::set_visible(!stats::visible());
             self.stats_drawn = None;
             return;
@@ -2626,9 +2750,6 @@ impl KeyboardHandler for ClientApp {
             keycode: event.raw_code,
             pressed: true,
         });
-        if self.fallback_repeat_enabled && self.local_repeat_disabled {
-            self.start_fallback_repeat(event.raw_code);
-        }
     }
 
     fn release_key(
@@ -2640,8 +2761,7 @@ impl KeyboardHandler for ClientApp {
         event: KeyEvent,
     ) {
         self.last_input_serial = serial;
-        if self.shortcut_key == Some(event.raw_code) {
-            self.shortcut_key = None;
+        if self.stats_shortcut.release(event.raw_code) {
             return;
         }
         let _ = self.ctrl_tx.send(ControlMessage::KeyEvent {
@@ -2649,34 +2769,22 @@ impl KeyboardHandler for ClientApp {
             keycode: event.raw_code,
             pressed: false,
         });
-        if self
-            .fallback_repeat
-            .as_ref()
-            .is_some_and(|(k, _)| *k == event.raw_code)
-        {
-            self.stop_fallback_repeat();
-        }
     }
 
-    fn update_repeat_info(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        info: RepeatInfo,
-    ) {
-        self.local_repeat_disabled = matches!(info, RepeatInfo::Disable);
-    }
-
-    // Local key repeats are sent from the `get_keyboard_with_repeat` callback instead.
+    // From version 10 of wl_keyboard the compositor repeats held keys itself, and reports a rate
+    // of 0 so that clients do not. Older ones use the `get_keyboard_with_repeat` callback.
     fn repeat_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        let _ = self.ctrl_tx.send(ControlMessage::KeyRepeat {
+            window_id: self.focused_window_id,
+            keycode: event.raw_code,
+        });
     }
 
     fn update_modifiers(
@@ -2689,7 +2797,24 @@ impl KeyboardHandler for ClientApp {
         _: RawModifiers,
         _: u32,
     ) {
-        self.shortcut_modifiers = modifiers.ctrl && modifiers.alt && modifiers.shift;
+        self.stats_shortcut.modifiers = modifiers.ctrl && modifiers.alt && modifiers.shift;
+    }
+}
+
+impl TextInputHandler for ClientApp {
+    fn text_input(&mut self) -> &mut TextInput {
+        &mut self.text_input
+    }
+
+    fn window_of(&self, surface: &wl_surface::WlSurface) -> Option<WindowId> {
+        let id = surface.id().protocol_id();
+        self.surface_to_remote.get(&id).copied()
+    }
+
+    fn text_edited(&mut self, field_id: u32, edit: TextInputEdit) {
+        let _ = self
+            .ctrl_tx
+            .send(ControlMessage::TextInputEdit { field_id, edit });
     }
 }
 
@@ -3660,6 +3785,18 @@ impl Dispatch2<XdgToplevelIconManagerV1, ClientApp> for () {
     }
 }
 
+impl Dispatch2<XdgToplevelTagManagerV1, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &XdgToplevelTagManagerV1,
+        _event: xdg_toplevel_tag_manager_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+    }
+}
+
 impl Dispatch2<XdgWmDialogV1, ClientApp> for () {
     fn event(
         &self,
@@ -3738,6 +3875,36 @@ fn monotonic_ns() -> u64 {
     // SAFETY: `t` is a valid timespec to write to.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+impl Dispatch2<ExtIdleNotifierV1, ClientApp> for () {
+    fn event(
+        &self,
+        _app: &mut ClientApp,
+        _proxy: &ExtIdleNotifierV1,
+        _event: ext_idle_notifier_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<ExtIdleNotificationV1, ClientApp> for () {
+    fn event(
+        &self,
+        app: &mut ClientApp,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        let idle = match event {
+            ext_idle_notification_v1::Event::Idled => true,
+            ext_idle_notification_v1::Event::Resumed => false,
+            _ => return,
+        };
+        let _ = app.ctrl_tx.send(ControlMessage::UserIdle { idle });
+    }
 }
 
 impl Dispatch2<WpPresentation, ClientApp> for () {
@@ -3998,12 +4165,7 @@ impl Dispatch2<ZwpTabletV2, ClientApp> for () {
             zwp_tablet_v2::Event::Done => {
                 if let Some(t) = state.tablets.get_mut(&tablet_id) {
                     t.announced = true;
-                    let _ = state.ctrl_tx.send(ControlMessage::TabletAdded {
-                        tablet_id,
-                        name: t.name.clone(),
-                        usb_id: t.usb_id,
-                        path: t.path.clone(),
-                    });
+                    let _ = state.ctrl_tx.send(t.added(tablet_id));
                 }
             }
             zwp_tablet_v2::Event::Removed => {
@@ -4091,13 +4253,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
             zwp_tablet_tool_v2::Event::Done => {
                 if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
                     tool.announced = true;
-                    let _ = state.ctrl_tx.send(ControlMessage::TabletToolAdded {
-                        tool_id,
-                        tool_type: tool.tool_type,
-                        hardware_serial: tool.hardware_serial,
-                        hardware_id_wacom: tool.hardware_id_wacom,
-                        capabilities: tool.capabilities,
-                    });
+                    let _ = state.ctrl_tx.send(tool.added(tool_id));
                 }
             }
             zwp_tablet_tool_v2::Event::Removed => {
@@ -4416,6 +4572,7 @@ pub fn run_event_loop(
     let primary_selection_manager_state = PrimarySelectionManagerState::bind(&globals, &qh).ok();
     let activation = ActivationState::bind(&globals, &qh).ok();
     let toplevel_icon_manager: Option<XdgToplevelIconManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let toplevel_tag_manager: Option<XdgToplevelTagManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let dialog_manager: Option<XdgWmDialogV1> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional_scale_manager: Option<WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
@@ -4423,12 +4580,18 @@ pub fn run_event_loop(
     let subcompositor =
         SubcompositorState::bind(compositor_state.wl_compositor().clone(), &globals, &qh).ok();
     let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
+    let settings = &oriel_proto::config::get().client;
+    let idle_notifier: Option<ExtIdleNotifierV1> = settings
+        .share_activity
+        .then(|| globals.bind(&qh, 1..=1, ()).ok())
+        .flatten();
     // Version 3 lists the formats as events; later ones need a feedback object for that.
-    let gpu_buffers = match std::env::var_os("ORIEL_SHM_ONLY") {
-        Some(_) => None,
-        None => globals.bind(&qh, 3..=3, Formats).ok().map(GpuBuffers::new),
-    };
+    let gpu_buffers = settings
+        .gpu_buffers
+        .then(|| globals.bind(&qh, 3..=3, Formats).ok().map(GpuBuffers::new))
+        .flatten();
     let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
+    let text_input = TextInput::bind(&globals, &qh);
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).context("failed to create SlotPool")?;
     let icon_pool =
@@ -4445,15 +4608,18 @@ pub fn run_event_loop(
         primary_selection_manager_state,
         activation,
         toplevel_icon_manager,
+        toplevel_tag_manager,
+        mark_windows: settings.mark_windows,
         dialog_manager,
         fractional_scale_manager,
         viewporter,
         subcompositor,
         presentation,
+        idle_notifier,
+        idle_notification: None,
         gpu_buffers,
         stats_drawn: None,
-        shortcut_modifiers: false,
-        shortcut_key: None,
+        stats_shortcut: StatsShortcut::default(),
         tablet_manager,
         cursor_shape_manager,
         tablet_seat: None,
@@ -4468,16 +4634,13 @@ pub fn run_event_loop(
         pool,
         icon_pool,
         app_icons: Vec::new(),
+        app_icons_requested: false,
         decoded_icon_cache: HashMap::new(),
         conn,
         qh,
         seat: None,
         keyboard: None,
         loop_handle: loop_handle.clone(),
-        local_repeat_disabled: false,
-        fallback_repeat_enabled: std::env::var_os("ORIEL_FORCE_KEY_REPEAT")
-            .is_none_or(|v| v != "0"),
-        fallback_repeat: None,
         themed_pointer: None,
         custom_cursor_surface: None,
         custom_cursor_viewport: None,
@@ -4485,6 +4648,7 @@ pub fn run_event_loop(
         copy_paste_source: None,
         primary_selection_device: None,
         primary_selection_source: None,
+        text_input,
         focused_window_id: 1,
         pointer_window_id: 1,
         last_button_serial: 0,
@@ -4498,6 +4662,7 @@ pub fn run_event_loop(
         surface_to_remote: HashMap::new(),
         latest_frames,
         ctrl_tx,
+        keep: Keep::default(),
         clipboard: None,
         clipboard_confirmed: false,
         source_marker: format!(
@@ -4524,6 +4689,21 @@ pub fn run_event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_gets_the_release_after_the_keyboard_left_during_the_shortcut() {
+        let mut shortcut = StatsShortcut {
+            modifiers: true,
+            ..Default::default()
+        };
+        assert!(shortcut.press(KEY_S) && shortcut.release(KEY_S));
+        assert!(shortcut.press(KEY_S));
+        shortcut.leave();
+        // Back in a window, without the modifiers.
+        shortcut.modifiers = false;
+        assert!(!shortcut.press(KEY_S));
+        assert!(!shortcut.release(KEY_S), "the key would stay pressed");
+    }
 
     /// `dialog_link_target` over windows given as `(id, mapped, parent on the host)`.
     fn link_target(

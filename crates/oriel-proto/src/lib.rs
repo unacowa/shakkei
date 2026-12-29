@@ -1,11 +1,14 @@
 //! Shared wire protocol and stream framing for Oriel.
 
+pub mod config;
 mod h264;
+pub mod heap;
 pub mod live_trace;
 pub mod rate_limit;
 pub mod resources;
 pub mod selection;
 pub mod smart_tile;
+pub mod text_input;
 pub mod transfers;
 pub mod xfer;
 pub mod xfer_fuse;
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 46;
+pub const PROTOCOL_VERSION: u32 = 50;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,9 @@ pub const CLOSE_CODE_PROTOCOL_MISMATCH: u32 = 0x5257_0002;
 /// taken over by a newer display client. Clients must not auto-reconnect on it, or two
 /// clients would keep taking the session from each other.
 pub const CLOSE_CODE_SUPERSEDED: u32 = 0x5257_0001;
+/// Why `AuthResponse` refuses a client that comes back after losing its connection when another
+/// display client has the session: reconnecting must not take it back.
+pub const AUTH_REASON_TAKEN: &str = "session opened by another client";
 
 /// An inclusive range of UDP ports the server may listen on; a single port is a range
 /// of one. Written as `7443` or `7443-7462`.
@@ -769,6 +775,18 @@ pub enum ControlMessage {
     /// since network delay on the release would make them repeat a key that was only
     /// tapped; the server delivers each repeat as another press of the held key, with no release.
     KeyRepeat { window_id: WindowId, keycode: u32 },
+    /// Server -> Client: the text field the user is in, in the window with the keyboard
+    /// focus, for the client's input method; `None` when there is none.
+    TextField {
+        window_id: WindowId,
+        field: Option<text_input::TextField>,
+    },
+    /// Client -> Server: what the client's input method did in the text field `field_id`
+    /// ([`text_input::TextField::id`]). In order with the keys it left alone.
+    TextInputEdit {
+        field_id: u32,
+        edit: text_input::TextInputEdit,
+    },
 
     /// Bidirectional: the sender's clipboard changed (see [`selection`]). `mimes` are the
     /// types the receiver fetches on paste with [`BidiStreamHeader::SelectionData`];
@@ -888,9 +906,21 @@ pub enum ControlMessage {
     /// Client -> Server: acknowledges decoding of a video frame (`pts_ns`) for
     /// end-to-end in-flight frame pacing and low-latency frame dropping.
     FrameAck { window_id: WindowId, pts_ns: u64 },
+    /// Client -> Server: when the first and the last byte of a video frame arrived, on the
+    /// client's own clock. Sent before decoding, to measure what the network can carry.
+    FrameArrived {
+        window_id: WindowId,
+        pts_ns: u64,
+        first_ns: u64,
+        last_ns: u64,
+    },
     /// Client -> Server: updates the session's active display scale factor (>= 1.0)
     /// used for virtual `wl_output` fallback and global XWayland HiDPI scaling.
     DisplayScale { scale_factor: f64 },
+    /// Client -> Server: the user stopped (`idle`) or resumed using the client's computer,
+    /// in any app, so a session app that asks how long the user has been away gets the
+    /// answer it would get locally. Not sent when the local compositor cannot tell.
+    UserIdle { idle: bool },
     /// Client -> Server: GNOME `org.gnome.desktop.wm.preferences` `button-layout`
     /// (e.g. `appmenu:minimize,maximize,close`) so remote apps draw the same
     /// titlebar buttons as local ones. `None` means the client's desktop has no
@@ -1006,6 +1036,9 @@ pub enum ControlMessage {
     DetachWindow { window_id: WindowId },
     /// Client -> Server: reattach a previously detached remote GUI window.
     AttachWindow { window_id: WindowId },
+    /// Client -> Server: a frame of this window or popup could not be decoded, so everything
+    /// after it is lost, too. Send the whole picture again, over a new stream.
+    ResendWindow { window_id: WindowId },
     /// Client -> Server: detach an attached persistent remote PTY (close the local terminal
     /// cleanly while keeping the remote shell alive in detached state).
     DetachPty { pty_id: u64 },
@@ -1410,15 +1443,17 @@ pub async fn write_video_frame_paced<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read a `VideoFrameHeader` and its encoded payload bytes (`None` on clean EOF).
-pub async fn read_video_frame<R: AsyncRead + Unpin>(
+/// Read a `VideoFrameHeader`, its encoded payload bytes, and when the frame began to arrive
+/// (`None` on clean EOF).
+pub async fn read_video_frame_timed<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<(VideoFrameHeader, Vec<u8>)>> {
+) -> Result<Option<(VideoFrameHeader, Vec<u8>, std::time::Instant)>> {
     let hdr_len = match reader.read_u32().await {
         Ok(len) => len as usize,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    let first = std::time::Instant::now();
     if hdr_len > 4096 {
         bail!("video frame header too large: {hdr_len}");
     }
@@ -1431,7 +1466,7 @@ pub async fn read_video_frame<R: AsyncRead + Unpin>(
     }
     let mut payload = vec![0u8; header.payload_len as usize];
     reader.read_exact(&mut payload).await?;
-    Ok(Some((header, payload)))
+    Ok(Some((header, payload, first)))
 }
 
 /// Leading magic byte identifying an unreliable QUIC audio playback datagram (2-packet FEC).
@@ -1765,10 +1800,10 @@ mod tests {
         drop(tx);
 
         assert_eq!(read_stream_header(&mut rx).await.unwrap(), stream_hdr);
-        let (dec_hdr, dec_payload) = read_video_frame(&mut rx).await.unwrap().unwrap();
+        let (dec_hdr, dec_payload, _) = read_video_frame_timed(&mut rx).await.unwrap().unwrap();
         assert_eq!(dec_hdr, frame_hdr);
         assert_eq!(dec_payload, vec![1, 2, 3, 4]);
-        assert!(read_video_frame(&mut rx).await.unwrap().is_none());
+        assert!(read_video_frame_timed(&mut rx).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1848,6 +1883,7 @@ mod tests {
         let trace_status = ControlMessage::TraceStatus { active: true };
         let set_tracing_allowed = ControlMessage::SetTracingAllowed { allowed: true };
         let mark_issue = ControlMessage::MarkIssue;
+        let user_idle = ControlMessage::UserIdle { idle: true };
 
         write_control_message(&mut tx, &primary).await.unwrap();
         write_control_message(&mut tx, &cursor).await.unwrap();
@@ -1875,6 +1911,7 @@ mod tests {
             &trace_status,
             &set_tracing_allowed,
             &mark_issue,
+            &user_idle,
         ] {
             write_control_message(&mut tx, msg).await.unwrap();
         }
@@ -1930,6 +1967,7 @@ mod tests {
             trace_status,
             set_tracing_allowed,
             mark_issue,
+            user_idle,
         ] {
             assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
         }

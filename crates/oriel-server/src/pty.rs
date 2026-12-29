@@ -224,7 +224,7 @@ impl PtyManager {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) == -1 {
+                if libc::ioctl(slave_raw, libc::TIOCSCTTY, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::dup2(slave_raw, libc::STDIN_FILENO) == -1
@@ -782,7 +782,7 @@ fn set_pty_winsize(fd: libc::c_int, cols: u16, rows: u16) {
         ws_ypixel: 0,
     };
     unsafe {
-        libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws);
+        libc::ioctl(fd, libc::TIOCSWINSZ, &ws);
     }
 }
 

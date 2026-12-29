@@ -114,20 +114,12 @@ pub fn packet_codec(width: u32, height: u32, payload: &[u8]) -> &'static str {
 /// bitmap then follows the length, of the tiles that keep the alpha they have: a scroll does not
 /// change the translucent edge of a window, and the lossless refresh repairs what else might.
 const H264_HALF_SIZE: u32 = 1 << 31;
-/// Scrolls of this many pixels in a 60th of a second, too fast to read, go into pictures of half
-/// the size until they get slower than half of it.
-#[cfg(feature = "gpu-encoder")]
-const HALF_SIZE_MIN_SCROLL: f32 = 250.0;
 /// Moves the speed of a scroll is taken from.
 #[cfg(feature = "gpu-encoder")]
 const SCROLL_SPEED_MOVES: usize = 4;
 /// Windows with fewer pixels than this never need pictures of half the size.
 #[cfg(feature = "gpu-encoder")]
 const HALF_SIZE_MIN_PIXELS: u64 = 4_000_000;
-/// A large change that comes this long after the last one, like another page, is first shown in
-/// half the size. Changes in a row would only be delayed by sending each twice.
-#[cfg(feature = "gpu-encoder")]
-const PREVIEW_AFTER: Duration = Duration::from_millis(200);
 /// Once a fast scroll slows down, this many of its blurred tiles get sharp per frame.
 #[cfg(feature = "gpu-encoder")]
 const SHARPEN_TILES_PER_FRAME: usize = 250;
@@ -245,10 +237,6 @@ const RESIZE_CONGESTED_QUALITY: u8 = 68;
 
 /// Number of consecutive motion updates before an opaque tile switches to lossy DCT.
 const MOTION_STREAK_THRESHOLD: u8 = 2;
-/// Fewest changed tiles for which a scroll is split into a move and a detail packet; smaller
-/// scrolls encode fast enough in one.
-#[cfg(feature = "gpu-encoder")]
-const SCROLL_TWO_STAGE_MIN_TILES: usize = 48;
 
 /// How long a lossy tile must stay unchanged before it is refined inside a regular frame
 /// while other regions (e.g. a playing video) keep the window from going idle.
@@ -4651,18 +4639,9 @@ fn hash_col_strip(
     (h, uniform)
 }
 
-/// Detect a dominant vertical or horizontal scroll sub-rectangle between `prev` and `cur`.
-pub fn detect_scroll_copy_rect(
-    prev: &[u8],
-    cur: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<CopyRectOp> {
-    detect_scroll_in_changed_columns(prev, cur, width, height, (0, width as usize))
-}
-
-/// Like [`detect_scroll_copy_rect`], given the pixel columns `[start, end)` outside which nothing
-/// changed, so that content filling only one side of a wide window is found too.
+/// Detect a dominant vertical or horizontal scroll sub-rectangle between `prev` and `cur`, given
+/// the pixel columns `[start, end)` outside which nothing changed, so that content filling only
+/// one side of a wide window is found too.
 fn detect_scroll_in_changed_columns(
     prev: &[u8],
     cur: &[u8],
@@ -5908,7 +5887,6 @@ fn skip_masked_tile(raw: &[u8], pos: &mut usize, has_alpha: bool, tw: u32, th: u
 }
 
 /// Decode a tile that only changes in some of its 16x16 blocks, on top of what `bgra` holds.
-#[allow(clippy::too_many_arguments)]
 fn decode_masked_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -6303,12 +6281,16 @@ pub struct SmartTileEncoder {
     /// The encoder of the pictures of half the size, a stream of their own.
     #[cfg(feature = "gpu-encoder")]
     h264_half: Option<h264::Encoder>,
+    /// See [`Self::set_slow_network`].
+    #[cfg(feature = "gpu-encoder")]
+    slow_network: bool,
     /// The picture being encoded in the background.
     #[cfg(feature = "gpu-encoder")]
     h264_job: Option<std::sync::mpsc::Receiver<H264Done>>,
     #[cfg(feature = "gpu-encoder")]
     pending_picture: Option<PendingPicture>,
-    /// A picture in the background failed, so the client lacks it and needs a whole new frame.
+    /// The client lacks a picture that failed in the background, or the reference lacks one that
+    /// the client has. Either way they differ, and the next frame must be whole.
     #[cfg(feature = "gpu-encoder")]
     picture_lost: bool,
     #[cfg(feature = "gpu-encoder")]
@@ -6321,6 +6303,12 @@ pub struct SmartTileEncoder {
     in_fast_scroll: bool,
     #[cfg(feature = "gpu-encoder")]
     half_size_min_pixels: u64,
+    /// See [`Self::set_half_size`].
+    #[cfg(feature = "gpu-encoder")]
+    half_size_scroll: Option<f32>,
+    /// See [`Self::set_half_size`].
+    #[cfg(feature = "gpu-encoder")]
+    preview_after: Option<Duration>,
     /// How long the last VRAM scan took, for the log.
     #[cfg(feature = "gpu-encoder")]
     scan_took: Duration,
@@ -6328,8 +6316,7 @@ pub struct SmartTileEncoder {
     #[cfg(feature = "gpu-encoder")]
     last_picture: Option<Instant>,
     /// The last frame went out in half the size only, and its full picture must follow.
-    #[cfg(feature = "gpu-encoder")]
-    preview_sent: bool,
+    detail_pending: bool,
     /// When the last VRAM frame was encoded.
     #[cfg(feature = "gpu-encoder")]
     last_vram_frame: Option<Instant>,
@@ -6346,14 +6333,6 @@ pub struct SmartTileEncoder {
     /// Pack VRAM passes in order, to compare with parallel packing in tests.
     #[cfg(feature = "gpu-encoder")]
     force_serial_pack: bool,
-    /// Send scrolls as a move packet followed by a detail packet (`set_two_stage_scroll`).
-    #[cfg(feature = "gpu-encoder")]
-    two_stage_scroll: bool,
-    /// The last packet was a scroll's move; its detail has not been encoded yet.
-    scroll_detail_pending: bool,
-    /// Encoding a scroll's detail packet right now.
-    #[cfg(feature = "gpu-encoder")]
-    in_scroll_detail: bool,
     /// Diagnostic counters from the most recent VRAM encode pass.
     last_stats: EncodeFrameStats,
     /// Optional deterministic clock for unit tests so unoptimized debug runs never expire
@@ -6427,12 +6406,11 @@ impl SmartTileEncoder {
         self.test_clock = Some(base + delta);
     }
 
-    /// Encode each GPU scroll frame as two packets: tiles the scroll vector alone explains go out
-    /// at once, and [`Self::encode_scroll_detail`] sends the rest. The caller must follow every
-    /// packet that leaves [`Self::scroll_detail_pending`] set with a detail packet.
+    /// On a slow network it pays to spend a little more time on making H.264 pictures smaller.
+    /// A change takes a picture without a reference, so it must not go back and forth.
     #[cfg(feature = "gpu-encoder")]
-    pub fn set_two_stage_scroll(&mut self, enabled: bool) {
-        self.two_stage_scroll = enabled;
+    pub fn set_slow_network(&mut self, slow: bool) {
+        self.slow_network = slow;
     }
 
     /// Send changes of a large part of a GPU window as H.264 pictures instead of tiles.
@@ -6440,6 +6418,18 @@ impl SmartTileEncoder {
     pub fn set_h264(&mut self, enabled: bool) {
         self.h264_enabled = enabled;
         self.half_size_min_pixels = HALF_SIZE_MIN_PIXELS;
+        let default = crate::config::Config::DEFAULT.performance;
+        self.set_half_size(default.half_size_scroll(), default.preview_after());
+    }
+
+    /// When H.264 pictures have half the size. Scrolls of `scroll` pixels in a 60th of a second,
+    /// too fast to read, have it until they get slower than half of that. A large change that
+    /// comes `preview_after` the last one, like another page, is first shown so; changes in a row
+    /// would only be delayed by sending each twice. `None` turns either off.
+    #[cfg(feature = "gpu-encoder")]
+    pub fn set_half_size(&mut self, scroll: Option<f32>, preview_after: Option<Duration>) {
+        self.half_size_scroll = scroll;
+        self.preview_after = preview_after;
     }
 
     /// Encode the current VRAM frame as an H.264 picture that replaces the `dirty` tiles, with
@@ -6464,9 +6454,13 @@ impl SmartTileEncoder {
         } else {
             &mut self.h264
         };
-        if encoder.as_ref().is_none_or(|e| e.dimensions() != size) {
+        let compact = self.slow_network;
+        if encoder
+            .as_ref()
+            .is_none_or(|e| e.dimensions() != size || e.is_compact() != compact)
+        {
             *encoder = None;
-            *encoder = Some(h264::Encoder::new(size.0, size.1)?);
+            *encoder = Some(h264::Encoder::new(size.0, size.1, compact)?);
         }
         self.h264_last_half = half_size;
         let t_opened = Instant::now();
@@ -6486,7 +6480,10 @@ impl SmartTileEncoder {
             self.tiles[tidx].fidelity = if half_size {
                 TileFidelity::HalfDct { scc: true }
             } else {
-                TileFidelity::FullDct { q: 90, scc: true }
+                TileFidelity::FullDct {
+                    q: quality,
+                    scc: true,
+                }
             };
         }
         let len_at = payload.len();
@@ -6529,6 +6526,7 @@ impl SmartTileEncoder {
                 read_us = t_read.duration_since(t_opened).as_micros() as u64,
                 x264_us = t_read.elapsed().as_micros() as u64,
                 qp,
+                compact,
                 half_size,
                 background,
                 "encoded H.264 picture"
@@ -6570,6 +6568,19 @@ impl SmartTileEncoder {
             dirty_tiles,
             payload,
         })
+    }
+
+    /// Give back the memory that only changes of many tiles need, when there has been none for
+    /// long. The next picture then goes without a reference, as the first one does.
+    #[cfg(feature = "gpu-encoder")]
+    pub fn release_change_buffers(&mut self) {
+        self.flush_h264_reference();
+        self.h264 = None;
+        self.h264_half = None;
+        self.scratch_packet = Vec::new();
+        if let Some(vram_state) = &mut self.vram_state {
+            vram_state.release_change_buffers();
+        }
     }
 
     /// Let changes that go on for several frames be encoded in the background, so that the next
@@ -6615,7 +6626,8 @@ impl SmartTileEncoder {
     }
 
     /// Bring the VRAM reference up to date with the H.264 pictures sent. Left until something
-    /// needs the reference, so that it delays neither a picture nor the next one.
+    /// needs the reference, so that it delays neither a picture nor the next one. If that fails,
+    /// `picture_lost` is set, and nothing may be predicted from the reference any more.
     #[cfg(feature = "gpu-encoder")]
     fn flush_h264_reference(&mut self) {
         if let Err(e) = self.finish_h264_picture() {
@@ -6657,6 +6669,7 @@ impl SmartTileEncoder {
             Ok(picture) => picture,
             Err(e) => {
                 tracing::error!("H.264 reference lost: {e:#}");
+                self.picture_lost = true;
                 return;
             }
         };
@@ -6675,11 +6688,17 @@ impl SmartTileEncoder {
                 .position(|t| (t.x0, t.y0) == (r.x0, r.y0))?;
             old.get(at * 32768 + 16384..(at + 1) * 32768)
         };
-        vram_state.scatter_tiles_with(&rects, |r, tile| {
+        let updated = vram_state.scatter_tiles_with(&rects, |r, tile| {
             let old = old_tile(r);
             let mut upscaler =
                 half_size.then(|| h264::Upscaler::new(picture, r.x0 as usize, r.tw as usize));
-            for (py, row) in tile.chunks_exact_mut(256).take(r.th as usize).enumerate() {
+            for (py, row) in tile
+                .as_chunks_mut::<256>()
+                .0
+                .iter_mut()
+                .take(r.th as usize)
+                .enumerate()
+            {
                 let row = &mut row[..r.tw as usize * 4];
                 if let Some(upscaler) = &mut upscaler {
                     upscaler.write_row(r.y0 as usize + py, row);
@@ -6691,6 +6710,10 @@ impl SmartTileEncoder {
                 picture.write_bgra_row(r.x0 as usize, r.y0 as usize + py, row);
             }
         });
+        if let Err(e) = updated {
+            tracing::error!("H.264 reference lost: {e:#}");
+            self.picture_lost = true;
+        }
         tracing::debug!(
             tiles = rects.len(),
             total_us = t_flush.elapsed().as_micros() as u64,
@@ -6698,41 +6721,43 @@ impl SmartTileEncoder {
         );
     }
 
-    /// Whether the last packet was the first half of a two-stage scroll.
-    pub fn scroll_detail_pending(&self) -> bool {
-        self.scroll_detail_pending
+    /// Whether the last frame went out in half the size only, and [`Self::encode_detail`] must
+    /// follow.
+    pub fn detail_pending(&self) -> bool {
+        self.detail_pending
     }
 
-    /// Second half of a two-stage scroll: encode what the move left out, from the same `frame`.
+    /// The full picture after a preview in half the size, from the same `frame`.
     #[cfg(feature = "gpu-encoder")]
-    pub fn encode_scroll_detail(
+    pub fn encode_detail(
         &mut self,
         frame: &vram::GpuTextureFrame,
         quality: u8,
     ) -> Result<SmartTilePacket> {
-        if std::mem::take(&mut self.preview_sent) {
-            self.scroll_detail_pending = false;
-            return match self.encode_h264_after_preview(quality) {
-                Ok(packet) => Ok(packet),
-                Err(e) => {
-                    self.disable_h264(&e);
-                    self.encode_gpu_texture(frame, quality)
-                }
-            };
+        self.detail_pending = false;
+        match self.encode_h264_after_preview(frame, quality) {
+            Ok(packet) => Ok(packet),
+            Err(e) => {
+                self.disable_h264(&e);
+                self.encode_gpu_texture(frame, quality)
+            }
         }
-        self.in_scroll_detail = true;
-        let res = self.encode_gpu_texture(frame, quality);
-        self.in_scroll_detail = false;
-        res
     }
 
     /// The full picture of the frame that was just sent in half the size. It is still in VRAM.
     #[cfg(feature = "gpu-encoder")]
-    fn encode_h264_after_preview(&mut self, quality: u8) -> Result<SmartTilePacket> {
+    fn encode_h264_after_preview(
+        &mut self,
+        frame: &vram::GpuTextureFrame,
+        quality: u8,
+    ) -> Result<SmartTilePacket> {
         let kinds = self.h264_tiles.clone();
         if kinds.contains(&PictureTile::KeepsAlpha) {
             // A picture of the full size has no such tiles. The refresh sharpens them.
             self.flush_h264_reference();
+            if self.picture_lost {
+                return self.encode_gpu_texture(frame, quality);
+            }
         }
         let opaque = kinds
             .into_iter()
@@ -6752,105 +6777,6 @@ impl SmartTileEncoder {
         self.h264_half = None;
         self.h264_tiles.clear();
         self.tiles.clear();
-    }
-
-    /// Apply the scroll vector `mv` to every candidate tile it fully explains, on the GPU
-    /// reference and in the returned packet. `None` when it explains no tile (nothing changed).
-    #[cfg(feature = "gpu-encoder")]
-    fn encode_scroll_move(
-        &mut self,
-        candidates: &[(usize, usize, u32, u32, u32, u32, usize, u32)],
-        tiles_before: &[TileTrack],
-        mv: (i16, i16),
-        quality: u8,
-    ) -> Option<SmartTilePacket> {
-        // No batch or extract slot: the prepare kernel only tests and applies the MV skip.
-        // `OPAQUE` enables its near-match test, wanted for text (SCC) tiles only.
-        let cmds: Vec<_> = candidates
-            .iter()
-            .map(|&(_, _, x0, y0, tw, th, _, sflags)| {
-                let text = vram::SCAN_FLAG_OPAQUE | vram::SCAN_FLAG_SCC;
-                vram::VramTileCmd {
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    flags: if sflags & text == text {
-                        vram::CMD_FLAG_OPAQUE | vram::CMD_FLAG_SCC
-                    } else {
-                        0
-                    },
-                    batch_idx: u32::MAX,
-                    extract_idx: u32::MAX,
-                    q_word_offset: 0,
-                }
-            })
-            .collect();
-        let no_quant = [1i32; 64];
-        let results = self.vram_state.as_mut()?.execute_encode_pass(
-            &cmds,
-            0,
-            0,
-            1,
-            false,
-            false,
-            quality,
-            Some(mv),
-            false,
-            &no_quant,
-            &no_quant,
-            |mv_res, _, _| mv_res.to_vec(),
-        )?;
-        let moved = results
-            .iter()
-            .filter(|&&r| r & vram::MV_RESULT_SKIP != 0)
-            .count();
-        if moved == 0 {
-            return None;
-        }
-
-        self.scratch_packet.clear();
-        self.scratch_packet
-            .extend_from_slice(&[PACKET_VERSION, FLAG_FRAME_MV, quality, 0]);
-        self.scratch_packet.extend_from_slice(&mv.0.to_le_bytes());
-        self.scratch_packet.extend_from_slice(&mv.1.to_le_bytes());
-        self.scratch_packet
-            .extend_from_slice(&(moved as u32).to_le_bytes());
-        let mut used_lossy = false;
-        for (&(tx, ty, _, _, _, _, tidx, _), &res) in candidates.iter().zip(&results) {
-            self.spectral_pending.remove(&tidx);
-            if res & vram::MV_RESULT_SKIP == 0 {
-                // `Lossless` makes stage 2 compare the tile with its (now stale) reference
-                // instead of with the source, which stage 1 already advanced.
-                self.tiles[tidx] = tiles_before[tidx];
-                self.tiles[tidx].fidelity = TileFidelity::Lossless;
-                continue;
-            }
-            let near = res & vram::MV_RESULT_NEAR_SKIP != 0;
-            used_lossy |= near;
-            self.tiles[tidx].fidelity = if near {
-                TileFidelity::TextRamp
-            } else {
-                TileFidelity::Lossless
-            };
-            self.tiles[tidx].last_mv_hpel = (0, 0);
-            self.scratch_packet
-                .extend_from_slice(&(tx as u16).to_le_bytes());
-            self.scratch_packet
-                .extend_from_slice(&(ty as u16).to_le_bytes());
-            self.scratch_packet.push(MODE_MV_SKIP);
-        }
-        self.no_scroll_streak = 0;
-        self.full_screen_video_streak = 0;
-        self.scroll_detail_pending = moved < candidates.len();
-        self.last_stats = EncodeFrameStats::default();
-        Some(SmartTilePacket {
-            is_keyframe: false,
-            used_lossy,
-            had_copy_rect: true,
-            dirty_tiles: moved,
-            payload: compress_packet_adaptive(&self.scratch_packet, used_lossy),
-        })
     }
 
     /// Update whether the client is actively performing an interactive resize drag.
@@ -7023,7 +6949,7 @@ impl SmartTileEncoder {
             || self.ref_bgra.len() != expected_len
             || self.tiles.len() != total_tiles;
         #[cfg(feature = "gpu-encoder")]
-        let is_keyframe = is_keyframe || std::mem::take(&mut self.picture_lost);
+        let is_keyframe = std::mem::take(&mut self.picture_lost) || is_keyframe;
 
         let quality = quality.clamp(20, 95);
         let lossy_keyframe = is_keyframe
@@ -7873,7 +7799,7 @@ impl SmartTileEncoder {
         let mut is_keyframe = width != old_w
             || height != old_h
             || self.tiles.len() != total_tiles
-            || std::mem::take(&mut self.picture_lost);
+            || self.picture_lost;
 
         // `cur_buf` only holds the previous frame's source if the last frame was VRAM-encoded too.
         let cur_holds_prev_source = self.vram_resident;
@@ -7888,6 +7814,7 @@ impl SmartTileEncoder {
             // The overlap of the old frame may be kept.
             self.flush_h264_reference();
         }
+        let reference_lost = std::mem::take(&mut self.picture_lost);
 
         if !is_keyframe && !self.vram_resident {
             let expected_len = (width as usize) * (height as usize) * 4;
@@ -7911,6 +7838,7 @@ impl SmartTileEncoder {
             && (self.resizing || rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
         let preserve_overlap = is_resize
+            && !reference_lost
             && self.vram_resident
             && self
                 .vram_state
@@ -7989,17 +7917,25 @@ impl SmartTileEncoder {
             return Ok(self.encode(width, height, &cpu_bgra, quality));
         };
 
-        // Owned copies: a two-stage scroll needs `self` again before the scan's last use.
+        // Owned copies: `self` is needed again before the scan's last use.
         let scan_words_slice = scan_words_slice.to_vec();
         let fast_extract_slice = fast_extract_slice.to_vec();
-        if gpu_scroll_mv.is_some() {
-            self.vram_state.as_mut().unwrap().hold_frame(frame);
+        let vram_state = self.vram_state.as_mut().unwrap();
+        // A small change, such as a scroll bar appearing, does not end a scroll.
+        if gpu_scroll_mv.is_some()
+            || (vram_state.holds_previous_frame()
+                && scan_words_slice
+                    .iter()
+                    .step_by(2)
+                    .filter(|&&flags| flags & vram::SCAN_FLAG_SRC_CHANGED != 0)
+                    .count()
+                    < 12)
+        {
+            vram_state.hold_frame(frame);
         }
         let t_scanned = Instant::now();
         self.scan_took = t_scanned.duration_since(t_start);
-        let in_detail = self.in_scroll_detail;
-        self.scroll_detail_pending = false;
-        self.preview_sent = false;
+        self.detail_pending = false;
         // Without a move, a fast scroll goes on: one of its frames may share too little with the
         // one before.
         // A move after a skipped frame is longer, not faster.
@@ -8015,9 +7951,9 @@ impl SmartTileEncoder {
             let distance = f32::from(dx.unsigned_abs().max(dy.unsigned_abs()));
             self.recent_moves.push_front((distance, frames));
         }
+        let min_speed = self.half_size_scroll.unwrap_or(f32::INFINITY);
         let fast_scroll = self.h264_enabled
             && !is_keyframe
-            && !in_detail
             && width as u64 * height as u64 >= self.half_size_min_pixels
             && gpu_scroll_mv.map_or(self.in_fast_scroll, |_| {
                 let (distance, frames) = self
@@ -8026,17 +7962,11 @@ impl SmartTileEncoder {
                     .fold((0.0, 0.0), |sum, m| (sum.0 + m.0, sum.1 + m.1));
                 let speed = distance / frames;
                 if self.in_fast_scroll {
-                    speed >= HALF_SIZE_MIN_SCROLL / 2.0
+                    speed >= min_speed / 2.0
                 } else {
-                    speed >= HALF_SIZE_MIN_SCROLL && self.recent_moves.len() == SCROLL_SPEED_MOVES
+                    speed >= min_speed && self.recent_moves.len() == SCROLL_SPEED_MOVES
                 }
             });
-        let two_stage_mv = gpu_scroll_mv
-            .filter(|_| self.two_stage_scroll && !in_detail && !is_keyframe && !self.resizing)
-            .filter(|_| !fast_scroll);
-        // Stage 1 of a two-stage scroll leaves unmatched tiles to stage 2, which must see them
-        // as if this frame had not been scanned yet.
-        let tiles_before = two_stage_mv.map(|_| self.tiles.clone());
         let mut dirty_tiles = Vec::new();
         for ty in 0..rows {
             let y0 = (ty as u32) * TILE_SIZE;
@@ -8056,7 +7986,6 @@ impl SmartTileEncoder {
                 let dirty = force_all_dirty || (flags & dirty_flag) != 0;
                 if dirty {
                     let strong = is_keyframe
-                        || in_detail
                         || !cur_holds_prev_source
                         || (flags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
                     let tr = &mut self.tiles[tidx];
@@ -8092,21 +8021,7 @@ impl SmartTileEncoder {
         if !can_scroll {
             self.no_scroll_streak = 0;
         }
-        if let (Some(mv), Some(before)) = (two_stage_mv, tiles_before) {
-            if dirty_tiles.len() >= SCROLL_TWO_STAGE_MIN_TILES {
-                self.flush_h264_reference();
-                let candidates: Vec<_> = dirty_tiles
-                    .iter()
-                    .map(|&(tx, ty, x0, y0, tw, th, tidx, flags, _)| {
-                        (tx, ty, x0, y0, tw, th, tidx, flags)
-                    })
-                    .collect();
-                if let Some(pkt) = self.encode_scroll_move(&candidates, &before, mv, quality) {
-                    return Ok(pkt);
-                }
-            }
-        }
-        let frame_mv = if can_scroll && probe_scroll && !in_detail {
+        let frame_mv = if can_scroll && probe_scroll {
             gpu_scroll_mv
         } else {
             None
@@ -8128,7 +8043,6 @@ impl SmartTileEncoder {
         let num_opaque = dirty_tiles.iter().filter(|t| opaque(t)).count();
         let as_picture = self.h264_enabled
             && !is_keyframe
-            && !in_detail
             && !self.resizing
             && (frame_mv.is_none() || fast_scroll)
             && num_opaque >= H264_MIN_TILES
@@ -8140,15 +8054,15 @@ impl SmartTileEncoder {
         if as_picture {
             let preview = !self.in_fast_scroll
                 && width as u64 * height as u64 >= self.half_size_min_pixels
-                && self
-                    .last_picture
-                    .is_none_or(|t| now.duration_since(t) >= PREVIEW_AFTER);
+                && self.preview_after.is_some_and(|after| {
+                    self.last_picture
+                        .is_none_or(|t| now.duration_since(t) >= after)
+                });
             let goes_on = self
                 .last_picture
                 .replace(now)
                 .is_some_and(|t| now.duration_since(t) < MOTION_WINDOW);
-            self.preview_sent = preview;
-            self.scroll_detail_pending = preview;
+            self.detail_pending = preview;
             let half_size = self.in_fast_scroll || preview;
             let (shown, rest): (Vec<_>, Vec<_>) = dirty_tiles
                 .iter()
@@ -8163,6 +8077,9 @@ impl SmartTileEncoder {
                 })
             {
                 self.flush_h264_reference();
+                if self.picture_lost {
+                    return self.encode_gpu_texture(frame, quality);
+                }
             }
             let shown = shown.iter().map(|t| {
                 let kind = if opaque(t) {
@@ -8189,6 +8106,9 @@ impl SmartTileEncoder {
         // The tiles behind a picture only need themselves in the reference.
         if picture.is_none() {
             self.flush_h264_reference();
+            if self.picture_lost {
+                return self.encode_gpu_texture(frame, quality);
+            }
         }
         // Count active video tiles (used to distinguish single-frame bursts from continuous video).
         let active_video_count = if !is_keyframe {
@@ -8217,10 +8137,8 @@ impl SmartTileEncoder {
         let enable_local_mv =
             !is_keyframe && frame_mv.is_none() && massive_motion && picture.is_none();
         let is_hidpi = width >= 1600 || height >= 1000;
-        let full_screen_video = !is_keyframe
-            && !in_detail
-            && frame_mv.is_none()
-            && dirty_tiles.len() * 2 >= total_tiles;
+        let full_screen_video =
+            !is_keyframe && frame_mv.is_none() && dirty_tiles.len() * 2 >= total_tiles;
         if full_screen_video {
             if self
                 .last_full_screen_motion
@@ -8284,9 +8202,7 @@ impl SmartTileEncoder {
                 .iter()
                 .filter(|&&(_, _, _, _, _, _, tidx, sflags, _)| {
                     self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
-                        && (in_detail
-                            || !cur_holds_prev_source
-                            || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0)
+                        && (!cur_holds_prev_source || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0)
                 })
                 .count()
         } else {
@@ -8531,7 +8447,6 @@ impl SmartTileEncoder {
                     num_changed <= 64 && self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
                 };
             let is_strong = is_keyframe
-                || in_detail
                 || !cur_holds_prev_source
                 || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
             // During massive bursts (>= 120 dirty tiles) or congested full-screen video
@@ -9071,8 +8986,10 @@ impl SmartTileEncoder {
         #[cfg(feature = "gpu-encoder")]
         {
             self.flush_h264_reference();
-            if let Some(vs) = &mut self.vram_state {
-                vs.release_frames();
+            if self.picture_lost {
+                // The next frame may be long in coming: send the last one again.
+                let frame = self.vram_state.as_ref()?.download_cur_bgra()?;
+                return Some(self.encode(self.width, self.height, &frame, STAGE1_DCT_QUALITY));
             }
         }
         let tile_limit = max_tiles.max(1);
@@ -9080,14 +8997,23 @@ impl SmartTileEncoder {
         let cols = self.width.div_ceil(TILE_SIZE) as usize;
         let rows = self.height.div_ceil(TILE_SIZE) as usize;
 
-        match stage {
+        let packet = match stage {
             RefreshStage::FastDct => {
                 self.encode_stage1_dct_refresh(cols, rows, tile_limit, byte_budget)
             }
             RefreshStage::Lossless => {
                 self.encode_stage2_lossless_refresh(cols, rows, tile_limit, byte_budget)
             }
+        };
+        // Until every tile is exact, motion may go on: what it moves is then told apart from what
+        // is new only by the frame before, not by the reference.
+        #[cfg(feature = "gpu-encoder")]
+        if self.pending_refresh_stage().is_none() {
+            if let Some(vs) = &mut self.vram_state {
+                vs.release_frames();
+            }
         }
+        packet
     }
 
     fn collect_refresh_candidates(
@@ -10773,7 +10699,6 @@ fn pack_vram_rows(
 
 /// Pack the tiles `range` of a VRAM encode pass, in order. `tiles` starts at tile `tile_base`.
 #[cfg(feature = "gpu-encoder")]
-#[allow(clippy::too_many_arguments)]
 fn pack_vram_tiles(
     input: &VramPackInput<'_>,
     range: std::ops::Range<usize>,
@@ -15777,6 +15702,14 @@ impl SmartTileDecoder {
         Ok((*self.bgra).clone())
     }
 
+    /// Give back the framebuffers that only motion needs, after the last one is over.
+    pub fn release_spare_frames(&mut self) {
+        self.spare_bgra = Vec::new();
+        self.display_bgra_ring = Default::default();
+        self.prev_bgra = Arc::default();
+        self.prev_stale.clear();
+    }
+
     /// Decode an H.264 picture and take over the tiles listed in front of it.
     /// Returns the damage and what follows the picture in `payload`.
     fn decode_h264_picture<'a>(
@@ -15923,6 +15856,9 @@ impl SmartTileDecoder {
         let max_tiles = cols * rows;
         if payload.starts_with(&H264_MAGIC.to_le_bytes()) {
             let (mut damage, rest) = self.decode_h264_picture(width, height, &payload[4..])?;
+            if rest.starts_with(&H264_MAGIC.to_le_bytes()) {
+                bail!("H.264 picture inside another one");
+            }
             if !rest.is_empty() {
                 damage.extend(self.decode_with_damage(width, height, rest)?.1);
             }
@@ -16408,8 +16344,8 @@ impl SmartTileDecoder {
                     }
                     if !full_damage {
                         if prev_video_scale > 0 || new_video_scale > 0 {
-                            let dx0 = dmg_rect.0.saturating_sub(4);
-                            let dy0 = dmg_rect.1.saturating_sub(4);
+                            let dx0 = (dmg_rect.0 - 4).max(0);
+                            let dy0 = (dmg_rect.1 - 4).max(0);
                             let dx1 = (dmg_rect.0 + dmg_rect.2 + 4).min(width as i32);
                             let dy1 = (dmg_rect.1 + dmg_rect.3 + 4).min(height as i32);
                             damage.push((dx0, dy0, dx1 - dx0, dy1 - dy0));
@@ -20429,8 +20365,8 @@ mod tests {
             }
         }
 
-        let op =
-            detect_scroll_copy_rect(&frame1, &frame2, w, h).expect("should detect vertical scroll");
+        let op = detect_scroll_in_changed_columns(&frame1, &frame2, w, h, (0, w as usize))
+            .expect("should detect vertical scroll");
         assert_eq!(op.src_y as i32 - op.dst_y as i32, dy as i32);
         assert!(op.dst_x >= 96);
         assert!(op.dst_y >= 48);
@@ -22021,16 +21957,22 @@ mod tests {
             }
             enc_gpu.prev_ref_bgra.resize(frame.len(), 0);
             enc_gpu.prev_ref_bgra.copy_from_slice(&enc_gpu.ref_bgra);
-            let detected_mv =
-                detect_scroll_copy_rect(&enc_gpu.ref_bgra, frame, ew, eh).and_then(|op| {
-                    let dx = op.dst_x as i32 - op.src_x as i32;
-                    let dy = op.dst_y as i32 - op.src_y as i32;
-                    if dx != 0 || dy != 0 {
-                        Some((dx as i16, dy as i16))
-                    } else {
-                        None
-                    }
-                });
+            let detected_mv = detect_scroll_in_changed_columns(
+                &enc_gpu.ref_bgra,
+                frame,
+                ew,
+                eh,
+                (0, ew as usize),
+            )
+            .and_then(|op| {
+                let dx = op.dst_x as i32 - op.src_x as i32;
+                let dy = op.dst_y as i32 - op.src_y as i32;
+                if dx != 0 || dy != 0 {
+                    Some((dx as i16, dy as i16))
+                } else {
+                    None
+                }
+            });
             let lq = build_quant_table(&BASE_LUMA_QUANT, 75);
             let cq = build_quant_table(&BASE_CHROMA_QUANT, 75);
             let mut raw_pkt = vec![PACKET_VERSION, 0, 75, 0];
@@ -22244,122 +22186,6 @@ mod tests {
 
     #[cfg(feature = "gpu-encoder")]
     #[test]
-    fn vram_two_stage_scroll_stays_in_lockstep_and_converges_losslessly() {
-        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
-            eprintln!("Skipping two-stage scroll test: no wgpu adapter available");
-            return;
-        };
-        let (w, h) = (1280u32, 960u32);
-        let size = wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        };
-        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("test_two_stage_scroll_tex"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let frame = vram::GpuTextureFrame {
-            engine: Arc::clone(&engine),
-            texture: tex.clone(),
-            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
-            crop_x: 0,
-            crop_y: 0,
-            width: w,
-            height: h,
-            rb_swizzle: false,
-            external_memory: false,
-            hold: None,
-        };
-        // Glyph-like page scrolled by `offset`, under a fixed box that changes every frame.
-        let make_frame = |offset: u32, phase: u32| -> Vec<u8> {
-            let mut buf = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let wy = y + offset;
-                    let cell = (wy / 20).wrapping_mul(7919) ^ (x / 10).wrapping_mul(104_729);
-                    let ink = cell % 5 != 0
-                        && (3..17).contains(&(wy % 20))
-                        && (cell >> ((x % 10 / 2) + (wy % 20 / 4))) & 1 == 1;
-                    let px = if (400..460).contains(&x) && (480..520).contains(&y) {
-                        [(phase * 90) as u8, 60, 200, 255]
-                    } else if ink {
-                        [30, 30, 30, 255]
-                    } else {
-                        [250, 250, 250, 255]
-                    };
-                    buf.extend_from_slice(&px);
-                }
-            }
-            buf
-        };
-
-        let mut enc = SmartTileEncoder::new();
-        enc.enable_test_clock();
-        enc.set_two_stage_scroll(true);
-        let mut dec = SmartTileDecoder::new();
-        let assert_lockstep = |enc: &SmartTileEncoder, shown: &[u8], what: &str| {
-            let reference = enc.vram_state.as_ref().unwrap().download_ref_bgra();
-            assert!(reference.unwrap() == shown, "client drifted after {what}");
-        };
-        let mut splits = 0;
-        // Slow steps (lossless in between) and 60 fps steps, down and up.
-        let offsets = [0u32, 100, 200, 212, 224, 236, 248, 200, 152, 104];
-        for (i, &offset) in offsets.iter().enumerate() {
-            let src = make_frame(offset, i as u32 % 2);
-            engine.queue().write_texture(
-                tex.as_image_copy(),
-                &src,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                size,
-            );
-            enc.advance_test_clock(Duration::from_millis(if i < 3 { 300 } else { 16 }));
-            // Total error, not a count of wrong pixels: the detail may be lossy.
-            let error = |shown: &[u8]| -> u64 {
-                let pairs = shown.iter().zip(&src);
-                pairs.map(|(a, b)| a.abs_diff(*b) as u64).sum()
-            };
-            let pkt = enc.encode_gpu_texture(&frame, 80).unwrap();
-            let shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
-            assert_lockstep(&enc, &shown, &format!("frame {i}"));
-            if enc.scroll_detail_pending() {
-                splits += 1;
-                assert!(pkt.had_copy_rect);
-                let pkt = enc.encode_scroll_detail(&frame, 80).unwrap();
-                assert!(!enc.scroll_detail_pending());
-                let detailed = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
-                assert_lockstep(&enc, &detailed, &format!("detail of frame {i}"));
-                let (moved, full) = (error(&shown), error(&detailed));
-                eprintln!("frame {i}: error {moved} after the move, {full} after the detail");
-                assert!(full * 4 < moved, "detail of frame {i} left too much");
-            }
-            if i < 3 || i + 1 == offsets.len() {
-                enc.advance_test_clock(Duration::from_millis(300));
-                let mut shown = Vec::new();
-                while let Some(pkt) = enc.encode_lossless_refresh(64, 1 << 20) {
-                    shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
-                }
-                assert!(
-                    shown.is_empty() || shown == src,
-                    "frame {i} is not lossless"
-                );
-            }
-        }
-        assert!(splits >= 5, "only {splits} scroll frames were split");
-    }
-
-    #[cfg(feature = "gpu-encoder")]
-    #[test]
     fn vram_scroll_at_changing_speed_stays_in_lockstep_and_predicts_steady_moves() {
         let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
             eprintln!("Skipping scroll prediction test: no wgpu adapter available");
@@ -22400,7 +22226,7 @@ mod tests {
                 for x in 0..w {
                     let wy = y + offset;
                     let cell = (wy / 20).wrapping_mul(7919) ^ (x / 10).wrapping_mul(104_729);
-                    let ink = cell % 5 != 0
+                    let ink = !cell.is_multiple_of(5)
                         && (3..17).contains(&(wy % 20))
                         && (cell >> ((x % 10 / 2) + (wy % 20 / 4))) & 1 == 1;
                     let px = if y < 128 {
@@ -22472,6 +22298,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu-encoder")]
     fn vram_rows_packed_in_parallel_match_serial_packing_byte_for_byte() {
         let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
             eprintln!("Skipping parallel packing test: no wgpu adapter available");
@@ -22636,18 +22463,34 @@ mod tests {
     #[cfg(feature = "gpu-encoder")]
     #[test]
     fn vram_h264_pictures_stay_in_lockstep_and_converge_losslessly() {
-        check_h264_lockstep(false);
+        check_h264_lockstep(false, false, false);
     }
 
     /// The same with pictures encoded in the background, sometimes while the next frame already is.
     #[cfg(feature = "gpu-encoder")]
     #[test]
     fn vram_h264_pictures_in_the_background_stay_in_lockstep() {
-        check_h264_lockstep(true);
+        check_h264_lockstep(true, false, false);
+    }
+
+    /// The same on a network that gets slower and faster every other frame.
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn vram_h264_pictures_stay_in_lockstep_while_the_network_changes() {
+        check_h264_lockstep(false, true, false);
+        check_h264_lockstep(true, true, false);
+    }
+
+    /// The same with both sides giving back what they can after every step.
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn vram_h264_pictures_stay_in_lockstep_after_releasing_buffers() {
+        check_h264_lockstep(false, false, true);
+        check_h264_lockstep(true, false, true);
     }
 
     #[cfg(feature = "gpu-encoder")]
-    fn check_h264_lockstep(background: bool) {
+    fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) {
         let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
             eprintln!("Skipping H.264 test: no wgpu adapter available");
             return;
@@ -22798,6 +22641,7 @@ mod tests {
                 external_memory: false,
                 hold: None,
             };
+            enc.set_slow_network(network_changes && i % 4 >= 2);
             let fast = i >= HALF_SIZE_FROM;
             enc.advance_test_clock(Duration::from_millis(if fast { 16 } else { 50 }));
             if i == HALF_SIZE_FROM {
@@ -22807,12 +22651,12 @@ mod tests {
             if enc.in_fast_scroll {
                 half_size.push(i);
             }
-            if enc.scroll_detail_pending() {
+            if enc.detail_pending() {
                 previews.push(i);
                 assert!(late.is_none());
                 dec.decode(w, h, &pkt.payload).unwrap();
-                pkt = enc.encode_scroll_detail(&frame, 90).unwrap();
-                assert!(!enc.scroll_detail_pending());
+                pkt = enc.encode_detail(&frame, 90).unwrap();
+                assert!(!enc.detail_pending());
             }
             if let Some((picture, w, h)) = late.take() {
                 let payload = picture.0.blocking_recv().unwrap().0;
@@ -22846,6 +22690,10 @@ mod tests {
                 eprintln!("step {i}: {} bytes, {psnr:.1} dB", pkt.payload.len());
                 let expected = if enc.in_fast_scroll { 12.0 } else { 34.0 };
                 assert!(psnr > expected, "picture of step {i} is off: {psnr:.1} dB");
+            }
+            if releases {
+                enc.release_change_buffers();
+                dec.release_spare_frames();
             }
             if matches!(then, Nothing) {
                 continue;
@@ -27270,6 +27118,235 @@ mod tests {
         }
     }
 
+    /// Motion along the top and left edges of a large window only: what is decoded there widens its
+    /// damage beyond the frame, and must still be found in the copy of the frame before.
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn vram_motion_at_the_top_left_edges_stays_in_lockstep() {
+        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+            eprintln!("Skipping edge motion test: no wgpu adapter available");
+            return;
+        };
+        let (w, h) = (3840u32, 2160u32);
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_edge_motion_tex"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let frame = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            texture: tex.clone(),
+            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+            hold: None,
+        };
+        // Columns that move by different steps, so that the tiles look into the frame before.
+        let make_frame = |step: u32| -> Vec<u8> {
+            let mut px = vec![200u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..if y < TILE_SIZE { w } else { TILE_SIZE } {
+                    let at = ((y * w + x) * 4) as usize;
+                    let speed = 1 + (x + y) / 96 % 4;
+                    let (fx, fy) = ((x + speed * step) as f32, (y + 2 * step) as f32);
+                    let v = 128.0 + (fx * 0.18).sin() * 50.0 + (fy * 0.14).cos() * 50.0;
+                    let v = v as u8;
+                    px[at..at + 4].copy_from_slice(&[v, 255 - v, v / 2, 255]);
+                }
+            }
+            px
+        };
+        let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
+        let mut dec = SmartTileDecoder::new();
+        let mut widened = 0;
+        for step in 0..16 {
+            engine.queue().write_texture(
+                tex.as_image_copy(),
+                &make_frame(step),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                size,
+            );
+            enc.advance_test_clock(Duration::from_millis(16));
+            let pkt = enc.encode_gpu_texture(&frame, 80).unwrap();
+            let (_, damage) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+            let reference = enc.vram_state.as_ref().unwrap().download_ref_bgra();
+            assert!(
+                reference.unwrap() == *dec.bgra,
+                "client drifted at step {step}"
+            );
+            assert!(
+                damage.iter().all(|r| r.0 >= 0 && r.1 >= 0),
+                "damage outside the frame at step {step}: {damage:?}"
+            );
+            widened += u32::from(damage.contains(&(0, 0, 68, 68)));
+        }
+        assert!(widened >= 5, "only {widened} frames widened their damage");
+    }
+
+    /// The server fails to bring its reference up to date with a picture: whatever comes next, a
+    /// change, a refinement or a resize, the client must end up with the right pixels.
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn a_lost_reference_starts_the_window_over() {
+        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+            eprintln!("Skipping lost reference test: no wgpu adapter available");
+            return;
+        };
+        let make_frame = |w: u32, h: u32, page: u32, cursor: u32| -> (Vec<u8>, _) {
+            let src: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let cell = (y / 20 + page * 77).wrapping_mul(7919) ^ (x / 10 * 104_729);
+                    let ink = y % 20 > 3 && (cell >> (x % 10 / 2 + y % 20 / 4)) & 1 == 1;
+                    let at_cursor = x / 8 == 30 + cursor && y / 20 == 20;
+                    let grey = if ink != at_cursor { 30 } else { 250 };
+                    [grey, grey, grey, 255]
+                })
+                .collect();
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("test_lost_reference_tex"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            engine.queue().write_texture(
+                texture.as_image_copy(),
+                &src,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                size,
+            );
+            let frame = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                texture,
+                crop_x: 0,
+                crop_y: 0,
+                width: w,
+                height: h,
+                rb_swizzle: false,
+                external_memory: false,
+                hold: None,
+            };
+            (src, frame)
+        };
+        let (w, h) = (1280u32, 960u32);
+        let small_change = Some((w, h, 1u32, 1u32));
+        let large_change = Some((w, h, 2, 0));
+        let resize = Some((w - 100, h - 60, 1, 0));
+        for (what, next) in [
+            ("a small change", small_change),
+            ("a large change", large_change),
+            ("a resize", resize),
+            ("nothing", None),
+        ] {
+            for fail_upload in [false, true] {
+                let mut enc = SmartTileEncoder::new();
+                enc.enable_test_clock();
+                enc.set_h264(true);
+                enc.set_half_size(None, None);
+                let mut dec = SmartTileDecoder::new();
+                let (_, frame) = make_frame(w, h, 0, 0);
+                let first = enc.encode_gpu_texture(&frame, 80).unwrap();
+                dec.decode(w, h, &first.payload).unwrap();
+                enc.advance_test_clock(Duration::from_millis(500));
+                let (mut src, frame) = make_frame(w, h, 1, 0);
+                let picture = enc.encode_gpu_texture(&frame, 80).unwrap();
+                assert!(picture.payload.starts_with(&H264_MAGIC.to_le_bytes()));
+                dec.decode(w, h, &picture.payload).unwrap();
+                if fail_upload {
+                    enc.vram_state.as_mut().unwrap().fail_upload = true;
+                } else {
+                    // It has no reconstruction yet.
+                    enc.h264 = Some(h264::Encoder::new(w, h, false).unwrap());
+                }
+                enc.advance_test_clock(Duration::from_millis(16));
+                let what = format!("{what} after a lost reference ({fail_upload})");
+                // What the client shows is what the server predicts the next tiles from.
+                let in_step = |enc: &SmartTileEncoder, shown: &[u8]| {
+                    let vram_state = enc.vram_state.as_ref();
+                    let reference = vram_state.map(|v| v.download_ref_bgra().unwrap());
+                    let reference = reference.as_ref().unwrap_or(&enc.ref_bgra);
+                    assert!(shown == reference, "the client drifted: {what}");
+                };
+                let mut size = (w, h);
+                if let Some((w, h, page, cursor)) = next {
+                    let frame;
+                    (src, frame) = make_frame(w, h, page, cursor);
+                    size = (w, h);
+                    let packet = enc.encode_gpu_texture(&frame, 80).unwrap();
+                    dec.decode(w, h, &packet.payload).unwrap();
+                    enc.flush_h264_reference();
+                    if !enc.picture_lost {
+                        in_step(&enc, &dec.bgra);
+                    }
+                }
+                enc.advance_test_clock(Duration::from_millis(500));
+                while let Some(packet) = enc.encode_lossless_refresh(64, 1 << 20) {
+                    dec.decode(size.0, size.1, &packet.payload).unwrap();
+                    in_step(&enc, &dec.bgra);
+                }
+                assert!(*dec.bgra == src, "{what} left wrong pixels");
+                assert!(enc.h264_enabled, "{what} gave up on pictures");
+            }
+        }
+    }
+
+    /// A packet holds one picture at most, however often a broken server repeats it.
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn a_picture_inside_a_picture_is_refused() {
+        const SIZE: u32 = 64;
+        let mut dec = SmartTileDecoder::new();
+        let page = vec![255u8; (SIZE * SIZE * 4) as usize];
+        let keyframe = SmartTileEncoder::new().encode(SIZE, SIZE, &page, 80);
+        dec.decode(SIZE, SIZE, &keyframe.payload).unwrap();
+
+        let mut data = Vec::new();
+        let grey = vec![128u8; (SIZE * SIZE * 3) as usize];
+        h264::Encoder::new(SIZE, SIZE, false)
+            .unwrap()
+            .encode(&grey, SIZE as usize, 30, &mut data)
+            .unwrap();
+        let mut picture = H264_MAGIC.to_le_bytes().to_vec();
+        picture.push(1);
+        picture.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        picture.extend_from_slice(&data);
+        dec.decode(SIZE, SIZE, &picture).unwrap();
+        assert!(dec.decode(SIZE, SIZE, &picture.repeat(20_000)).is_err());
+    }
+
     #[test]
     fn audit_wave2_end_to_end_and_adversarial_validation() {
         // 1. End-to-end 32x32 quad-MVs + OBMC 4px damage expansion on a <32-tile window.
@@ -28030,6 +28107,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu-encoder")]
     fn chunked_gpu_batch_roundtrip_matches_serial_decode_and_rejects_nested() {
         let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
             return;
@@ -28505,7 +28583,20 @@ mod tests {
                 let off = (mean(&shown, faint) - mean(&bgra, faint)).abs();
                 assert!(off < 1.0, "step {step}: missed a faint change by {off:.2}");
             }
-            // A pause makes everything exact.
+            // The scroll goes on after a pause too short to make more than a few tiles exact.
+            for i in 0..3u64 {
+                enc.test_clock = Some(t0 + Duration::from_millis(400 + i * 5));
+                let pkt = enc.encode_lossless_refresh(4, 8 << 20).unwrap();
+                dec.decode(w, h, &pkt.payload).unwrap();
+            }
+            enc.test_clock = Some(t0 + Duration::from_millis(420));
+            let pkt = enc
+                .encode_gpu_texture(&texture(&make_frame(14), held), 90)
+                .unwrap();
+            assert!(pkt.had_copy_rect, "no scroll found after a pause");
+            dec.decode(w, h, &pkt.payload).unwrap();
+            let resumed = pkt.payload.len();
+            // A longer pause makes everything exact.
             for i in 0..400u64 {
                 enc.test_clock = Some(t0 + Duration::from_millis(2_000 + i * 50));
                 let Some(pkt) = enc.encode_lossless_refresh(4096, 8 << 20) else {
@@ -28513,13 +28604,13 @@ mod tests {
                 };
                 shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
             }
-            assert!(shown == make_frame(13), "not exact after a pause");
-            bytes
+            assert!(shown == make_frame(14), "not exact after a pause");
+            assert!(!enc.vram_state.as_ref().unwrap().holds_a_frame());
+            (bytes, resumed)
         };
         let (coded_again, coded_once) = (run(false), run(true));
-        assert!(
-            coded_once * 3 < coded_again * 2,
-            "{coded_once} bytes instead of {coded_again}"
-        );
+        for (once, again) in [(coded_once.0, coded_again.0), (coded_once.1, coded_again.1)] {
+            assert!(once * 3 < again * 2, "{once} bytes instead of {again}");
+        }
     }
 }

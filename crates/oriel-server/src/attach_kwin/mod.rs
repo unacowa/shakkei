@@ -1068,6 +1068,8 @@ impl AttachState {
             } => {
                 self.launch_app(launch_id, name, exec);
             }
+            // The desktop lists its own windows. Dropping `reply` tells that this session cannot.
+            CompositorCommand::ListWindows { .. } => {}
             CompositorCommand::TerminateApp { launch_id, force } => {
                 if launch_id >= WINDOW_LAUNCH_ID_BASE {
                     let wid = launch_id & !WINDOW_LAUNCH_ID_BASE;
@@ -1129,8 +1131,10 @@ impl AttachState {
             // Remaining attach items (DnD/scale/downscale/notifications): safely no-op.
             CompositorCommand::SetDisplayScale { .. }
             | CompositorCommand::SetServerDownscale { .. }
+            | CompositorCommand::SetUserIdle { .. }
             | CompositorCommand::PointerLeave { .. }
             | CompositorCommand::KeyboardLeave { .. }
+            | CompositorCommand::TextInputEdit { .. }
             | CompositorCommand::DragStart { .. }
             | CompositorCommand::DragMotion { .. }
             | CompositorCommand::DragLeave

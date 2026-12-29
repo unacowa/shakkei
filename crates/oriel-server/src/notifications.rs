@@ -11,7 +11,9 @@
 //!
 //! While no client is connected, the most recent notifications wait for the next one
 //! (at most [`MAX_QUEUED`], dropping those that expire meanwhile and transient ones).
-//! Notifications the client was showing are reported closed when it disconnects.
+//! Notifications the client was showing are reported closed when it disconnects. Those it has
+//! not confirmed by then, e.g. because the link broke before the server noticed, wait for the
+//! next client too (see [`CONFIRM_ID`]).
 //!
 //! Signals go only to the connection that posted the notification, so other apps never
 //! see its actions or the `xdg-activation` token that comes with a click (`ActivationToken`;
@@ -37,6 +39,10 @@ const INTERFACE: &str = "org.freedesktop.Notifications";
 
 /// Notifications kept for the next client while none is connected.
 const MAX_QUEUED: usize = 8;
+/// Never the id of a notification. The client's bridge handles messages in order and answers
+/// `CloseNotification` at once for an id it does not know, so sending this one after a
+/// notification confirms that the client got it.
+const CONFIRM_ID: u32 = 0;
 /// Longest summary, body, app name or action label forwarded, in bytes.
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Largest raw `image-data` accepted from an app, before downscaling (1024x1024 RGBA).
@@ -75,6 +81,16 @@ struct Queued {
 struct Client {
     generation: u64,
     tx: mpsc::UnboundedSender<ControlMessage>,
+    /// Notifications sent to it, and how many of them it confirmed.
+    sent: u64,
+    confirmed: u64,
+}
+
+struct Shown {
+    action_keys: Vec<String>,
+    /// The notification and its place in [`Client::sent`], kept for the next client until this
+    /// one confirms it. `None` for those not worth showing later.
+    unconfirmed: Option<(u64, Queued)>,
 }
 
 /// Which notifications exist and where they are: queued for the next client, or shown by
@@ -85,8 +101,8 @@ struct Hub {
     last_generation: u64,
     client: Option<Client>,
     queued: VecDeque<Queued>,
-    /// Notifications the current client shows, with their action keys.
-    shown: HashMap<u32, Vec<String>>,
+    /// Notifications the current client shows.
+    shown: HashMap<u32, Shown>,
     /// Who posted each live notification.
     owners: HashMap<u32, Owner>,
 }
@@ -120,20 +136,40 @@ impl Hub {
 
     /// Show `note` on the client, or queue it. Returns false when there is no client to
     /// show it on.
-    fn send_to_client(&mut self, note: &RemoteNotification) -> bool {
-        let Some(client) = &self.client else {
+    fn send_to_client(&mut self, note: &RemoteNotification, deadline: Option<Instant>) -> bool {
+        let Some(client) = &mut self.client else {
             return false;
         };
-        if client
-            .tx
-            .send(ControlMessage::Notification(note.clone()))
-            .is_err()
-        {
+        let messages = [
+            ControlMessage::Notification(note.clone()),
+            ControlMessage::CloseNotification { id: CONFIRM_ID },
+        ];
+        if messages.into_iter().any(|msg| client.tx.send(msg).is_err()) {
             return false;
         }
-        let keys = note.actions.iter().map(|(key, _)| key.clone()).collect();
-        self.shown.insert(note.id, keys);
+        client.sent += 1;
+        let shown = Shown {
+            action_keys: note.actions.iter().map(|(key, _)| key.clone()).collect(),
+            unconfirmed: (!note.transient).then(|| {
+                let note = note.clone();
+                (client.sent, Queued { note, deadline })
+            }),
+        };
+        self.shown.insert(note.id, shown);
         true
+    }
+
+    /// Queue for the next client, dropping the oldest beyond [`MAX_QUEUED`].
+    fn enqueue(&mut self, queued: Queued, signals: &mut Vec<Signal>) {
+        self.queued.push_back(queued);
+        while self.queued.len() > MAX_QUEUED {
+            if let Some(old) = self.queued.pop_front() {
+                signals.push(Signal::Closed {
+                    id: old.note.id,
+                    reason: CLOSED_EXPIRED,
+                });
+            }
+        }
     }
 
     fn drop_expired(&mut self, now: Instant, signals: &mut Vec<Signal>) {
@@ -165,7 +201,11 @@ impl Hub {
             self.allocate_id()
         };
         let id = note.id;
-        if self.send_to_client(&note) {
+        let deadline = u64::try_from(note.expire_timeout)
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| now + Duration::from_millis(ms));
+        if self.send_to_client(&note, deadline) {
             return (id, signals);
         }
         // A client that went away without detaching yet shows nothing any more.
@@ -184,22 +224,10 @@ impl Hub {
             });
             return (id, signals);
         }
-        let deadline = u64::try_from(note.expire_timeout)
-            .ok()
-            .filter(|&ms| ms > 0)
-            .map(|ms| now + Duration::from_millis(ms));
         if let Some(q) = self.queued.iter_mut().find(|q| q.note.id == id) {
             *q = Queued { note, deadline };
         } else {
-            self.queued.push_back(Queued { note, deadline });
-            while self.queued.len() > MAX_QUEUED {
-                if let Some(old) = self.queued.pop_front() {
-                    signals.push(Signal::Closed {
-                        id: old.note.id,
-                        reason: CLOSED_EXPIRED,
-                    });
-                }
-            }
+            self.enqueue(Queued { note, deadline }, &mut signals);
         }
         (id, signals)
     }
@@ -213,7 +241,8 @@ impl Hub {
                 reason: CLOSED_BY_CALL,
             }];
         }
-        if self.shown.contains_key(&id) {
+        if let Some(shown) = self.shown.get_mut(&id) {
+            shown.unconfirmed = None;
             // The client closes it and reports back with the reason.
             let sent = self
                 .client
@@ -239,14 +268,19 @@ impl Hub {
         let mut signals = self.detach_current();
         self.last_generation += 1;
         let generation = self.last_generation;
-        self.client = Some(Client { generation, tx });
+        self.client = Some(Client {
+            generation,
+            tx,
+            sent: 0,
+            confirmed: 0,
+        });
         self.drop_expired(now, &mut signals);
         while let Some(Queued { mut note, deadline }) = self.queued.pop_front() {
             if let Some(deadline) = deadline {
                 let left = deadline.saturating_duration_since(now).as_millis();
                 note.expire_timeout = i32::try_from(left).unwrap_or(i32::MAX).max(1);
             }
-            if !self.send_to_client(&note) {
+            if !self.send_to_client(&note, deadline) {
                 self.queued.push_front(Queued { note, deadline });
                 break;
             }
@@ -269,18 +303,46 @@ impl Hub {
 
     fn detach_current(&mut self) -> Vec<Signal> {
         self.client = None;
-        self.shown
-            .drain()
-            .map(|(id, _)| Signal::Closed {
-                id,
-                reason: CLOSED_UNDEFINED,
-            })
-            .collect()
+        let mut signals = Vec::new();
+        let mut missed = Vec::new();
+        for (id, shown) in self.shown.drain() {
+            match shown.unconfirmed {
+                Some(unconfirmed) => missed.push(unconfirmed),
+                None => signals.push(Signal::Closed {
+                    id,
+                    reason: CLOSED_UNDEFINED,
+                }),
+            }
+        }
+        missed.sort_unstable_by_key(|&(sent, _)| sent);
+        for (_, queued) in missed {
+            self.enqueue(queued, &mut signals);
+        }
+        signals
+    }
+
+    /// The client got the oldest notification it had not confirmed yet.
+    fn client_confirmed(&mut self) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        client.confirmed += 1;
+        let confirmed = client.confirmed;
+        for shown in self.shown.values_mut() {
+            shown.unconfirmed.take_if(|(sent, _)| *sent <= confirmed);
+        }
     }
 
     /// The client closed notification `id` locally.
     fn client_closed(&mut self, generation: u64, id: u32, reason: u32) -> Vec<Signal> {
-        if !self.is_current(generation) || self.shown.remove(&id).is_none() {
+        if !self.is_current(generation) {
+            return Vec::new();
+        }
+        if id == CONFIRM_ID {
+            self.client_confirmed();
+            return Vec::new();
+        }
+        if self.shown.remove(&id).is_none() {
             return Vec::new();
         }
         let reason = if (1..=4).contains(&reason) {
@@ -294,11 +356,13 @@ impl Hub {
     /// Whether `key` is an action of notification `id` shown by client `generation`, and if
     /// so, the process that posted it.
     fn action_owner(&self, generation: u64, id: u32, key: &str) -> Option<Option<u32>> {
-        let keys = self
+        let shown = self
             .shown
             .get(&id)
             .filter(|_| self.is_current(generation))?;
-        keys.iter()
+        shown
+            .action_keys
+            .iter()
             .any(|k| k == key)
             .then(|| self.owners.get(&id).and_then(|o| o.pid))
     }
@@ -895,7 +959,19 @@ mod tests {
     }
 
     fn sent(rx: &mut mpsc::UnboundedReceiver<ControlMessage>) -> Vec<ControlMessage> {
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|msg| *msg != ControlMessage::CloseNotification { id: CONFIRM_ID })
+            .collect()
+    }
+
+    fn summaries(rx: &mut mpsc::UnboundedReceiver<ControlMessage>) -> Vec<String> {
+        sent(rx)
+            .into_iter()
+            .map(|msg| match msg {
+                ControlMessage::Notification(n) => n.summary,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
     }
 
     #[test]
@@ -995,6 +1071,7 @@ mod tests {
             },
         );
 
+        assert!(hub.client_closed(old, CONFIRM_ID, 3).is_empty());
         assert!(hub.client_action(old, id, "bogus".into(), None).is_empty());
         assert_eq!(hub.action_owner(old, id, "bogus"), None);
         assert_eq!(hub.action_owner(old, id, "default"), Some(Some(42)));
@@ -1070,6 +1147,59 @@ mod tests {
         hub.notify(now, note("a"), 0);
         assert_eq!(hub.queued.len(), 1);
         assert!(hub.shown.is_empty());
+    }
+
+    #[test]
+    fn notifications_a_client_never_confirmed_go_to_the_next_one() {
+        let mut hub = Hub::default();
+        let now = Instant::now();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (old, _) = hub.attach(now, tx);
+        let (seen, _) = hub.notify(now, note("seen"), 0);
+        let (updated, _) = hub.notify(now, note("before"), 0);
+        // Two confirmations; the client's link breaks before it gets the rest.
+        hub.client_closed(old, CONFIRM_ID, 3);
+        hub.client_closed(old, CONFIRM_ID, 3);
+        hub.notify(now, note("missed 1"), 0);
+        hub.notify(now, note("missed 2"), 0);
+        assert_eq!(hub.notify(now, note("after"), updated).0, updated);
+        let (withdrawn, _) = hub.notify(now, note("withdrawn"), 0);
+        hub.close(withdrawn);
+        let mut transient = note("transient");
+        transient.transient = true;
+        let (transient, _) = hub.notify(now, transient, 0);
+        let mut timed = note("expired");
+        timed.expire_timeout = 1000;
+        let (expired, _) = hub.notify(now, timed, 0);
+        assert_eq!(sent(&mut rx).len(), 9);
+
+        let mut closed = hub.detach(old);
+        closed.sort_by_key(|s| match s {
+            Signal::Closed { id, .. } | Signal::Action { id, .. } => *id,
+        });
+        let gone = |id| Signal::Closed {
+            id,
+            reason: CLOSED_UNDEFINED,
+        };
+        assert_eq!(closed, vec![gone(seen), gone(withdrawn), gone(transient)]);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (new, signals) = hub.attach(now + Duration::from_secs(10), tx);
+        assert_eq!(
+            signals,
+            vec![Signal::Closed {
+                id: expired,
+                reason: CLOSED_EXPIRED
+            }]
+        );
+        assert_eq!(summaries(&mut rx), ["missed 1", "missed 2", "after"]);
+
+        // Once confirmed, none is shown a third time.
+        for _ in 0..3 {
+            hub.client_closed(new, CONFIRM_ID, 3);
+        }
+        assert_eq!(hub.detach(new).len(), 3);
+        assert!(hub.queued.is_empty());
     }
 
     #[test]

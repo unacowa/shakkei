@@ -1,5 +1,19 @@
 //! H.264 4:4:4 pictures inside `SmartTile` packets, for changes too large for tiles.
 
+#![warn(
+    unsafe_op_in_unsafe_fn,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::panic,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
 use std::ffi::c_int;
 
 use anyhow::{bail, Context, Result};
@@ -31,11 +45,11 @@ impl Picture<'_> {
     /// # Safety
     /// Each plane must hold `height` rows of `width` bytes, `stride` apart, for the lifetime.
     unsafe fn from_raw(raw: &RawPlanes, width: usize, height: usize) -> Result<Self> {
-        if raw.data.iter().any(|p| p.is_null()) || raw.stride.iter().any(|&s| (s as usize) < width)
-        {
+        // Negative strides, of pictures stored upside down, become 0 and are refused.
+        let stride = raw.stride.map(|s| usize::try_from(s).unwrap_or(0));
+        if raw.data.iter().any(|p| p.is_null()) || stride.iter().any(|&s| s < width) {
             bail!("H.264 picture has no pixels");
         }
-        let stride = raw.stride.map(|s| s as usize);
         // SAFETY: guaranteed by the caller.
         let planes = std::array::from_fn(|i| unsafe {
             std::slice::from_raw_parts(raw.data[i], stride[i] * (height - 1) + width)
@@ -60,6 +74,7 @@ impl Picture<'_> {
         let out = out.as_chunks_mut::<4>().0;
         for (((o, &y), &cb), &cr) in out.iter_mut().zip(luma).zip(cb).zip(cr) {
             let (y, cb, cr) = (y as i32, cb as i32 - 128, cr as i32 - 128);
+            #[expect(clippy::cast_sign_loss, reason = "clamped to a byte first")]
             let clamp = |v: i32| v.clamp(0, 255) as u8;
             *o = [
                 clamp(y + ((121_609 * cb + 32_768) >> 16)),
@@ -115,7 +130,7 @@ impl<'a> Upscaler<'a> {
     /// Fill `out` with BGRA pixels of row `y`, blending each with its three nearest neighbours.
     pub(crate) fn write_row(&mut self, y: usize, out: &mut [u8]) {
         let near = y / 2;
-        let far = if y % 2 == 0 {
+        let far = if y.is_multiple_of(2) {
             near.saturating_sub(1)
         } else {
             (near + 1).min(self.picture.height - 1)
@@ -135,6 +150,10 @@ impl<'a> Upscaler<'a> {
             *m = 3 * n as u16 + f as u16;
         }
         let (left, mid, right) = (&self.mixed[..], &self.mixed[4..], &self.mixed[8..]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`mixed` is at most 4 * 255, so this is at most 255"
+        )]
         let mix = |a: u16, b: u16| ((3 * a + b + 8) >> 4) as u8;
         let pairs = left.as_chunks::<4>().0.iter();
         let pairs = pairs
@@ -169,7 +188,10 @@ pub(crate) fn keep_alpha(row: &mut [u8], old: &[u8]) {
 }
 
 fn threads() -> c_int {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) as c_int
+    const MOST: c_int = 8;
+    std::thread::available_parallelism().map_or(1, |n| {
+        c_int::try_from(n.get()).map_or(MOST, |n| n.min(MOST))
+    })
 }
 
 #[repr(C)]
@@ -208,18 +230,12 @@ impl Decoder {
 
     pub(crate) fn decode(&mut self, data: &[u8], width: u32, height: u32) -> Result<Picture<'_>> {
         let mut raw = RawPlanes::EMPTY;
-        let size = c_int::try_from(data.len()).context("H.264 picture too large")?;
+        let int = |n| c_int::try_from(n).context("H.264 picture too large");
+        let size = int(data.len())?;
+        let (columns, rows) = (int(width as usize)?, int(height as usize)?);
         // SAFETY: `data` holds `size` bytes, and the shim checks the picture's dimensions.
-        let ret = unsafe {
-            oriel_h264_dec_decode(
-                self.0,
-                data.as_ptr(),
-                size,
-                width as c_int,
-                height as c_int,
-                &mut raw,
-            )
-        };
+        let ret =
+            unsafe { oriel_h264_dec_decode(self.0, data.as_ptr(), size, columns, rows, &mut raw) };
         if ret < 0 {
             bail!("H.264 picture could not be decoded ({ret})");
         }
@@ -248,7 +264,12 @@ mod encoder {
     }
 
     unsafe extern "C" {
-        fn oriel_h264_enc_open(width: c_int, height: c_int, threads: c_int) -> *mut RawEncoder;
+        fn oriel_h264_enc_open(
+            width: c_int,
+            height: c_int,
+            threads: c_int,
+            compact: c_int,
+        ) -> *mut RawEncoder;
         fn oriel_h264_enc_close(enc: *mut RawEncoder);
         fn oriel_h264_enc_encode(
             enc: *mut RawEncoder,
@@ -264,6 +285,8 @@ mod encoder {
         raw: *mut RawEncoder,
         width: u32,
         height: u32,
+        /// Entropy coding with CABAC instead of CAVLC.
+        compact: bool,
         recon: RawPlanes,
     }
 
@@ -272,9 +295,13 @@ mod encoder {
     unsafe impl Send for Encoder {}
 
     impl Encoder {
-        pub(crate) fn new(width: u32, height: u32) -> Result<Self> {
+        /// `compact` pictures are smaller, but take longer on both sides the larger they are.
+        pub(crate) fn new(width: u32, height: u32, compact: bool) -> Result<Self> {
+            let int = |n| c_int::try_from(n).context("H.264 picture too large");
+            let (columns, rows) = (int(width)?, int(height)?);
             // SAFETY: plain call; the result is checked.
-            let raw = unsafe { oriel_h264_enc_open(width as c_int, height as c_int, threads()) };
+            let raw =
+                unsafe { oriel_h264_enc_open(columns, rows, threads(), c_int::from(compact)) };
             if raw.is_null() {
                 bail!("x264 cannot encode {width}x{height}");
             }
@@ -282,8 +309,13 @@ mod encoder {
                 raw,
                 width,
                 height,
+                compact,
                 recon: RawPlanes::EMPTY,
             })
+        }
+
+        pub(crate) fn is_compact(&self) -> bool {
+            self.compact
         }
 
         pub(crate) fn dimensions(&self) -> (u32, u32) {
@@ -301,6 +333,7 @@ mod encoder {
             if stride < self.width as usize || yuv.len() < stride * self.height as usize * 3 {
                 bail!("YUV picture is smaller than {}x{}", self.width, self.height);
             }
+            let row = c_int::try_from(stride).context("H.264 picture too large")?;
             self.recon = RawPlanes::EMPTY;
             let mut data = std::ptr::null();
             // SAFETY: `yuv` was checked to hold the three planes, which x264 only reads.
@@ -308,17 +341,18 @@ mod encoder {
                 oriel_h264_enc_encode(
                     self.raw,
                     yuv.as_ptr(),
-                    stride as c_int,
-                    qp as c_int,
+                    row,
+                    c_int::from(qp),
                     &mut data,
                     &mut self.recon,
                 )
             };
-            if size <= 0 || data.is_null() {
+            let len = usize::try_from(size).unwrap_or(0);
+            if len == 0 || data.is_null() {
                 bail!("x264 failed to encode a picture ({size})");
             }
-            // SAFETY: x264 lays out the picture's NAL units back to back, `size` bytes in all.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size as usize) });
+            // SAFETY: x264 lays out the picture's NAL units back to back, `len` bytes in all.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
             Ok(())
         }
 
@@ -334,5 +368,45 @@ mod encoder {
             // SAFETY: opened in `new`, closed once.
             unsafe { oriel_h264_enc_close(self.raw) }
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpu-encoder"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "small numbers chosen by the tests"
+)]
+mod tests {
+    use super::Encoder;
+
+    #[test]
+    fn pictures_shrink_with_their_quantizer() {
+        const SIZE: usize = 256;
+        // Detail that moves from picture to picture, so that each has something to encode.
+        let picture = |n: usize| -> Vec<u8> {
+            (0..SIZE * SIZE * 3)
+                .map(|i| {
+                    ((i + n * 7) as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .to_be_bytes()[0]
+                        / 2
+                })
+                .collect()
+        };
+        let mut encoder = Encoder::new(SIZE as u32, SIZE as u32, false).unwrap();
+        let mut size = |n, qp| {
+            let mut out = Vec::new();
+            encoder.encode(&picture(n), SIZE, qp, &mut out).unwrap();
+            out.len()
+        };
+        size(0, 22);
+        let sizes: Vec<usize> = [22, 28, 34, 40, 44]
+            .into_iter()
+            .enumerate()
+            .map(|(n, qp)| size(n + 1, qp))
+            .collect();
+        assert!(sizes.windows(2).all(|s| s[1] < s[0]), "{sizes:?}");
+        // Going back takes effect at once, too.
+        assert!(size(9, 22) > sizes[1]);
     }
 }

@@ -28,16 +28,6 @@ pub struct EncodedFrame {
     pub picture: Option<PendingPicture>,
 }
 
-/// Experimental: send scrolls as a move packet, then a detail packet.
-fn two_stage_scroll_enabled() -> bool {
-    std::env::var_os("ORIEL_SCROLL_TWO_STAGE").is_some_and(|v| v == "1")
-}
-
-/// Experimental: send changes of a large part of a window as H.264 pictures.
-fn h264_enabled() -> bool {
-    std::env::var_os("ORIEL_H264").is_some_and(|v| v == "1")
-}
-
 /// Codec-polymorphic per-window video encoder.
 pub enum WindowVideoEncoder {
     Lz4Delta(VideoEncoder),
@@ -49,12 +39,20 @@ impl WindowVideoEncoder {
         match codec {
             VideoCodec::SmartTile => {
                 let mut enc = SmartTileEncoder::new();
-                enc.set_two_stage_scroll(two_stage_scroll_enabled());
-                enc.set_h264(h264_enabled());
+                let performance = &oriel_proto::config::get().performance;
+                enc.set_h264(performance.h264);
+                enc.set_half_size(performance.half_size_scroll(), performance.preview_after());
                 enc.set_background_pictures(true);
                 Self::SmartTile(Box::new(enc))
             }
             _ => Self::Lz4Delta(VideoEncoder::new()),
+        }
+    }
+
+    /// See [`SmartTileEncoder::release_change_buffers`].
+    pub fn release_change_buffers(&mut self) {
+        if let Self::SmartTile(enc) = self {
+            enc.release_change_buffers();
         }
     }
 
@@ -138,16 +136,23 @@ impl WindowVideoEncoder {
         }
     }
 
-    /// Whether the last frame only moved a scroll and [`Self::encode_scroll_detail`] must follow.
-    pub fn scroll_detail_pending(&self) -> bool {
-        match self {
-            Self::Lz4Delta(_) => false,
-            Self::SmartTile(enc) => enc.scroll_detail_pending(),
+    /// See [`SmartTileEncoder::set_slow_network`].
+    pub fn set_slow_network(&mut self, slow: bool) {
+        if let Self::SmartTile(enc) = self {
+            enc.set_slow_network(slow);
         }
     }
 
-    /// Encode the rest of a scroll frame from the same `pixels`.
-    pub fn encode_scroll_detail(
+    /// See [`SmartTileEncoder::detail_pending`].
+    pub fn detail_pending(&self) -> bool {
+        match self {
+            Self::Lz4Delta(_) => false,
+            Self::SmartTile(enc) => enc.detail_pending(),
+        }
+    }
+
+    /// Encode the full picture after a preview, from the same `pixels`.
+    pub fn encode_detail(
         &mut self,
         width: u32,
         height: u32,
@@ -157,7 +162,7 @@ impl WindowVideoEncoder {
     ) -> Result<EncodedFrame> {
         match (self, pixels) {
             (Self::SmartTile(enc), FramePixels::Gpu(gpu_handle)) => {
-                let pkt = enc.encode_scroll_detail(&gpu_handle.as_texture_frame(), quality)?;
+                let pkt = enc.encode_detail(&gpu_handle.as_texture_frame(), quality)?;
                 Ok(EncodedFrame {
                     pts_ns,
                     width,
@@ -211,7 +216,7 @@ impl WindowVideoEncoder {
                     pts_ns,
                     width,
                     height,
-                    is_keyframe: false,
+                    is_keyframe: pkt.is_keyframe,
                     used_lossy: pkt.used_lossy,
                     had_copy_rect: false,
                     dirty_tiles: pkt.dirty_tiles,

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use oriel_proto::{DiscoveredSession, PortRange};
+use oriel_proto::{config, DiscoveredSession, PortRange};
 use serde::{Deserialize, Serialize};
 
 /// Which server session mode a host uses when connecting.
@@ -230,16 +230,8 @@ fn default_true() -> bool {
     true
 }
 
-/// The client's config directory (`$XDG_CONFIG_HOME/oriel`, else `~/.config/oriel`).
-fn config_dir() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(cfg) => Some(PathBuf::from(cfg).join("oriel")),
-        None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/oriel")),
-    }
-}
-
 pub fn settings_config_path() -> PathBuf {
-    config_dir().map_or_else(
+    config::dir().map_or_else(
         || PathBuf::from("oriel-settings.json"),
         |dir| dir.join("settings.json"),
     )
@@ -265,7 +257,7 @@ pub fn save_client_settings(settings: &ClientSettings) -> Result<()> {
 }
 
 pub fn hosts_config_path() -> PathBuf {
-    config_dir().map_or_else(
+    config::dir().map_or_else(
         || PathBuf::from("oriel-hosts.json"),
         |dir| dir.join("hosts.json"),
     )

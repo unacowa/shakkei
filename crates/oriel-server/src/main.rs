@@ -5,7 +5,8 @@
 //! and streams rootless windows, audio, and remote PTYs over QUIC.
 
 use oriel_server::{
-    attach_kwin, audio, compositor, flatpak_bwrap, gpu, quic, session, shell_env, wallet,
+    attach_kwin, audio, compositor, flatpak_bwrap, gpu, login_session, quic, session, shell_env,
+    wallet,
 };
 
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use oriel_proto::config;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -29,6 +31,8 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 /// TTL for single-use tokens minted via `attach` / control socket.
 const ATTACH_TOKEN_TTL: Duration = Duration::from_secs(60);
+/// Exit status of `attach --reconnect` when no server runs any more.
+const EXIT_SERVER_ENDED: i32 = 3;
 /// TTL for the initial single-use token in foreground mode.
 const FOREGROUND_TOKEN_TTL: Duration = Duration::from_secs(300);
 
@@ -61,6 +65,11 @@ struct Cli {
     /// from the Oriel client UI).
     #[arg(long)]
     allow_trace: bool,
+
+    /// Be the user's graphical session, using their own D-Bus, runtime directory and services
+    /// (run from a systemd user unit). Refuses to start next to another graphical session.
+    #[arg(long, conflicts_with = "attach_kwin")]
+    session: bool,
 
     /// Attach to an existing KWin Wayland session instead of starting an isolated compositor.
     #[arg(long)]
@@ -105,6 +114,11 @@ enum ServerSubcommand {
         #[arg(long, value_name = "SHA256", value_parser = parse_cert_fingerprint)]
         client_fp: Option<String>,
 
+        /// For a client making a lost connection again: exit with status 3 if no server runs
+        /// any more, and refuse the client if another one has connected in the meantime.
+        #[arg(long, conflicts_with = "replace")]
+        reconnect: bool,
+
         /// If the running server speaks a different protocol version than this binary (it
         /// is from an older or newer install), or serves a different `--session`, stop it
         /// and start the requested one. Its apps are closed.
@@ -128,6 +142,19 @@ enum ServerSubcommand {
     },
     /// Stop this user's running server, closing its apps.
     Stop,
+    /// List the open windows of this user's running server as JSON
+    /// (`[{"id", "title", "app_id", "pid"}]`).
+    Windows,
+    /// Ask windows of this user's running server to close, as their close buttons do. The app
+    /// decides what happens next: it may save its state and exit, or ask the user first.
+    CloseWindows {
+        /// Window IDs from `oriel-server windows`; all windows if none are given.
+        ids: Vec<oriel_proto::WindowId>,
+    },
+    /// Make sure a password store (`org.freedesktop.secrets`) runs on the user bus, starting one
+    /// in this user's running session if none does, and print its state as JSON. Fails if none
+    /// could be started. Apps started without theirs may drop what they had encrypted with it.
+    Secrets,
     /// Attach to a running server's live tracing stream without restarting it.
     Trace {
         /// Filter directive (e.g. `oriel_server::quic=debug`, `debug`).
@@ -147,6 +174,9 @@ enum ServerSubcommand {
         #[arg(long)]
         until_mark: bool,
     },
+    /// Show the settings in effect (from `~/.config/oriel/config.toml`) and any mistakes in
+    /// them. Fails if there are any.
+    Config,
     /// Print the environment for `attach`'s login-shell environment resolution.
     #[command(name = shell_env::PRINT_SUBCOMMAND, hide = true)]
     PrintShellEnv,
@@ -184,11 +214,29 @@ impl GpuArgs {
 }
 
 /// What `attach` asks the daemon for over the control socket, as one JSON line.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct ControlSockRequest {
     /// Client certificate fingerprint to bind the minted token to.
     #[serde(default)]
     client_fp: Option<String>,
+    /// See [`quic::TokenGrant::reconnect`].
+    #[serde(default)]
+    reconnect: bool,
+    /// Asks for a [`WindowList`] instead of connect details.
+    #[serde(default)]
+    windows: bool,
+    /// Asks these windows to close, or all of them if this is empty, and for a [`WindowList`]
+    /// of the ones that were asked.
+    #[serde(default)]
+    close: Option<Vec<oriel_proto::WindowId>>,
+    /// Asks for a password store to run, and for its [`wallet::WalletSnapshot`].
+    #[serde(default)]
+    secrets: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WindowList {
+    windows: Vec<compositor::WindowInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -235,9 +283,15 @@ impl Drop for AttachXferGuard {
 fn main() -> Result<()> {
     // Flatpak runs this binary as its bwrap in our sessions (see `flatpak_bwrap`).
     flatpak_bwrap::run_if_wrapper();
+    oriel_proto::heap::init();
     let cli = Cli::parse();
     if matches!(cli.subcommand, Some(ServerSubcommand::PrintShellEnv)) {
         return shell_env::print_env();
+    }
+    if matches!(cli.subcommand, Some(ServerSubcommand::Config)) {
+        let settings = config::load();
+        print!("{}", settings.describe(&["presence", "performance"]));
+        std::process::exit(i32::from(!settings.problems.is_empty()));
     }
     if let Some(ServerSubcommand::Trace {
         filter,
@@ -279,12 +333,17 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         host,
         no_xwayland,
         client_fp,
+        reconnect,
         replace,
         session,
         gpu,
     }) = cli.subcommand
     {
-        let request = ControlSockRequest { client_fp };
+        let request = ControlSockRequest {
+            client_fp,
+            reconnect,
+            ..Default::default()
+        };
         return run_attach(
             &host_runtime_dir,
             listen,
@@ -299,6 +358,49 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     }
     if let Some(ServerSubcommand::Sessions { json }) = cli.subcommand {
         return run_sessions(&host_runtime_dir, json).await;
+    }
+    let window_request = match &cli.subcommand {
+        Some(ServerSubcommand::Windows) => Some(ControlSockRequest {
+            windows: true,
+            ..Default::default()
+        }),
+        Some(ServerSubcommand::CloseWindows { ids }) => Some(ControlSockRequest {
+            close: Some(ids.clone()),
+            ..Default::default()
+        }),
+        _ => None,
+    };
+    if let Some(request) = window_request {
+        let list: WindowList =
+            query_control_socket(&session::control_socket_path(&host_runtime_dir), &request)
+                .await
+                .context("no Oriel server that can list windows is running for this user")?;
+        println!("{}", serde_json::to_string(&list.windows)?);
+        return Ok(());
+    }
+    if matches!(cli.subcommand, Some(ServerSubcommand::Secrets)) {
+        let request = ControlSockRequest {
+            secrets: true,
+            ..Default::default()
+        };
+        let status: wallet::WalletSnapshot =
+            query_control_socket(&session::control_socket_path(&host_runtime_dir), &request)
+                .await
+                .context("no Oriel server that can start a password store is running")?;
+        println!("{}", serde_json::to_string(&status)?);
+        // Without any password store installed there is nothing an app could lose.
+        let none_installed = matches!(
+            status.state,
+            oriel_proto::SecretsServiceState::Unavailable { .. }
+        );
+        let running = matches!(
+            status.state,
+            oriel_proto::SecretsServiceState::RunningHosted
+                | oriel_proto::SecretsServiceState::RunningExternal
+        );
+        std::process::exit(i32::from(
+            !(none_installed || running && status.error.is_none()),
+        ));
     }
     if matches!(cli.subcommand, Some(ServerSubcommand::Stop)) {
         let sock_path = session::control_socket_path(&host_runtime_dir);
@@ -330,6 +432,8 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter))
         .with(live_layer)
         .init();
+
+    config::load().install();
 
     let trace_sock = host_runtime_dir.join(oriel_proto::live_trace::SERVER_TRACE_SOCKET_NAME);
     let _live_trace_server = match oriel_proto::live_trace::LiveTraceServer::start(
@@ -434,6 +538,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             wayland_socket: kwin_cfg.wayland_socket.clone(),
             // Attached desktop owns its wallet; monitor only, never launch a hosted copy.
             daemon_bin: None,
+            kwallet_bin: None,
             daemon_args: Vec::new(),
             use_systemd_run: false,
         });
@@ -450,7 +555,11 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             active_session_id,
         )
     } else {
-        let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
+        let mut session_guard = if cli.session {
+            session::SessionGuard::init_login(&host_runtime_dir)?
+        } else {
+            session::SessionGuard::init(&host_runtime_dir)?
+        };
 
         // Start the isolated virtual-only PipeWire + WirePlumber + pipewire-pulse stack eagerly
         // so GUI apps, Flatpaks, and remote PTYs immediately see live audio sockets.
@@ -481,9 +590,14 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             session_dir = %session_guard.runtime_dir().display(),
             "headless Wayland compositor ready"
         );
-        session_guard.set_wayland_socket_and_start_portal(&comp_handle.socket_name);
-        let wayland_socket =
-            wallet::wayland_socket_path(session_guard.runtime_dir(), &comp_handle.socket_name);
+        session_guard
+            .set_wayland_socket_and_start_portal(&comp_handle.socket_name, !cli.no_xwayland);
+        let socket_dir = if cli.session {
+            host_runtime_dir.as_path()
+        } else {
+            session_guard.runtime_dir()
+        };
+        let wayland_socket = wallet::wayland_socket_path(socket_dir, &comp_handle.socket_name);
         let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
             &host_runtime_dir,
             wayland_socket,
@@ -511,12 +625,16 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     let owns_control_sock = Arc::new(AtomicBool::new(false));
     let sock_creds = Arc::clone(&creds);
     let sock_path_task = control_sock.clone();
+    let sock_cmd_tx = comp_handle.cmd_tx.clone();
+    let sock_wallet_mgr = Arc::clone(&wallet_mgr);
     let owns_flag = Arc::clone(&owns_control_sock);
     tokio::spawn(async move {
         if let Err(err) = run_control_socket(
             &sock_path_task,
             port,
             sock_creds,
+            sock_cmd_tx,
+            sock_wallet_mgr,
             active_session_id,
             owns_flag,
         )
@@ -585,6 +703,8 @@ async fn run_control_socket(
     sock_path: &Path,
     port: u16,
     creds: Arc<quic::EphemeralCredentials>,
+    cmd_tx: compositor::CommandSender,
+    wallet_mgr: Arc<wallet::WalletManager>,
     session_id: String,
     owns_control_sock: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -606,25 +726,34 @@ async fn run_control_socket(
     owns_control_sock.store(true, Ordering::SeqCst);
     info!(path = %sock_path.display(), "control Unix socket listening (mode 0600)");
     info!("run `oriel-server attach --host <addr>` to print a connect URI");
+    login_session::notify_ready();
 
     let session_id = Arc::new(session_id);
     loop {
         let (stream, _) = listener.accept().await?;
         let creds = Arc::clone(&creds);
         let session_id = Arc::clone(&session_id);
+        let cmd_tx = cmd_tx.clone();
+        let wallet_mgr = Arc::clone(&wallet_mgr);
         tokio::spawn(async move {
-            if let Err(err) = answer_control_request(stream, port, &creds, &session_id).await {
+            if let Err(err) =
+                answer_control_request(stream, port, &creds, &cmd_tx, &wallet_mgr, &session_id)
+                    .await
+            {
                 warn!(error = %err, "control socket request failed");
             }
         });
     }
 }
 
-/// Mint a token for one `attach` on the control socket and send it the connect details.
+/// Answer one request on the control socket: list or close windows, make sure a password store
+/// runs, or mint a token for one `attach` and send it the connect details.
 async fn answer_control_request(
     stream: UnixStream,
     port: u16,
     creds: &quic::EphemeralCredentials,
+    cmd_tx: &compositor::CommandSender,
+    wallet_mgr: &wallet::WalletManager,
     session_id: &str,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
@@ -639,12 +768,41 @@ async fn answer_control_request(
     }
     let request: ControlSockRequest =
         serde_json::from_str(line.trim()).context("invalid control socket request")?;
+    if request.windows || request.close.is_some() {
+        let (reply, windows) = tokio::sync::oneshot::channel();
+        let _ = cmd_tx.send(compositor::CompositorCommand::ListWindows { reply });
+        let mut windows = windows.await.context("this session cannot list windows")?;
+        if let Some(ids) = request.close {
+            windows.retain(|w| ids.is_empty() || ids.contains(&w.id));
+            for window in &windows {
+                let _ = cmd_tx.send(compositor::CompositorCommand::CloseWindow {
+                    window_id: window.id,
+                });
+            }
+        }
+        let list = WindowList { windows };
+        let mut json = serde_json::to_string(&list)?;
+        json.push('\n');
+        reader.get_mut().write_all(json.as_bytes()).await?;
+        return Ok(());
+    }
+    if request.secrets {
+        let mut json = serde_json::to_string(&wallet_mgr.keep_running().await)?;
+        json.push('\n');
+        reader.get_mut().write_all(json.as_bytes()).await?;
+        return Ok(());
+    }
     let client_fp = match request.client_fp {
         Some(fp) => Some(parse_cert_fingerprint(&fp).map_err(anyhow::Error::msg)?),
         None => None,
     };
     let token = generate_ephemeral_token().context("failed to generate CSPRNG session token")?;
-    creds.add_token(token.clone(), ATTACH_TOKEN_TTL, client_fp);
+    creds.add_token(
+        token.clone(),
+        ATTACH_TOKEN_TTL,
+        client_fp,
+        request.reconnect,
+    );
     let info = ControlSockInfo {
         port,
         fp: creds.cert_sha256_hex.clone(),
@@ -660,10 +818,11 @@ async fn answer_control_request(
 
 async fn run_sessions(host_runtime_dir: &Path, json: bool) -> Result<()> {
     let sock_path = session::control_socket_path(host_runtime_dir);
-    let active_id = query_control_socket(&sock_path, &ControlSockRequest { client_fp: None })
-        .await
-        .ok()
-        .and_then(|info| info.session_id);
+    let active_id =
+        query_control_socket::<ControlSockInfo>(&sock_path, &ControlSockRequest::default())
+            .await
+            .ok()
+            .and_then(|info| info.session_id);
     let host_dir = host_runtime_dir.to_path_buf();
     let sessions = tokio::task::spawn_blocking(move || {
         attach_kwin::discovery::discover_sessions(&host_dir, active_id.as_deref())
@@ -711,7 +870,9 @@ async fn run_attach(
     };
 
     let sock_path = session::control_socket_path(host_runtime_dir);
-    let mut running = query_control_socket(&sock_path, request).await.ok();
+    let mut running = query_control_socket::<ControlSockInfo>(&sock_path, request)
+        .await
+        .ok();
     if let Some(mismatch) = running.as_ref().and_then(protocol_mismatch) {
         let known = running.as_ref().is_some_and(|info| info.protocol.is_some());
         if !replace && !known {
@@ -777,6 +938,10 @@ async fn run_attach(
         }
         print_attach_uri(&host, listen, &info);
         return Ok(());
+    }
+    if request.reconnect {
+        eprintln!("the Oriel server has ended");
+        std::process::exit(EXIT_SERVER_ENDED);
     }
 
     let resolved = match resolved {
@@ -885,7 +1050,7 @@ async fn run_attach(
 
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(info) = query_control_socket(&sock_path, request).await {
+        if let Ok(info) = query_control_socket::<ControlSockInfo>(&sock_path, request).await {
             print_attach_uri(&host, listen, &info);
             return Ok(());
         }
@@ -995,10 +1160,10 @@ fn process_running(pid: i32) -> bool {
         .is_none_or(|state| state != 'Z' && state != 'X')
 }
 
-async fn query_control_socket(
+async fn query_control_socket<T: serde::de::DeserializeOwned>(
     path: &Path,
     request: &ControlSockRequest,
-) -> Result<ControlSockInfo> {
+) -> Result<T> {
     let mut stream = UnixStream::connect(path).await?;
     let mut json = serde_json::to_string(request)?;
     json.push('\n');
@@ -1006,9 +1171,7 @@ async fn query_control_socket(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
-    let info: ControlSockInfo =
-        serde_json::from_str(line.trim()).context("invalid control socket response")?;
-    Ok(info)
+    serde_json::from_str(line.trim()).context("invalid control socket response")
 }
 
 fn print_attach_uri(host: &Option<String>, listen: quic::ListenSpec, info: &ControlSockInfo) {

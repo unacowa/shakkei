@@ -56,7 +56,7 @@ impl Drop for RawModeGuard {
 fn current_winsize() -> (u16, u16) {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ as _, &mut ws) == 0
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
             && ws.ws_col > 0
             && ws.ws_row > 0
         {

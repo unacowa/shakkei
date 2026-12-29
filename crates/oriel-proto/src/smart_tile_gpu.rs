@@ -1351,12 +1351,12 @@ fn vulkan_adapter_drm_devs(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
         let mut props2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut drm_props);
         raw_inst.get_physical_device_properties2(phys, &mut props2);
         let primary = if drm_props.has_primary != 0 {
-            libc::makedev(drm_props.primary_major as _, drm_props.primary_minor as _) as u64
+            libc::makedev(drm_props.primary_major as _, drm_props.primary_minor as _)
         } else {
             0
         };
         let render = if drm_props.has_render != 0 {
-            libc::makedev(drm_props.render_major as _, drm_props.render_minor as _) as u64
+            libc::makedev(drm_props.render_major as _, drm_props.render_minor as _)
         } else {
             0
         };
@@ -1395,12 +1395,12 @@ impl SmartTileGpuEngine {
         self.drm_dev_id
     }
 
-    #[inline]
     /// Whether the CPU can map the buffers that shaders write to.
     pub fn maps_storage_buffers(&self) -> bool {
         self.maps_storage_buffers
     }
 
+    #[inline]
     pub fn supports_dmabuf(&self) -> bool {
         self.supports_dmabuf
     }

@@ -117,6 +117,7 @@ impl TestServer {
             oriel_server::quic::TokenGrant {
                 expires: Instant::now() + Duration::from_secs(60),
                 client_fp: client_fp.map(str::to_string),
+                reconnect: false,
             },
         );
         token
@@ -973,4 +974,332 @@ async fn detach_pty_sends_detached_and_allows_reattach() {
     oriel_proto::write_pty_message(&mut pty_send2, &PtyMessage::Close)
         .await
         .unwrap();
+}
+
+/// Read the frames of one video stream into `decoder` until they show `expected`.
+async fn read_until_shown(
+    video: &mut quinn::RecvStream,
+    decoder: &mut oriel_client::media::WindowVideoDecoder,
+    expected: &[u8],
+) -> bool {
+    use oriel_proto::read_video_frame_timed;
+    let mut first = true;
+    let wait = Duration::from_secs(10);
+    while let Ok(Ok(Some((header, payload, _)))) =
+        tokio::time::timeout(wait, read_video_frame_timed(video)).await
+    {
+        assert!(header.is_keyframe || !first, "a stream began in the middle");
+        first = false;
+        let frame = decoder
+            .decode(header.width, header.height, header.is_keyframe, &payload)
+            .unwrap();
+        if *frame.bgra == expected {
+            return true;
+        }
+    }
+    false
+}
+
+/// The server's half of recovering from a frame that the client cannot decode: it starts the
+/// window over on a new stream, although the app shows nothing new.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_sends_a_window_again_on_request() {
+    use oriel_client::media::WindowVideoDecoder;
+    use oriel_proto::{read_stream_header, write_control_message, ControlMessage, StreamHeader};
+
+    let server = start_server(AuthLimits::default()).await;
+    let (conn, mut send, _recv, codec) = oriel_client::quic::connect_and_auth(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        ClientRole::Display,
+        false,
+        1.0,
+        false,
+    )
+    .await
+    .unwrap();
+    let expected = pattern();
+    for round in 0..3 {
+        let mut video = tokio::time::timeout(Duration::from_secs(10), conn.accept_uni())
+            .await
+            .unwrap_or_else(|_| panic!("no video stream in round {round}"))
+            .unwrap();
+        assert!(matches!(
+            read_stream_header(&mut video).await.unwrap(),
+            StreamHeader::Video { window_id, .. } if window_id == WINDOW
+        ));
+        let mut decoder = WindowVideoDecoder::new(codec);
+        assert!(
+            read_until_shown(&mut video, &mut decoder, &expected).await,
+            "the window was not shown in round {round}"
+        );
+        // Unknown windows are ignored.
+        for window_id in [WINDOW + 1, WINDOW] {
+            write_control_message(&mut send, &ControlMessage::ResendWindow { window_id })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A server that speaks just enough of the protocol to show one window to one client.
+struct FakeServer {
+    addr: SocketAddr,
+    fingerprint: String,
+    endpoint: quinn::Endpoint,
+}
+
+impl FakeServer {
+    fn new() -> Self {
+        let creds =
+            generate_ephemeral_credentials("unused".into(), Duration::from_secs(1)).unwrap();
+        let listen = ListenSpec {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ports: None,
+        };
+        let endpoint = bind_endpoint(creds.server_config.clone(), listen).unwrap();
+        Self {
+            addr: endpoint.local_addr().unwrap(),
+            fingerprint: creds.cert_sha256_hex.clone(),
+            endpoint,
+        }
+    }
+
+    async fn accept(&self) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+        use oriel_proto::{read_protocol_preamble, write_control_message, ControlMessage};
+        let conn = self.endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        read_protocol_preamble(&mut recv).await.unwrap();
+        read_control_message(&mut recv).await.unwrap().unwrap();
+        let accepted = ControlMessage::AuthResponse {
+            accepted: true,
+            reason: None,
+            selected_codec: oriel_proto::VideoCodec::SmartTile,
+        };
+        write_control_message(&mut send, &accepted).await.unwrap();
+        (conn, send, recv)
+    }
+}
+
+fn resend_requested(message: &oriel_proto::ControlMessage) -> bool {
+    use oriel_proto::ControlMessage;
+    matches!(message, ControlMessage::ResendWindow { window_id } if *window_id == WINDOW)
+}
+
+/// Whether the client asks for the window again within `wait`.
+async fn asks_again(recv: &mut quinn::RecvStream, wait: Duration) -> bool {
+    tokio::time::timeout(wait, async {
+        while let Ok(Some(message)) = read_control_message(recv).await {
+            if resend_requested(&message) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn popup_or_window_frame(payload: &[u8], is_keyframe: bool) -> oriel_proto::VideoFrameHeader {
+    let rect = FrameRect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    oriel_proto::VideoFrameHeader {
+        pts_ns: 1,
+        width: WIDTH,
+        height: HEIGHT,
+        logical_width: WIDTH,
+        logical_height: HEIGHT,
+        geometry: rect,
+        input_bounds: rect,
+        opaque: FrameRect::NONE,
+        is_keyframe,
+        stats: Default::default(),
+        payload_len: payload.len() as u32,
+    }
+}
+
+async fn open_video(conn: &quinn::Connection) -> quinn::SendStream {
+    let mut video = conn.open_uni().await.unwrap();
+    let header = oriel_proto::StreamHeader::Video {
+        window_id: WINDOW,
+        codec: oriel_proto::VideoCodec::SmartTile,
+    };
+    oriel_proto::write_stream_header(&mut video, &header)
+        .await
+        .unwrap();
+    video
+}
+
+/// The client's half: it asks for the window again after a frame it cannot decode, shows what
+/// then comes, and gives up asking when that never helps.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_asks_again_for_a_window_it_cannot_decode() {
+    use oriel_proto::ControlMessage;
+    use oriel_proto::{smart_tile::SmartTileEncoder, write_control_message, write_video_frame};
+
+    let server = FakeServer::new();
+    let (ui_tx, ui_rx) = create_ui_channel();
+    let (_events, frames) = ui_rx.into_headless();
+    let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let client = tokio::spawn(oriel_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        "unused".into(),
+        false,
+        1.0,
+        false,
+        ui_tx,
+        ctrl_rx,
+        None,
+        None,
+    ));
+    let (conn, mut send, mut recv) = server.accept().await;
+    let created = ControlMessage::WindowCreated {
+        window_id: WINDOW,
+        title: "Loopback".into(),
+        app_id: "test.loopback".into(),
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    write_control_message(&mut send, &created).await.unwrap();
+
+    let before = vec![90u8; (WIDTH * HEIGHT * 4) as usize];
+    let after = pattern();
+    let shows = |expected: Vec<u8>| {
+        let frames = &frames;
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if frames.take(WINDOW).is_some_and(|f| *f.2 == expected) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    let garbage = [0x55u8; 40];
+
+    let mut video = open_video(&conn).await;
+    let keyframe = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &before, 95);
+    let header = popup_or_window_frame(&keyframe.payload, true);
+    write_video_frame(&mut video, &header, &keyframe.payload)
+        .await
+        .unwrap();
+    assert!(shows(before).await, "the first frame was not shown");
+    write_video_frame(
+        &mut video,
+        &popup_or_window_frame(&garbage, false),
+        &garbage,
+    )
+    .await
+    .unwrap();
+    assert!(
+        asks_again(&mut recv, Duration::from_secs(5)).await,
+        "the client did not ask for the window again"
+    );
+    let mut video = open_video(&conn).await;
+    let keyframe = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &after, 95);
+    let header = popup_or_window_frame(&keyframe.payload, true);
+    write_video_frame(&mut video, &header, &keyframe.payload)
+        .await
+        .unwrap();
+    assert!(shows(after.clone()).await, "the window did not recover");
+
+    // From here on nothing can be decoded.
+    let mut requests = 1;
+    loop {
+        // While the client still reads the stream; it stops when it asks.
+        let bad = popup_or_window_frame(&garbage, true);
+        let _ = write_video_frame(&mut video, &bad, &garbage).await;
+        if !asks_again(&mut recv, Duration::from_secs(1)).await {
+            break;
+        }
+        requests += 1;
+        assert!(requests < 20, "the client never stops asking");
+        video = open_video(&conn).await;
+    }
+    assert_eq!(requests, 5);
+
+    // A frame that can be decoded is shown nevertheless.
+    write_video_frame(&mut video, &header, &keyframe.payload)
+        .await
+        .unwrap();
+    assert!(shows(after).await, "the client gave up on the window");
+    client.abort();
+}
+
+/// The same for a popup, whose frames come over the control stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_asks_again_for_a_popup_it_cannot_decode() {
+    use oriel_proto::{smart_tile::SmartTileEncoder, write_control_message, ControlMessage};
+
+    let server = FakeServer::new();
+    let (ui_tx, ui_rx) = create_ui_channel();
+    let (_events, frames) = ui_rx.into_headless();
+    let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let client = tokio::spawn(oriel_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        "unused".into(),
+        false,
+        1.0,
+        false,
+        ui_tx,
+        ctrl_rx,
+        None,
+        None,
+    ));
+    let (_conn, mut send, mut recv) = server.accept().await;
+    let frame = |payload: Vec<u8>, is_keyframe| {
+        let header = popup_or_window_frame(&payload, is_keyframe);
+        ControlMessage::PopupFrame {
+            window_id: WINDOW,
+            width: WIDTH,
+            height: HEIGHT,
+            logical_width: WIDTH,
+            logical_height: HEIGHT,
+            geometry: header.geometry,
+            input_bounds: header.input_bounds,
+            opaque: header.opaque,
+            is_keyframe,
+            bgra: payload,
+        }
+    };
+    let expected = pattern();
+    let mut encoder = SmartTileEncoder::new();
+    let first = encoder.encode(WIDTH, HEIGHT, &vec![90u8; expected.len()], 95);
+    let change = encoder.encode(WIDTH, HEIGHT, &expected, 95);
+    assert!(first.is_keyframe && !change.is_keyframe);
+    for message in [
+        frame(first.payload, true),
+        frame(vec![0x55; 40], false),
+        // Already on its way when the client asks, and useless now.
+        frame(change.payload, false),
+    ] {
+        write_control_message(&mut send, &message).await.unwrap();
+    }
+    assert!(
+        asks_again(&mut recv, Duration::from_secs(5)).await,
+        "the client did not ask for the popup again"
+    );
+    assert!(
+        !asks_again(&mut recv, Duration::from_millis(500)).await,
+        "one lost frame made the client ask twice"
+    );
+    let whole = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &expected, 95);
+    write_control_message(&mut send, &frame(whole.payload, true))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !frames.take(WINDOW).is_some_and(|f| *f.2 == expected) {
+        assert!(Instant::now() < deadline, "the popup did not recover");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client.abort();
 }

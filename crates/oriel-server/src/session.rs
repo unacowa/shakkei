@@ -31,7 +31,9 @@ use tracing::{info, warn};
 #[derive(Debug, Clone)]
 pub struct SessionEnvInfo {
     pub runtime_dir: PathBuf,
-    pub portal_config_dir: PathBuf,
+    /// The session's own copy of the desktop settings. `None` in a login session, which uses
+    /// the user's (see [`crate::login_session`]).
+    pub portal_config_dir: Option<PathBuf>,
     pub dbus_address: Option<String>,
     pub wayland_socket: Option<OsString>,
     pub x11_display: Option<String>,
@@ -53,6 +55,18 @@ struct SyncedSettings {
     button_layout: String,
     accent_color: Option<[f64; 3]>,
     contrast: Option<u32>,
+}
+
+impl SyncedSettings {
+    /// What apps get until a client syncs its settings.
+    fn before_sync() -> Self {
+        Self {
+            scheme: None,
+            button_layout: DEFAULT_BUTTON_LAYOUT.to_string(),
+            accent_color: None,
+            contrast: None,
+        }
+    }
 }
 
 impl SessionEnvInfo {
@@ -161,31 +175,60 @@ pub struct SessionGuard {
     /// The file transfer mount in the session directory, unmounted once the session's
     /// processes are gone (they may have files open in it).
     xfer_mount: Option<Arc<oriel_proto::xfer_fuse::XferMount>>,
+    /// This is the user's graphical session, not a guest next to it.
+    login: bool,
     /// Exclusive `flock` on the session's lock file for the server's lifetime, telling
     /// other servers' [`reap_stale_sessions`] that this session is live.
     _lock: Option<fs::File>,
 }
 
 impl SessionGuard {
+    /// Become the user's graphical session (see [`crate::login_session`]): only a directory for
+    /// Oriel's own files, everything else is the user's.
+    pub fn init_login(host_runtime_dir: &Path) -> Result<Self> {
+        crate::login_session::refuse_second_session()?;
+        let dbus_address = crate::login_session::user_bus(host_runtime_dir)?;
+        let (runtime_dir, lock) = create_session_dir(host_runtime_dir)?;
+        std::env::remove_var("DISPLAY");
+        std::env::remove_var("XAUTHORITY");
+        let (xdg_current_desktop, _) = desktop_names();
+        let _ = SESSION_INFO.set(Mutex::new(SessionEnvInfo {
+            runtime_dir: runtime_dir.clone(),
+            portal_config_dir: None,
+            dbus_address: Some(dbus_address.clone()),
+            wayland_socket: None,
+            x11_display: None,
+            xauthority: None,
+            xdg_current_desktop: Some(xdg_current_desktop),
+            gtk_modules: None,
+            color_scheme: None,
+            button_layout: None,
+            accent_color: None,
+            contrast: None,
+        }));
+        write_desktop_settings(None, &SyncedSettings::before_sync());
+        if let Err(err) = crate::notifications::start(&dbus_address) {
+            warn!(error = %err, "notification service not started; remote apps cannot show notifications");
+        }
+        if let Err(err) = crate::settings_portal::start(&dbus_address) {
+            warn!(error = %err, "settings portal backend not started");
+        }
+        Ok(Self {
+            runtime_dir,
+            dbus_address: Some(dbus_address),
+            children: Vec::new(),
+            xfer_mount: None,
+            login: true,
+            _lock: lock,
+        })
+    }
+
     /// Create `<host_runtime_dir>/oriel-session-<pid>` (mode `0700`),
     /// switch this process's `XDG_RUNTIME_DIR` to it so Smithay & PipeWire bind
     /// their sockets inside the isolated session, and start a private D-Bus
     /// session bus.
     pub fn init(host_runtime_dir: &Path) -> Result<Self> {
-        reap_stale_sessions(host_runtime_dir);
-        let runtime_dir =
-            host_runtime_dir.join(format!("{SESSION_DIR_PREFIX}{}", std::process::id()));
-        if runtime_dir.exists() {
-            remove_session_dir(&runtime_dir).ok();
-        }
-        create_private_dir(&runtime_dir)?;
-        let lock = match lock_session_dir(&runtime_dir) {
-            Ok(lock) => Some(lock),
-            Err(err) => {
-                warn!(error = %err, "failed to lock session directory");
-                None
-            }
-        };
+        let (runtime_dir, lock) = create_session_dir(host_runtime_dir)?;
         create_private_dir(&runtime_dir.join("pulse"))?;
         link_dconf_runtime_dir(host_runtime_dir, &runtime_dir);
 
@@ -226,17 +269,8 @@ impl SessionGuard {
         let portal_config_dir = runtime_dir.join("portal-config");
         create_private_dir(&portal_config_dir)?;
 
-        let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let detected_backend = detect_portal_backend(inherited_desktop.as_deref());
-        let base_desktop = inherited_desktop.or_else(|| {
-            detected_backend.as_ref().map(|b| match b {
-                PortalBackend::Kde(_) => "KDE".to_string(),
-                PortalBackend::Gtk(_) => "GNOME".to_string(),
-            })
-        });
-        let xdg_current_desktop = Some(session_desktop_names(base_desktop.as_deref()));
+        let (xdg_current_desktop, detected_backend) = desktop_names();
+        let xdg_current_desktop = Some(xdg_current_desktop);
         let inherited_gtk_modules = std::env::var("GTK_MODULES").ok();
         let gtk_modules = build_gtk_modules(
             inherited_gtk_modules.as_deref(),
@@ -247,7 +281,7 @@ impl SessionGuard {
 
         let info = SessionEnvInfo {
             runtime_dir: runtime_dir.clone(),
-            portal_config_dir,
+            portal_config_dir: Some(portal_config_dir),
             dbus_address: dbus_address.clone(),
             wayland_socket: None,
             x11_display: None,
@@ -274,6 +308,7 @@ impl SessionGuard {
             dbus_address,
             children,
             xfer_mount: None,
+            login: false,
             _lock: lock,
         })
     }
@@ -290,17 +325,17 @@ impl SessionGuard {
     /// Record the Wayland socket name once the headless compositor is ready,
     /// sync the isolated activation environment into the private D-Bus daemon,
     /// and best-effort launch the detected portal backends + `xdg-desktop-portal`.
-    pub fn set_wayland_socket_and_start_portal(&mut self, socket_name: &OsStr) {
-        let portal_config_dir = if let Some(lock) = SESSION_INFO.get() {
-            if let Ok(mut guard) = lock.lock() {
-                guard.wayland_socket = Some(socket_name.to_os_string());
-                guard.portal_config_dir.clone()
-            } else {
-                self.runtime_dir.join("portal-config")
-            }
-        } else {
-            self.runtime_dir.join("portal-config")
-        };
+    ///
+    /// A login session is announced to the user's services instead, which start on demand.
+    pub fn set_wayland_socket_and_start_portal(&mut self, socket_name: &OsStr, xwayland: bool) {
+        if let Some(mut info) = SESSION_INFO.get().and_then(|lock| lock.lock().ok()) {
+            info.wayland_socket = Some(socket_name.to_os_string());
+        }
+        if self.login {
+            crate::login_session::announce(xwayland);
+            return;
+        }
+        let portal_config_dir = self.runtime_dir.join("portal-config");
 
         if self.dbus_address.is_some() {
             sync_dbus_activation_env();
@@ -388,6 +423,17 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
+        if self.login {
+            crate::login_session::withdraw();
+            // The process still holds the lock, so these are its own.
+            let host_runtime_dir = self.runtime_dir.parent().unwrap_or(&self.runtime_dir);
+            if let Some(socket) = session_env().and_then(|info| info.wayland_socket) {
+                let mut lock = socket.clone();
+                lock.push(".lock");
+                let _ = fs::remove_file(host_runtime_dir.join(socket));
+                let _ = fs::remove_file(host_runtime_dir.join(lock));
+            }
+        }
         for child in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
@@ -395,10 +441,13 @@ impl Drop for SessionGuard {
         crate::audio::shutdown_isolated_pipewire();
         // Daemons the private bus started on demand (xdg-desktop-portal, the at-spi bus)
         // are reparented to the user's systemd, not ours; stop them too.
-        terminate_processes(
-            &session_process_ids(&self.runtime_dir),
-            Duration::from_secs(2),
-        );
+        // A login session's are units of their own, which end with `graphical-session.target`.
+        if !self.login {
+            terminate_processes(
+                &session_process_ids(&self.runtime_dir),
+                Duration::from_secs(2),
+            );
+        }
         if let Some(mount) = self.xfer_mount.take() {
             mount.unmount();
         }
@@ -412,6 +461,25 @@ impl Drop for SessionGuard {
             }
         }
     }
+}
+
+/// Create this server's session directory and lock it, after cleaning up those of servers that
+/// are gone.
+fn create_session_dir(host_runtime_dir: &Path) -> Result<(PathBuf, Option<fs::File>)> {
+    reap_stale_sessions(host_runtime_dir);
+    let runtime_dir = host_runtime_dir.join(format!("{SESSION_DIR_PREFIX}{}", std::process::id()));
+    if runtime_dir.exists() {
+        remove_session_dir(&runtime_dir).ok();
+    }
+    create_private_dir(&runtime_dir)?;
+    let lock = match lock_session_dir(&runtime_dir) {
+        Ok(lock) => Some(lock),
+        Err(err) => {
+            warn!(error = %err, "failed to lock session directory");
+            None
+        }
+    };
+    Ok((runtime_dir, lock))
 }
 
 /// Name of the file transfer mount inside a session directory.
@@ -890,8 +958,26 @@ fn session_desktop_names(base: Option<&str>) -> String {
     names.join(":")
 }
 
+/// `XDG_CURRENT_DESKTOP` for this host's session, and the portal backend that goes with it.
+fn desktop_names() -> (String, Option<PortalBackend>) {
+    let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let detected_backend = detect_portal_backend(inherited_desktop.as_deref());
+    let base_desktop = inherited_desktop.or_else(|| {
+        detected_backend.as_ref().map(|b| match b {
+            PortalBackend::Kde(_) => "KDE".to_string(),
+            PortalBackend::Gtk(_) => "GNOME".to_string(),
+        })
+    });
+    (
+        session_desktop_names(base_desktop.as_deref()),
+        detected_backend,
+    )
+}
+
 /// Whether the `:`-separated desktop list `desktops` names `name` (ignoring case).
-fn desktop_list_has(desktops: &str, name: &str) -> bool {
+pub(crate) fn desktop_list_has(desktops: &str, name: &str) -> bool {
     desktops
         .split(':')
         .any(|d| d.trim().eq_ignore_ascii_case(name))
@@ -1078,15 +1164,7 @@ fn prepare_portal_config_dir(portal_config_dir: &Path, backend: Option<&PortalBa
     // Seed the titlebar button layout before the portal starts so apps get minimize and
     // maximize even if the client never syncs its own layout. The color scheme and theme
     // stay unset (schema defaults) until the client syncs one.
-    write_desktop_settings(
-        portal_config_dir,
-        &SyncedSettings {
-            scheme: None,
-            button_layout: DEFAULT_BUTTON_LAYOUT.to_string(),
-            accent_color: None,
-            contrast: None,
-        },
-    );
+    write_desktop_settings(Some(portal_config_dir), &SyncedSettings::before_sync());
 
     let portal_conf_dir = portal_config_dir.join("xdg-desktop-portal");
     if create_private_dir(&portal_conf_dir).is_ok() {
@@ -1128,6 +1206,11 @@ fn sync_dbus_activation_env() {
     }
 }
 
+/// Which D-Bus implementation the accessibility bus (at-spi2-core) runs. dbus-broker, the default
+/// on some distributions, starts its services through systemd, which the private bus does not
+/// reach: the registry would never come up and no app would be accessible.
+const AT_SPI_BUS_VAR: &str = "ATSPI_DBUS_IMPLEMENTATION";
+
 /// The command that hands the session's environment to the services the private bus
 /// starts, or `None` when the session has no private bus.
 ///
@@ -1135,6 +1218,7 @@ fn sync_dbus_activation_env() {
 /// (dbus-broker) passes the update on to the systemd user manager, so every unit the
 /// user starts later, in any session, would get Oriel's display and runtime directory.
 fn activation_env_command(info: &SessionEnvInfo) -> Option<Command> {
+    info.portal_config_dir.as_ref()?;
     let addr = info.dbus_address.as_deref()?;
     let mut cmd = Command::new("dbus-update-activation-environment");
     let mut vars = vec![
@@ -1144,6 +1228,7 @@ fn activation_env_command(info: &SessionEnvInfo) -> Option<Command> {
         "GTK_USE_PORTAL",
         "PULSE_SINK",
         "PULSE_SOURCE",
+        AT_SPI_BUS_VAR,
     ];
     if crate::audio::isolated_pw_runtime_dir().is_some() {
         vars.extend_from_slice(&["PIPEWIRE_RUNTIME_DIR", "PULSE_RUNTIME_PATH", "PULSE_SERVER"]);
@@ -1169,6 +1254,7 @@ fn activation_env_command(info: &SessionEnvInfo) -> Option<Command> {
 
     apply_env(&mut cmd, Some(info), None);
     cmd.env("DBUS_SESSION_BUS_ADDRESS", addr)
+        .env(AT_SPI_BUS_VAR, "dbus-daemon")
         .args(&vars)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1179,9 +1265,8 @@ fn activation_env_command(info: &SessionEnvInfo) -> Option<Command> {
 fn spawn_portal_process(
     bin: &Path,
     runtime_dir: &Path,
-    portal_config_dir: &Path,
     wayland_socket: &OsStr,
-    extra_env: &[(&str, &str)],
+    extra_env: &[(&str, &OsStr)],
     label: &str,
 ) -> Result<Child> {
     let mut cmd = Command::new(bin);
@@ -1190,8 +1275,7 @@ fn spawn_portal_process(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     apply_session_env(&mut cmd, Some(wayland_socket));
-    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("XDG_CONFIG_HOME", portal_config_dir);
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1216,14 +1300,17 @@ fn start_portal_backend(
     portal_config_dir: &Path,
     wayland_socket: &OsStr,
 ) -> Result<Child> {
-    let (bin, extra): (&Path, &[(&str, &str)]) = match backend {
-        PortalBackend::Kde(p) => (p, &[]),
-        PortalBackend::Gtk(p) => (p, &[("GSETTINGS_BACKEND", "keyfile")]),
+    let config_home = ("XDG_CONFIG_HOME", portal_config_dir.as_os_str());
+    let (bin, extra): (&Path, &[(&str, &OsStr)]) = match backend {
+        PortalBackend::Kde(p) => (p, &[config_home]),
+        PortalBackend::Gtk(p) => (
+            p,
+            &[config_home, ("GSETTINGS_BACKEND", OsStr::new("keyfile"))],
+        ),
     };
     spawn_portal_process(
         bin,
         runtime_dir,
-        portal_config_dir,
         wayland_socket,
         extra,
         "isolated portal backend started",
@@ -1333,6 +1420,21 @@ fn prepare_portal_definitions_dir(portal_config_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The variable that points xdg-desktop-portal at the session's `portals.conf`.
+///
+/// Apps the portal opens links with inherit its environment, so `XDG_CONFIG_HOME` must stay the
+/// user's: with the session's own, a browser would start on a new, empty profile.
+/// `XDG_DESKTOP_PORTAL_DIR` alone is enough whenever there is a definitions dir.
+fn portal_frontend_config<'a>(
+    portal_config_dir: &'a Path,
+    portal_definitions_dir: Option<&'a Path>,
+) -> (&'static str, &'a OsStr) {
+    match portal_definitions_dir {
+        Some(dir) => ("XDG_DESKTOP_PORTAL_DIR", dir.as_os_str()),
+        None => ("XDG_CONFIG_HOME", portal_config_dir.as_os_str()),
+    }
+}
+
 fn start_xdg_desktop_portal(
     runtime_dir: &Path,
     portal_config_dir: &Path,
@@ -1342,18 +1444,14 @@ fn start_xdg_desktop_portal(
     let Some(bin) = find_portal_binary() else {
         bail!("xdg-desktop-portal binary not found in /usr/libexec or /usr/lib");
     };
-    let definitions_dir = portal_definitions_dir.map(|d| d.to_string_lossy().into_owned());
-    let extra_env: Vec<(&str, &str)> = definitions_dir
-        .as_deref()
-        .map(|d| ("XDG_DESKTOP_PORTAL_DIR", d))
-        .into_iter()
-        .collect();
     spawn_portal_process(
         &bin,
         runtime_dir,
-        portal_config_dir,
         wayland_socket,
-        &extra_env,
+        &[portal_frontend_config(
+            portal_config_dir,
+            portal_definitions_dir,
+        )],
         "isolated xdg-desktop-portal started",
     )
 }
@@ -1403,7 +1501,9 @@ const DEFAULT_BUTTON_LAYOUT: &str = "appmenu:minimize,maximize,close";
 ///   backend, since xdg-desktop-portal forwards both backends' change signals;
 /// - `gtk-3.0`/`gtk-4.0` `settings.ini` (the dir is on apps' `XDG_CONFIG_DIRS`) for GTK
 ///   apps that read settings directly instead of through the portal.
-fn write_desktop_settings(portal_config_dir: &Path, synced: &SyncedSettings) {
+///
+/// A login session has only the first: the files are the user's own there.
+fn write_desktop_settings(portal_config_dir: Option<&Path>, synced: &SyncedSettings) {
     let SyncedSettings {
         scheme,
         ref button_layout,
@@ -1424,6 +1524,9 @@ fn write_desktop_settings(portal_config_dir: &Path, synced: &SyncedSettings) {
         accent_color,
         contrast,
     });
+    let Some(portal_config_dir) = portal_config_dir else {
+        return;
+    };
     let glib_dir = portal_config_dir.join("glib-2.0/settings");
     if create_private_dir(&glib_dir).is_ok() {
         let keyfile = format_gsettings_keyfile(scheme, has_breeze_gtk, button_layout);
@@ -1539,7 +1642,7 @@ const KGLOBAL_SETTINGS_CHANGED: &str = "4";
 /// dir, whether the session has a D-Bus, and the synced state.
 fn update_synced_settings(
     update: impl FnOnce(&mut SessionEnvInfo),
-) -> Option<(PathBuf, bool, SyncedSettings)> {
+) -> Option<(Option<PathBuf>, bool, SyncedSettings)> {
     let (portal_config_dir, has_dbus, synced) = {
         let lock = SESSION_INFO.get()?;
         let mut info = lock.lock().ok()?;
@@ -1550,7 +1653,7 @@ fn update_synced_settings(
             info.synced_settings(),
         )
     };
-    write_desktop_settings(&portal_config_dir, &synced);
+    write_desktop_settings(portal_config_dir.as_deref(), &synced);
     Some((portal_config_dir, has_dbus, synced))
 }
 
@@ -1574,9 +1677,11 @@ pub fn apply_color_scheme(scheme: u32) {
 
     // Update isolated kdeglobals for xdg-desktop-portal-kde and Qt/KDE apps. Notify them
     // even if the file is unchanged (a color scheme switch back to the same palette).
-    rewrite_kdeglobals(&portal_config_dir, &synced);
-    if has_dbus {
-        notify_kde_settings_changed();
+    if let Some(dir) = portal_config_dir {
+        rewrite_kdeglobals(&dir, &synced);
+        if has_dbus {
+            notify_kde_settings_changed();
+        }
     }
 
     info!(
@@ -1602,7 +1707,7 @@ pub fn apply_accent_color(rgb: Option<[f64; 3]>) {
     // Mirror the accent into kdeglobals: the KDE backend re-announces its accent (the
     // palette highlight) on every KGlobalSettings change, and xdg-desktop-portal forwards
     // that to apps unfiltered, so it must report the same accent as ours.
-    if rewrite_kdeglobals(&portal_config_dir, &synced) && has_dbus {
+    if portal_config_dir.is_some_and(|dir| rewrite_kdeglobals(&dir, &synced)) && has_dbus {
         notify_kde_settings_changed();
     }
     info!(
@@ -1805,6 +1910,17 @@ fn set_ini_value(existing: &str, section: &str, key: &str, value: &str) -> Strin
     out
 }
 
+/// The session's paths and displays as far as they are known.
+pub(crate) fn session_env() -> Option<SessionEnvInfo> {
+    let info = SESSION_INFO.get()?.lock().ok()?;
+    Some(info.clone())
+}
+
+/// Whether this is the user's graphical session, not a guest next to it.
+pub(crate) fn is_login_session() -> bool {
+    session_env().is_some_and(|info| info.portal_config_dir.is_none())
+}
+
 /// The isolated session's D-Bus address, if it has one.
 pub fn session_dbus_address() -> Option<String> {
     SESSION_INFO
@@ -1835,7 +1951,7 @@ pub fn flatpak_run_options(run_args: &[&str]) -> Vec<String> {
     let Some(dir) = SESSION_INFO
         .get()
         .and_then(|lock| lock.lock().ok())
-        .map(|info| info.portal_config_dir.clone())
+        .and_then(|info| info.portal_config_dir.clone())
     else {
         return Vec::new();
     };
@@ -2235,6 +2351,13 @@ pub fn apply_session_env(cmd: &mut Command, wayland_override: Option<&OsStr>) {
 /// [`apply_session_env`] for the session described by `info`.
 fn apply_env(cmd: &mut Command, info: Option<&SessionEnvInfo>, wayland_override: Option<&OsStr>) {
     strip_wrapper_env(cmd);
+    let portal_config_dir = match info {
+        Some(info) => match &info.portal_config_dir {
+            Some(dir) => dir.as_path(),
+            None => return crate::login_session::apply_env(cmd, info),
+        },
+        None => Path::new(""),
+    };
     cmd.env_remove("DISPLAY")
         .env_remove("XAUTHORITY")
         .env("XDG_SESSION_TYPE", "wayland")
@@ -2264,7 +2387,7 @@ fn apply_env(cmd: &mut Command, info: Option<&SessionEnvInfo>, wayland_override:
         }
         // Prepend our isolated portal-config dir to XDG_CONFIG_DIRS so Qt/KDE apps
         // pick up the synced BreezeDark/BreezeLight kdeglobals without mutating ~/.config.
-        let mut config_dirs = OsString::from(&info.portal_config_dir);
+        let mut config_dirs = OsString::from(portal_config_dir);
         config_dirs.push(":");
         match std::env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
             Some(existing) => config_dirs.push(existing),
@@ -2901,7 +3024,9 @@ mod tests {
     fn test_session_info(dbus_address: Option<&str>) -> SessionEnvInfo {
         SessionEnvInfo {
             runtime_dir: PathBuf::from("/run/user/1000/oriel/session-test"),
-            portal_config_dir: PathBuf::from("/run/user/1000/oriel/session-test/portal-config"),
+            portal_config_dir: Some(PathBuf::from(
+                "/run/user/1000/oriel/session-test/portal-config",
+            )),
             dbus_address: dbus_address.map(str::to_owned),
             wayland_socket: Some(OsString::from("wayland-test")),
             x11_display: None,
@@ -2964,6 +3089,26 @@ mod tests {
         assert_eq!(
             env_of(&cmd, "DBUS_SESSION_BUS_ADDRESS"),
             Some(info.dbus_address.as_deref().map(OsStr::new))
+        );
+        // The accessibility bus must not depend on the user's systemd.
+        assert!(cmd.get_args().any(|arg| arg == AT_SPI_BUS_VAR));
+        assert_eq!(
+            env_of(&cmd, AT_SPI_BUS_VAR),
+            Some(Some(OsStr::new("dbus-daemon")))
+        );
+    }
+
+    #[test]
+    fn apps_the_portal_starts_keep_the_users_config_dir() {
+        let (config, definitions) = (Path::new("/s/portal-config"), Path::new("/s/portals"));
+        assert_eq!(
+            portal_frontend_config(config, Some(definitions)),
+            ("XDG_DESKTOP_PORTAL_DIR", definitions.as_os_str())
+        );
+        // Without definitions there is no other way to its settings.
+        assert_eq!(
+            portal_frontend_config(config, None),
+            ("XDG_CONFIG_HOME", config.as_os_str())
         );
     }
 

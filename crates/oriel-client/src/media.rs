@@ -21,14 +21,21 @@ pub struct DecodedFrame {
 /// Codec-polymorphic per-window video decoder.
 pub enum WindowVideoDecoder {
     Lz4Delta(VideoDecoder),
-    SmartTile(SmartTileDecoder),
+    SmartTile(Box<SmartTileDecoder>),
 }
 
 impl WindowVideoDecoder {
     pub fn new(codec: VideoCodec) -> Self {
         match codec {
-            VideoCodec::SmartTile => Self::SmartTile(SmartTileDecoder::new()),
+            VideoCodec::SmartTile => Self::SmartTile(Box::new(SmartTileDecoder::new())),
             _ => Self::Lz4Delta(VideoDecoder::new()),
+        }
+    }
+
+    /// See [`SmartTileDecoder::release_spare_frames`].
+    pub fn release_spare_frames(&mut self) {
+        if let Self::SmartTile(dec) = self {
+            dec.release_spare_frames();
         }
     }
 

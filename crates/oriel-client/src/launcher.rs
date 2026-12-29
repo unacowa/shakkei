@@ -34,7 +34,7 @@ mod cli_ui {
     use crate::quic::{self, LauncherNetEvent};
     use crate::window::{self, ClientUiEvent};
 
-    pub fn run(cli_max_scale: Option<RenderScaleCap>) -> Result<()> {
+    pub(crate) fn run(cli_max_scale: Option<RenderScaleCap>) -> Result<()> {
         let global_max_scale = load_client_settings().max_scale;
         println!("Oriel Launcher (built without `gtk4` feature; using interactive CLI)");
         let mut hosts = load_hosts();

@@ -11,11 +11,23 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[workspace.lints.rust]
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+
 [workspace.lints.clippy]
 # Codec, compositor and stream-setup functions naturally take many parameters
 # and return tuples; restructuring them for these lints hurts readability.
 too_many_arguments = "allow"
 type_complexity = "allow"
+await_holding_lock = "warn"
+dbg_macro = "warn"
+get_unwrap = "warn"
+large_futures = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+todo = "warn"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -42,6 +54,7 @@ sha2 = "0.11"
 smithay = { git = "https://github.com/Smithay/smithay", rev = "46643d204d61eef18bfb17faa814559af70504ed", default-features = false, features = ["wayland_frontend", "desktop", "xwayland", "backend_drm", "backend_egl", "renderer_gl"] }
 smithay-client-toolkit = "0.21"
 tokio = { version = "1.40", features = ["full"] }
+toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"

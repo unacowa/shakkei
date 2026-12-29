@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use crate::stats;
 use anyhow::{bail, Context, Result};
+use oriel_proto::config;
 use oriel_proto::smart_tile::packet_codec;
 use oriel_proto::{
     is_valid_accent_color, is_valid_button_layout, read_audio_packet, read_control_message,
-    read_stream_header, read_video_frame, write_audio_packet, write_control_message,
+    read_stream_header, read_video_frame_timed, write_audio_packet, write_control_message,
     write_protocol_preamble, write_stream_header, AudioPacketHeader, ClientRole, ControlMessage,
-    LaunchState, RemoteAppEntry, StreamHeader, VideoCodec, WindowId, CLOSE_CODE_PROTOCOL_MISMATCH,
-    CLOSE_CODE_SUPERSEDED,
+    LaunchState, RemoteAppEntry, StreamHeader, VideoCodec, WindowId, AUTH_REASON_TAKEN,
+    CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
 };
 use quinn::{ClientConfig, ConnectionError, Endpoint, TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -26,6 +27,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::audio::{start_mic_capture, AudioPlaybackSink};
+use crate::link::{KEEP_ALIVE, LOST_AFTER};
 use crate::media::WindowVideoDecoder;
 use crate::window::{ClientUiEvent, UiSender};
 
@@ -140,6 +142,16 @@ impl std::fmt::Display for SessionTakenOver {
 
 impl std::error::Error for SessionTakenOver {}
 
+/// The server speaks another protocol version, so there is no use in trying again.
+#[derive(Debug, Clone, Copy)]
+pub struct OtherVersion;
+
+impl std::fmt::Display for OtherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server speaks another protocol version")
+    }
+}
+
 /// Whether the server closed `conn` because another display client took over.
 fn closed_as_superseded(conn: &quinn::Connection) -> bool {
     matches!(
@@ -148,6 +160,14 @@ fn closed_as_superseded(conn: &quinn::Connection) -> bool {
             if close.error_code == VarInt::from_u32(CLOSE_CODE_SUPERSEDED)
     )
 }
+
+/// An authenticated connection, its control stream, and the codec the server chose.
+pub type Connected = (
+    quinn::Connection,
+    quinn::SendStream,
+    quinn::RecvStream,
+    VideoCodec,
+);
 
 /// Establish a QUIC connection to `server_addr`, presenting this process's client
 /// certificate and accepting only a server certificate with SHA-256 `fingerprint_sha256`.
@@ -178,8 +198,8 @@ pub async fn connect_raw(
     transport.send_window(4 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(256 * 1024));
     transport.datagram_send_buffer_size(64 * 1024);
-    transport.keep_alive_interval(Some(Duration::from_secs(3)));
-    if let Ok(idle) = Duration::from_secs(10).try_into() {
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    if let Ok(idle) = LOST_AFTER.try_into() {
         transport.max_idle_timeout(Some(idle));
     }
     client_config.transport_config(Arc::new(transport));
@@ -212,12 +232,7 @@ pub async fn connect_and_auth(
     enable_audio_bridge: bool,
     initial_scale: f64,
     start_detached: bool,
-) -> Result<(
-    quinn::Connection,
-    quinn::SendStream,
-    quinn::RecvStream,
-    VideoCodec,
-)> {
+) -> Result<Connected> {
     let conn = connect_raw(server_addr, fingerprint_sha256).await?;
 
     let (mut send, mut recv) = conn
@@ -257,6 +272,11 @@ pub async fn connect_and_auth(
             accepted: false,
             reason,
             ..
+        }) if reason.as_deref() == Some(AUTH_REASON_TAKEN) => return Err(SessionTakenOver.into()),
+        Some(ControlMessage::AuthResponse {
+            accepted: false,
+            reason,
+            ..
         }) => {
             bail!(
                 "server rejected authentication: {}",
@@ -282,6 +302,7 @@ fn auth_read_error(conn: &quinn::Connection, err: anyhow::Error) -> anyhow::Erro
                  restart it with the installed version (this closes its apps)",
                 String::from_utf8_lossy(&close.reason)
             )
+            .context(OtherVersion)
         }
         // Servers older than protocol version 9 do not understand the preamble and drop
         // the connection without a reason.
@@ -629,12 +650,63 @@ fn spawn_audio_datagram_reader(
     })
 }
 
+/// What the arrival times of frames are counted from.
+static RECEIVE_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Asks the server for the whole picture of a window again after a frame that could not be
+/// decoded, like a video call asks for a keyframe. What is wrong with every frame does not
+/// get better by asking, so a window only gets so many requests in a while.
+#[derive(Default)]
+struct ResendRequests {
+    sent: std::collections::HashMap<WindowId, Vec<std::time::Instant>>,
+}
+
+type SharedResendRequests = Arc<std::sync::Mutex<ResendRequests>>;
+
+impl ResendRequests {
+    const MOST: usize = 5;
+    const WITHIN: Duration = Duration::from_secs(60);
+
+    /// Whether to ask now. If not, the window is as good as it gets until later frames.
+    fn allow(&mut self, window_id: WindowId, now: std::time::Instant) -> bool {
+        self.sent.retain(|_, sent| {
+            sent.retain(|at| now.saturating_duration_since(*at) < Self::WITHIN);
+            !sent.is_empty()
+        });
+        let sent = self.sent.entry(window_id).or_default();
+        let allowed = sent.len() < Self::MOST;
+        if allowed {
+            sent.push(now);
+        }
+        allowed
+    }
+}
+
+/// Ask the server for a window or popup again, if that may still help.
+fn request_resend(
+    requests: &SharedResendRequests,
+    ctrl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    window_id: WindowId,
+) -> bool {
+    let now = std::time::Instant::now();
+    let allowed = requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(window_id, now);
+    allowed
+        && ctrl_tx
+            .send(ControlMessage::ResendWindow { window_id })
+            .is_ok()
+}
+
 /// Accept the server's unidirectional streams (window video, audio playback) and serve
 /// each in a task of its own until the connection closes.
 fn spawn_uni_stream_acceptor(
     conn: quinn::Connection,
     ui_tx: UiSender,
-    frame_ack_tx: mpsc::UnboundedSender<(WindowId, u64)>,
+    frame_ack_tx: mpsc::UnboundedSender<ControlMessage>,
+    resend_requests: SharedResendRequests,
     traffic: Arc<crate::traffic::TrafficMeter>,
     audio_sinks: AudioSinkMap,
 ) -> tokio::task::JoinHandle<()> {
@@ -647,6 +719,7 @@ fn spawn_uni_stream_acceptor(
                 conn.clone(),
                 ui_tx.clone(),
                 frame_ack_tx.clone(),
+                Arc::clone(&resend_requests),
                 Arc::clone(&traffic),
                 Arc::clone(&audio_sinks),
             ));
@@ -669,13 +742,13 @@ impl VideoFramePacer {
     fn pace_delay(&mut self, pts_ns: u64, is_keyframe: bool, now: std::time::Instant) -> Duration {
         const MIN_STREAM_DT_NS: u64 = 8_000_000; // 8 ms (<= 125 fps)
         const MAX_STREAM_DT_NS: u64 = 55_000_000; // 55 ms (>= ~18 fps)
-        const MAX_WAIT: Duration = Duration::from_millis(24);
+        let max_wait = Duration::from_millis(config::get().client.max_smoothing_ms.into());
         /// Frames that set the pace. The delay most of them keep is enough: following the
         /// slowest one would hold back all the others.
         const RECENT: usize = 30;
 
-        // The server sends what a scroll move left out one nanosecond after the move: show it at
-        // once, and keep pacing the next frame against the move.
+        // The server sends the full picture one nanosecond after its preview: show it at once, and
+        // keep pacing the next frame against the preview.
         if !is_keyframe && self.last_pts_ns.is_some_and(|prev| pts_ns == prev + 1) {
             return Duration::ZERO;
         }
@@ -694,7 +767,7 @@ impl VideoFramePacer {
         let mut sorted: Vec<i64> = self.delays_ns.iter().copied().collect();
         sorted.sort_unstable();
         let target_ns = sorted[sorted.len() * 3 / 4];
-        Duration::from_nanos((target_ns - delay_ns).max(0) as u64).min(MAX_WAIT)
+        Duration::from_nanos((target_ns - delay_ns).max(0) as u64).min(max_wait)
     }
 }
 
@@ -704,7 +777,8 @@ async fn serve_uni_stream(
     mut recv_uni: quinn::RecvStream,
     conn: quinn::Connection,
     tx: UiSender,
-    ack_tx: mpsc::UnboundedSender<(WindowId, u64)>,
+    ack_tx: mpsc::UnboundedSender<ControlMessage>,
+    resend_requests: SharedResendRequests,
     traffic: Arc<crate::traffic::TrafficMeter>,
     audio_sinks: AudioSinkMap,
 ) {
@@ -774,14 +848,57 @@ async fn serve_uni_stream(
 
             let mut decoder = Some(WindowVideoDecoder::new(codec));
             let mut pacer = VideoFramePacer::default();
-            loop {
-                let (hdr, payload) = match read_video_frame(&mut recv_uni).await {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => break,
-                    Err(err) => {
-                        warn!(window_id, error = %err, "video stream read error");
-                        break;
+            // Receive while the previous frame is being decoded, so arrival times are the
+            // network's own.
+            let (received_tx, mut received_rx) = mpsc::channel(1);
+            let receiver = {
+                let ack_tx = ack_tx.clone();
+                let epoch = *RECEIVE_EPOCH;
+                tokio::spawn(async move {
+                    loop {
+                        match read_video_frame_timed(&mut recv_uni).await {
+                            Ok(Some((hdr, payload, first))) => {
+                                let ns = |t: std::time::Instant| {
+                                    t.saturating_duration_since(epoch).as_nanos() as u64
+                                };
+                                let _ = ack_tx.send(ControlMessage::FrameArrived {
+                                    window_id,
+                                    pts_ns: hdr.pts_ns,
+                                    first_ns: ns(first),
+                                    last_ns: ns(std::time::Instant::now()),
+                                });
+                                if received_tx.send((hdr, payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!(window_id, error = %err, "video stream read error");
+                                break;
+                            }
+                        }
                     }
+                })
+            };
+            // Like the server's encoder, keep the buffers of a large change for a while only.
+            const LARGE_CHANGE_TILES: usize = 256;
+            const SPARE_FRAMES_TTL: Duration = Duration::from_secs(60);
+            let mut release_frames_at: Option<tokio::time::Instant> = None;
+            loop {
+                let received = match release_frames_at {
+                    Some(at) => tokio::time::timeout_at(at, received_rx.recv()).await,
+                    None => Ok(received_rx.recv().await),
+                };
+                let Ok(received) = received else {
+                    release_frames_at = None;
+                    if let Some(dec) = &mut decoder {
+                        dec.release_spare_frames();
+                    }
+                    tokio::task::spawn_blocking(oriel_proto::heap::trim);
+                    continue;
+                };
+                let Some((hdr, payload)) = received else {
+                    break;
                 };
                 traffic.add_window(window_id, payload.len());
                 if stats::visible() {
@@ -810,17 +927,25 @@ async fn serve_uni_stream(
                     Ok(pair) => pair,
                     Err(err) => {
                         warn!(window_id, error = %err, "video decoder task panicked");
+                        request_resend(&resend_requests, &ack_tx, window_id);
                         break;
                     }
                 };
                 decoder = Some(dec);
                 match frame_res {
                     Ok(frame) => {
+                        if frame.damage.is_empty() || frame.damage.len() >= LARGE_CHANGE_TILES {
+                            release_frames_at =
+                                Some(tokio::time::Instant::now() + SPARE_FRAMES_TTL);
+                        }
                         stats::decoded(window_id, hdr.stats.follow_up, received.elapsed());
                         // Ack immediately after decode so presentation pacing never stalls
                         // the server's in-flight pipeline, and hand off to the presenter task
                         // so sleeping never delays reading/decoding the next frame.
-                        let _ = ack_tx.send((window_id, hdr.pts_ns));
+                        let _ = ack_tx.send(ControlMessage::FrameAck {
+                            window_id,
+                            pts_ns: hdr.pts_ns,
+                        });
                         let now = std::time::Instant::now();
                         let wait = pacer.pace_delay(hdr.pts_ns, hdr.is_keyframe, now);
                         let mut paced = PacedFrame {
@@ -878,9 +1003,18 @@ async fn serve_uni_stream(
                         }
                         notify.notify_one();
                     }
-                    Err(err) => warn!(window_id, error = %err, "video decode error"),
+                    Err(err) => {
+                        // The later frames build on this one. The window starts over on a new
+                        // stream, and until then shows the last good frame.
+                        let asked = request_resend(&resend_requests, &ack_tx, window_id);
+                        warn!(window_id, error = %err, asked, "video decode error");
+                        if asked {
+                            break;
+                        }
+                    }
                 }
             }
+            receiver.abort();
             presenter.abort();
         }
         Ok(StreamHeader::AudioPlayback) => match AudioPlaybackSink::new() {
@@ -940,11 +1074,11 @@ pub async fn run_client(
     initial_scale: f64,
     start_detached: bool,
     ui_tx: UiSender,
-    mut ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
     launcher_tx: Option<mpsc::UnboundedSender<LauncherNetEvent>>,
     pty_socket_path: Option<PathBuf>,
 ) -> Result<()> {
-    let (conn, mut send, mut recv, selected_codec) = connect_and_auth(
+    let connected = connect_and_auth(
         server_addr,
         fingerprint_sha256,
         token,
@@ -954,6 +1088,46 @@ pub async fn run_client(
         start_detached,
     )
     .await?;
+    let end = run_session(
+        connected,
+        enable_audio_bridge,
+        ui_tx.clone(),
+        ctrl_rx,
+        launcher_tx,
+        pty_socket_path,
+    )
+    .await;
+    let _ = ui_tx.send(ClientUiEvent::Disconnected);
+    end
+}
+
+/// Connect as the display client, with sound.
+pub(crate) async fn connect_display(
+    server_addr: SocketAddr,
+    fingerprint_sha256: String,
+    token: String,
+) -> Result<Connected> {
+    connect_and_auth(
+        server_addr,
+        fingerprint_sha256,
+        token,
+        ClientRole::Display,
+        true,
+        1.0,
+        false,
+    )
+    .await
+}
+
+/// Run the session on a connection until it ends.
+pub(crate) async fn run_session(
+    (conn, mut send, mut recv, selected_codec): Connected,
+    enable_audio_bridge: bool,
+    ui_tx: UiSender,
+    mut ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    launcher_tx: Option<mpsc::UnboundedSender<LauncherNetEvent>>,
+    pty_socket_path: Option<PathBuf>,
+) -> Result<()> {
     // Forget the connection's cancelled and paused files however this returns.
     let _forget_transfers = oriel_proto::transfers::ConnectionGuard::new(conn.stable_id());
     if let Some(tx) = &launcher_tx {
@@ -994,7 +1168,7 @@ pub async fn run_client(
     let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
 
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
-    let (frame_ack_tx, mut frame_ack_rx) = mpsc::unbounded_channel::<(WindowId, u64)>();
+    let (frame_ack_tx, mut frame_ack_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
     // Task: forward local input/resize/close/theme/frame-ack messages to server control stream.
     let (ctrl_closed_tx, mut ctrl_closed_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1036,10 +1210,7 @@ pub async fn run_client(
                     }
                     Some(msg) = theme_rx.recv() => msg,
                     Some(msg) = notify_reply_rx.recv() => msg,
-                    Some((window_id, pts_ns)) = frame_ack_rx.recv() => ControlMessage::FrameAck {
-                        window_id,
-                        pts_ns,
-                    },
+                    Some(msg) = frame_ack_rx.recv() => msg,
                 };
                 if let ControlMessage::StreamLimits(limits) = &msg {
                     transfer_limiter.set_rate_bps(limits.sanitized().transfer_bps);
@@ -1063,10 +1234,12 @@ pub async fn run_client(
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let audio_dgram_task =
         spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks), Arc::clone(&traffic));
+    let resend_requests = SharedResendRequests::default();
     let uni_task = spawn_uni_stream_acceptor(
         conn.clone(),
         ui_tx.clone(),
         frame_ack_tx.clone(),
+        Arc::clone(&resend_requests),
         Arc::clone(&traffic),
         audio_sinks,
     );
@@ -1074,6 +1247,8 @@ pub async fn run_client(
     // Read server control events and dispatch to Wayland UI thread.
     let mut popup_decoders: std::collections::HashMap<WindowId, WindowVideoDecoder> =
         std::collections::HashMap::new();
+    // Popups that wait for a new keyframe after a frame that could not be decoded.
+    let mut lost_popups = std::collections::HashSet::new();
     let mut server_mic_wanted = false;
     let mut mic_cfg_rx = crate::audio::subscribe_mic_config();
 
@@ -1237,6 +1412,12 @@ pub async fn run_client(
                     bgra,
                 } => {
                     traffic.add_window(window_id, bgra.len());
+                    if lost_popups.contains(&window_id) {
+                        if !is_keyframe {
+                            continue;
+                        }
+                        lost_popups.remove(&window_id);
+                    }
                     let decoder = popup_decoders
                         .entry(window_id)
                         .or_insert_with(|| WindowVideoDecoder::new(selected_codec));
@@ -1255,7 +1436,14 @@ pub async fn run_client(
                                 frame.damage,
                             );
                         }
-                        Err(err) => warn!(window_id, error = %err, "popup decode error"),
+                        Err(err) => {
+                            let asked = request_resend(&resend_requests, &frame_ack_tx, window_id);
+                            warn!(window_id, error = %err, asked, "popup decode error");
+                            if asked {
+                                popup_decoders.remove(&window_id);
+                                lost_popups.insert(window_id);
+                            }
+                        }
                     }
                 }
                 ControlMessage::StartMove { window_id } => {
@@ -1299,6 +1487,9 @@ pub async fn run_client(
                         modal,
                     });
                 }
+                ControlMessage::TextField { window_id, field } => {
+                    let _ = ui_tx.send(ClientUiEvent::TextField { window_id, field });
+                }
                 ControlMessage::SetDecorationMode {
                     window_id,
                     server_side,
@@ -1310,6 +1501,7 @@ pub async fn run_client(
                 }
                 ControlMessage::WindowClosed { window_id } => {
                     popup_decoders.remove(&window_id);
+                    lost_popups.remove(&window_id);
                     traffic.window_closed(window_id);
                     let _ = ui_tx.send(ClientUiEvent::WindowClosed { window_id });
                 }
@@ -1498,7 +1690,6 @@ pub async fn run_client(
 
     let taken_over = closed_as_superseded(&conn);
     conn.close(0u32.into(), b"client disconnect");
-    let _ = ui_tx.send(ClientUiEvent::Disconnected);
     if let Some(tx) = &launcher_tx {
         let _ = tx.send(LauncherNetEvent::Disconnected(None));
     }
@@ -2029,6 +2220,21 @@ async fn watch_local_desktop_settings(tx: mpsc::UnboundedSender<ControlMessage>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_asked_for_again_only_so_often() {
+        let start = std::time::Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut requests = ResendRequests::default();
+        let allowed = (0..20).filter(|&s| requests.allow(1, at(s))).count();
+        assert_eq!(allowed, ResendRequests::MOST);
+        assert!(requests.allow(2, at(20)), "windows count on their own");
+        assert!(!requests.allow(1, at(59)));
+        assert!(requests.allow(1, at(60)), "the first request is long ago");
+        assert!(!requests.allow(1, at(60)));
+        assert!(requests.allow(2, at(500)));
+        assert_eq!(requests.sent.len(), 1, "old windows are forgotten");
+    }
 
     #[test]
     fn parse_gdbus_color_scheme_extracts_valid_values() {

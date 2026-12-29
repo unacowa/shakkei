@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
+use anyhow::{bail, Result};
 use bytemuck::{Pod, Zeroable};
 
 use super::gpu::SmartTileGpuEngine;
@@ -3302,6 +3303,9 @@ pub struct VramWindowState {
     rects_buf: Option<wgpu::Buffer>,
     scatter_buf: Option<wgpu::Buffer>,
     upload_buf: Option<wgpu::Buffer>,
+    /// Fail the next upload, to test what then happens.
+    #[cfg(test)]
+    pub fail_upload: bool,
     /// Output of the YUV conversion.
     yuv_buf: Option<wgpu::Buffer>,
     /// Buffers for host-readable copies of it that nobody reads.
@@ -3446,6 +3450,8 @@ impl VramWindowState {
             rects_buf: None,
             scatter_buf: None,
             upload_buf: None,
+            #[cfg(test)]
+            fail_upload: false,
             yuv_buf: None,
             yuv_staging: Vec::new(),
             expect_picture: None,
@@ -3749,6 +3755,16 @@ impl VramWindowState {
     /// Hold on to the frame just ingested, to see what the next one moved of it.
     pub fn hold_frame(&mut self, frame: &GpuTextureFrame) {
         self.last_frame = frame.hold.is_some().then(|| frame.clone());
+    }
+
+    /// Whether the frame before the one just ingested was held.
+    pub fn holds_previous_frame(&self) -> bool {
+        self.prev_frame.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_a_frame(&self) -> bool {
+        self.last_frame.is_some() || self.prev_frame.is_some()
     }
 
     /// Give back the frames held.
@@ -5008,10 +5024,10 @@ impl VramWindowState {
         &mut self,
         rects: &[TileRect],
         fill: impl Fn(&TileRect, &mut [u8; 16384]) + Sync,
-    ) {
+    ) -> Result<()> {
         let needed = (rects.len() * 16384) as u64;
         if needed == 0 {
-            return;
+            return Ok(());
         }
         let dev = self.engine.device();
         let shared = self.engine.maps_storage_buffers();
@@ -5032,10 +5048,14 @@ impl VramWindowState {
         let slice = upload_buf.slice(0..needed);
         slice.map_async(wgpu::MapMode::Write, |_| {});
         let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_upload) {
+            upload_buf.unmap();
+        }
         {
             let Ok(mut mapped) = slice.get_mapped_range_mut() else {
-                tracing::error!("cannot map the tile upload buffer");
-                return;
+                self.upload_buf = None;
+                bail!("cannot map the tile upload buffer");
             };
             let mut tiles: Vec<_> = rects
                 .iter()
@@ -5059,7 +5079,7 @@ impl VramWindowState {
         upload_buf.unmap();
         if shared {
             self.scatter_from(rects, &upload_buf, None);
-            return;
+            return Ok(());
         }
         let tiles = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vram_upload_tiles"),
@@ -5068,6 +5088,7 @@ impl VramWindowState {
             mapped_at_creation: false,
         });
         self.scatter_from(rects, &tiles, Some(&upload_buf));
+        Ok(())
     }
 
     /// Copy tiles from `scatter_buf`, itself first filled from `source` if given, to the reference.
@@ -5144,6 +5165,32 @@ impl VramWindowState {
     }
 }
 
+impl VramWindowState {
+    /// Give back the buffers whose size follows the number of tiles changed at once; the next
+    /// change makes new ones as large as it needs. Only the frames themselves stay.
+    pub fn release_change_buffers(&mut self) {
+        // The cached bind groups keep their buffers alive.
+        self.ingest_bg_cache.clear();
+        self.scroll_bg_cache = None;
+        self.yuv_ready = None;
+        self.yuv_buf = None;
+        self.yuv_staging.clear();
+        self.lossy_capacity = 0;
+        self.descs_buf = None;
+        self.qblocks_byte_capacity = 0;
+        self.qblocks_buf = None;
+        self.qblocks_staging = None;
+        self.extract_capacity = 0;
+        self.extract_buf = None;
+        self.extract_staging = None;
+        self.rects_capacity = 0;
+        self.rects_buf = None;
+        self.scatter_buf = None;
+        self.upload_buf = None;
+        self.engine.poll_device();
+    }
+}
+
 impl Drop for VramWindowState {
     fn drop(&mut self) {
         // Release all buffers and cached texture views before polling so wgpu can reclaim
@@ -5151,8 +5198,6 @@ impl Drop for VramWindowState {
         self.cur_buf = None;
         self.ref_buf = None;
         self.prev_ref_buf = None;
-        self.ingest_bg_cache.clear();
-        self.scroll_bg_cache = None;
         self.scan_buf = None;
         self.scan_staging = None;
         self.scroll_buf = None;
@@ -5160,15 +5205,7 @@ impl Drop for VramWindowState {
         self.cmds_buf = None;
         self.mv_res_buf = None;
         self.mv_res_staging = None;
-        self.descs_buf = None;
-        self.qblocks_buf = None;
-        self.qblocks_staging = None;
-        self.extract_buf = None;
-        self.extract_staging = None;
-        self.rects_buf = None;
-        self.scatter_buf = None;
-        self.upload_buf = None;
-        let _ = self.engine.device().poll(wgpu::PollType::Poll);
+        self.release_change_buffers();
         self.engine
             .trim_idle_scratch(std::time::Duration::from_secs(30));
     }
