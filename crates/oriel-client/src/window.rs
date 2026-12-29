@@ -2995,16 +2995,9 @@ impl ShmHandler for ClientApp {
 
 const SELECTION_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Read up to `MAX_SELECTION_BYTES` of UTF-8 text from a selection pipe with a
-/// bounded `poll(2)` deadline so a misbehaving peer cannot leak threads or RAM.
-/// Text cut short by the limits is still returned.
-fn read_selection_fd_bounded(fd: OwnedFd) -> Option<String> {
-    let (buf, _complete) = oriel_proto::read_selection_fd(fd, SELECTION_IO_TIMEOUT);
-    String::from_utf8(buf).ok().filter(|s| !s.is_empty())
-}
-
-/// Like [`read_selection_fd_bounded`], but `None` unless the owner sent everything: a
-/// file list cut mid-path could name a different file.
+/// Read UTF-8 text from a selection pipe with a bounded `poll(2)` deadline, so a
+/// misbehaving owner cannot leak threads or RAM. `None` unless it sent everything: a file
+/// list cut mid-path could name a different file.
 fn read_selection_fd_complete(fd: OwnedFd) -> Option<String> {
     let (buf, complete) = oriel_proto::read_selection_fd(fd, SELECTION_IO_TIMEOUT);
     complete
@@ -3383,7 +3376,7 @@ impl DataDeviceHandler for ClientApp {
         crate::xfer::register_live_source(
             OfferSlot::Drag,
             offer_id,
-            offer.inner().clone(),
+            crate::xfer::LocalOffer::Data(offer.inner().clone()),
             self.conn.clone(),
         );
         let (events_tx, events_rx) = std::sync::mpsc::channel();
@@ -3476,7 +3469,7 @@ impl DataDeviceHandler for ClientApp {
         crate::xfer::register_live_source(
             OfferSlot::Clipboard,
             offer_id,
-            offer.inner().clone(),
+            crate::xfer::LocalOffer::Data(offer.inner().clone()),
             self.conn.clone(),
         );
         let ctrl_tx = self.ctrl_tx.clone();
@@ -3719,16 +3712,18 @@ impl PrimarySelectionDeviceHandler for ClientApp {
         let Some(mime) = mime else {
             return;
         };
-        let Ok(read_pipe) = offer.receive(mime) else {
-            return;
-        };
-        let _ = self.conn.flush();
-        let ctrl_tx = self.ctrl_tx.clone();
-        std::thread::spawn(move || {
-            if let Some(text) = read_selection_fd_bounded(OwnedFd::from(read_pipe)) {
-                let _ = ctrl_tx.send(ControlMessage::PrimarySelectionText { text });
-            }
-        });
+        // The compositor announces the selection before the click that focuses the window,
+        // and that click may paste it: tell the server right away, without the text.
+        let offer_id = oriel_proto::xfer::random_u64();
+        crate::xfer::register_live_source(
+            OfferSlot::Primary,
+            offer_id,
+            crate::xfer::LocalOffer::Primary(offer),
+            self.conn.clone(),
+        );
+        let _ = self
+            .ctrl_tx
+            .send(ControlMessage::PrimarySelectionOffer { offer_id, mime });
     }
 }
 

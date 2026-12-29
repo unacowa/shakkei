@@ -39,6 +39,7 @@ const KEPT_OFFERS: usize = 16;
 pub enum OfferSlot {
     Clipboard,
     Drag,
+    Primary,
 }
 
 /// Files offered to the peer: an [`XferOwner`] offer and its roots.

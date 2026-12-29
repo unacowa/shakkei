@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 50;
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,8 +755,12 @@ pub enum ControlMessage {
     /// Client -> Server: the drag from [`ControlMessage::RemoteDragStart`] ended outside the
     /// remote windows (dropped on a local app or cancelled); end it in the session too.
     RemoteDragEnd,
-    /// Bidirectional: UTF-8 primary selection (middle-click paste) text synchronization.
+    /// Server -> Client: a session app's primary selection (middle-click paste) text.
     PrimarySelectionText { text: String },
+    /// Client -> Server: the client's primary selection has text, fetched on paste as type
+    /// `mime` of offer `offer_id` with [`BidiStreamHeader::SelectionData`]. The offer
+    /// carries no text, so that it is sent before the click that may paste it.
+    PrimarySelectionOffer { offer_id: u64, mime: String },
     /// Server -> Client: enable/disable host microphone capture based on remote app demand.
     SetMicActive { active: bool },
     /// Server -> Client: cursor visibility or named cursor shape update.
@@ -1718,6 +1722,10 @@ mod tests {
         let primary = ControlMessage::PrimarySelectionText {
             text: "middle-click paste".into(),
         };
+        let primary_offer = ControlMessage::PrimarySelectionOffer {
+            offer_id: 7,
+            mime: "text/plain;charset=utf-8".into(),
+        };
         let cursor = ControlMessage::CursorBitmap {
             window_id: 9,
             width: 4,
@@ -1770,6 +1778,10 @@ mod tests {
         let user_idle = ControlMessage::UserIdle { idle: true };
 
         write_control_message(&mut tx, &primary).await.unwrap();
+
+        write_control_message(&mut tx, &primary_offer)
+            .await
+            .unwrap();
         write_control_message(&mut tx, &cursor).await.unwrap();
         write_control_message(&mut tx, &scheme).await.unwrap();
         write_control_message(&mut tx, &kbd_enter).await.unwrap();
@@ -1804,6 +1816,11 @@ mod tests {
         assert_eq!(
             read_control_message(&mut rx).await.unwrap().unwrap(),
             primary
+        );
+
+        assert_eq!(
+            read_control_message(&mut rx).await.unwrap().unwrap(),
+            primary_offer
         );
         assert_eq!(
             read_control_message(&mut rx).await.unwrap().unwrap(),

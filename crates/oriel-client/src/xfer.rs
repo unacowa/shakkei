@@ -10,6 +10,8 @@ use anyhow::{bail, Context, Result};
 use oriel_proto::xfer::{FileEntry, OfferSlot, XferOwner};
 use oriel_proto::xfer_fuse::{cleanup_stale_mounts, XferMount};
 use oriel_proto::{read_bidi_stream_header, BidiStreamHeader};
+use smithay_client_toolkit::data_device_manager::{data_offer, ReadPipe};
+use smithay_client_toolkit::primary_selection::offer::PrimarySelectionOffer;
 use tracing::{debug, warn};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
@@ -234,15 +236,31 @@ pub fn write_portal_key(paths: Vec<PathBuf>, fd: std::os::fd::OwnedFd) {
     });
 }
 
-/// Local selections (clipboard contents, drags) offered to servers, by offer id, so a
+/// Local selections (clipboard contents, drags, primary selections) offered to servers, by offer id, so a
 /// server's paste can read any type from the app that owns it. wayland-client objects can
 /// send requests from any thread, so reads need no trip through a window loop.
 static LIVE_SOURCES: Mutex<Vec<LiveSource>> = Mutex::new(Vec::new());
 
+/// The compositor's offer behind a [`LiveSource`].
+#[derive(Clone)]
+pub enum LocalOffer {
+    Data(WlDataOffer),
+    Primary(PrimarySelectionOffer),
+}
+
+impl LocalOffer {
+    fn receive(&self, mime: String) -> std::io::Result<ReadPipe> {
+        match self {
+            LocalOffer::Data(offer) => data_offer::receive(offer, mime),
+            LocalOffer::Primary(offer) => offer.receive(mime),
+        }
+    }
+}
+
 struct LiveSource {
     slot: OfferSlot,
     offer_id: u64,
-    offer: WlDataOffer,
+    offer: LocalOffer,
     conn: wayland_client::Connection,
 }
 
@@ -250,12 +268,11 @@ struct LiveSource {
 /// one before it (a dropped drag may still be read while the next one starts).
 const KEPT_LIVE_SOURCES: usize = 2;
 
-/// Make local selection `offer` (the clipboard or a drag, per `slot`) readable by servers
-/// as `offer_id`.
+/// Make local selection `offer` (what it is for: `slot`) readable by servers as `offer_id`.
 pub fn register_live_source(
     slot: OfferSlot,
     offer_id: u64,
-    offer: WlDataOffer,
+    offer: LocalOffer,
     conn: wayland_client::Connection,
 ) {
     let mut sources = LIVE_SOURCES.lock().unwrap();
@@ -289,8 +306,7 @@ fn open_live_source(offer_id: u64, mime: String) -> Option<std::os::fd::OwnedFd>
         let source = sources.iter().find(|s| s.offer_id == offer_id)?;
         (source.offer.clone(), source.conn.clone())
     };
-    let pipe =
-        smithay_client_toolkit::data_device_manager::data_offer::receive(&offer, mime).ok()?;
+    let pipe = offer.receive(mime).ok()?;
     let _ = conn.flush();
     Some(pipe.into())
 }
@@ -465,8 +481,8 @@ mod tests {
         let conn1 = wayland_client::Connection::from_socket(client1).unwrap();
         let conn2 = wayland_client::Connection::from_socket(client2).unwrap();
 
-        let offer1 = WlDataOffer::inert(conn1.backend().downgrade());
-        let offer2 = WlDataOffer::inert(conn2.backend().downgrade());
+        let offer1 = LocalOffer::Data(WlDataOffer::inert(conn1.backend().downgrade()));
+        let offer2 = LocalOffer::Data(WlDataOffer::inert(conn2.backend().downgrade()));
 
         register_live_source(OfferSlot::Clipboard, 1001, offer1.clone(), conn1.clone());
         register_live_source(OfferSlot::Drag, 1002, offer1, conn1.clone());

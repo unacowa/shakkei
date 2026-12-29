@@ -1688,8 +1688,10 @@ async fn run_display_session(
                             let _ = cmd_tx.send(CompositorCommand::SetClipboard { clip, fetch });
                         }
                     }
-                    Some(ControlMessage::PrimarySelectionText { text }) => {
-                        let _ = cmd_tx.send(CompositorCommand::SetPrimarySelectionText { text });
+                    Some(ControlMessage::PrimarySelectionOffer { offer_id, mime }) => {
+                        let clip = ReceivedClipboard { offer_id, mimes: vec![mime], text: None, files: None };
+                        let fetch = selection_fetcher(conn.clone());
+                        let _ = cmd_tx.send(CompositorCommand::SetPrimarySelection { clip, fetch });
                     }
                     Some(ControlMessage::DragEnter { window_id, x, y, offer_id, mimes, files }) => {
                         let files = files.and_then(|f| {

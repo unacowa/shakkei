@@ -88,6 +88,7 @@ use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::data_device::{
     request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
@@ -462,8 +463,10 @@ pub enum CompositorCommand {
     OutgoingDragLeave,
     /// The client's continuation of a session app's drag ended outside the remote windows.
     OutgoingDragEnd,
-    SetPrimarySelectionText {
-        text: String,
+    /// The client's primary selection changed; its text is fetched with `fetch`.
+    SetPrimarySelection {
+        clip: ReceivedClipboard,
+        fetch: SelectionFetcher,
     },
     LaunchApp {
         launch_id: u64,
@@ -1257,6 +1260,7 @@ struct AppState {
     seat_state: SeatState<Self>,
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
+    data_control_state: DataControlState,
     cursor_shape_state: CursorShapeManagerState,
     _tablet_manager_state: TabletManagerState,
     fractional_scale_manager_state: FractionalScaleManagerState,
@@ -1322,7 +1326,7 @@ struct AppState {
     owned_clipboard_offer: Option<u64>,
     pending_clipboard: Option<ClipboardRequest>,
     primary_owner: SelectionOwner,
-    primary_text: Option<String>,
+    primary_data: Option<HostClipboard>,
     pending_primary_mime: Option<String>,
     /// The command to launch once [`Self::initial_x11_settled`] and
     /// [`Self::initial_session_ready`] (see [`AppState::maybe_launch_initial_command`]).
@@ -3013,15 +3017,10 @@ impl AppState {
                     let _ = found.send(false);
                 }
             }
-            CompositorCommand::SetPrimarySelectionText { text } => {
-                if self.primary_owner == SelectionOwner::RemoteHost
-                    && self.primary_text.as_deref() == Some(text.as_str())
-                {
-                    return;
-                }
+            CompositorCommand::SetPrimarySelection { clip, fetch } => {
+                let mimes = clip.mime_types();
                 self.primary_owner = SelectionOwner::RemoteHost;
-                self.primary_text = Some(text);
-                let mimes = text_selection_mimes();
+                self.primary_data = Some(HostClipboard { clip, fetch });
                 set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
                 if let Some(xwm) = self.xwm.as_mut() {
                     let _ = xwm.new_selection(SelectionTarget::Primary, Some(mimes));
@@ -5680,7 +5679,7 @@ impl Source for HostDragSource {
     }
 }
 
-/// The client's clipboard, as the session's selection.
+/// The client's clipboard or primary selection, as the session's.
 struct HostClipboard {
     clip: ReceivedClipboard,
     fetch: SelectionFetcher,
@@ -5699,10 +5698,14 @@ impl AppState {
         }
     }
 
-    /// Answer a session app's paste of type `mime` from the client's clipboard: locally
+    /// Answer a session app's paste of type `mime` from the client's selection `ty`: locally
     /// held data right away, anything else fetched from the client.
-    fn serve_host_clipboard(&self, mime: &str, fd: OwnedFd) {
-        let Some(data) = &self.clipboard_data else {
+    fn serve_host_selection(&self, ty: SelectionTarget, mime: &str, fd: OwnedFd) {
+        let data = match ty {
+            SelectionTarget::Clipboard => &self.clipboard_data,
+            SelectionTarget::Primary => &self.primary_data,
+        };
+        let Some(data) = data else {
             return;
         };
         match data.clip.serve(mime) {
@@ -5800,13 +5803,6 @@ impl ClipboardRequest {
             });
         });
     }
-}
-
-fn text_selection_mimes() -> Vec<String> {
-    SUPPORTED_TEXT_MIMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
 }
 
 fn pick_preferred_text_mime(mime_types: &[String]) -> Option<String> {
@@ -5946,7 +5942,7 @@ impl SelectionHandler for AppState {
                 SelectionOwner::None
             };
         } else {
-            self.primary_text = None;
+            self.primary_data = None;
             self.primary_owner = if source.is_some() {
                 SelectionOwner::WaylandClient
             } else {
@@ -5986,14 +5982,7 @@ impl SelectionHandler for AppState {
             SelectionTarget::Primary => self.primary_owner,
         };
         match owner {
-            SelectionOwner::RemoteHost => match ty {
-                SelectionTarget::Clipboard => self.serve_host_clipboard(&mime_type, fd),
-                SelectionTarget::Primary => {
-                    if let Some(bytes) = self.primary_text.clone().map(String::into_bytes) {
-                        std::thread::spawn(move || write_selection_fd_timeout(fd, &bytes));
-                    }
-                }
-            },
+            SelectionOwner::RemoteHost => self.serve_host_selection(ty, &mime_type, fd),
             SelectionOwner::X11Client if ty == SelectionTarget::Clipboard => {
                 self.request_x11_clipboard(mime_type, fd);
             }
@@ -6324,6 +6313,12 @@ impl AppState {
             self.close_child_x11_popups(window_id);
             self.release_tools_for_window(window_id);
         }
+    }
+}
+
+impl DataControlHandler for AppState {
+    fn data_control_state(&mut self) -> &mut DataControlState {
+        &mut self.data_control_state
     }
 }
 
@@ -6837,14 +6832,7 @@ impl XwmHandler for AppState {
             SelectionTarget::Primary => self.primary_owner,
         };
         match owner {
-            SelectionOwner::RemoteHost => match selection {
-                SelectionTarget::Clipboard => self.serve_host_clipboard(&mime_type, fd),
-                SelectionTarget::Primary => {
-                    if let Some(bytes) = self.primary_text.clone().map(String::into_bytes) {
-                        std::thread::spawn(move || write_selection_fd_timeout(fd, &bytes));
-                    }
-                }
-            },
+            SelectionOwner::RemoteHost => self.serve_host_selection(selection, &mime_type, fd),
             SelectionOwner::WaylandClient => match selection {
                 SelectionTarget::Clipboard => {
                     let _ = request_data_device_client_selection(&self.seat, mime_type, fd);
@@ -6869,7 +6857,7 @@ impl XwmHandler for AppState {
             }
             SelectionTarget::Primary => {
                 self.primary_owner = SelectionOwner::X11Client;
-                self.primary_text = None;
+                self.primary_data = None;
                 set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), ());
             }
         }
@@ -8222,6 +8210,10 @@ fn run_compositor_loop(
     let mut seat_state = SeatState::new();
     let data_device_state = DataDeviceState::new::<AppState>(&dh);
     let primary_selection_state = PrimarySelectionState::new::<AppState>(&dh);
+    // For apps that share their clipboard without a focused window: clipboard managers, nested
+    // compositors, `wl-paste --watch`.
+    let data_control_state =
+        DataControlState::new::<AppState, _>(&dh, Some(&primary_selection_state), |_| true);
     let cursor_shape_state = CursorShapeManagerState::new::<AppState>(&dh);
     let tablet_manager_state = TabletManagerState::new::<AppState>(&dh);
     let fractional_scale_manager_state = FractionalScaleManagerState::new::<AppState>(&dh);
@@ -8367,6 +8359,7 @@ fn run_compositor_loop(
         seat_state,
         data_device_state,
         primary_selection_state,
+        data_control_state,
         cursor_shape_state,
         _tablet_manager_state: tablet_manager_state,
         fractional_scale_manager_state,
@@ -8415,7 +8408,7 @@ fn run_compositor_loop(
         owned_clipboard_offer: None,
         pending_clipboard: None,
         primary_owner: SelectionOwner::None,
-        primary_text: None,
+        primary_data: None,
         pending_primary_mime: None,
         pending_initial_command,
         initial_x11_settled: !xwayland_spawned,
