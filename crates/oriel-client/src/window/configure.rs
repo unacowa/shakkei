@@ -173,6 +173,11 @@ impl WindowHandler for ClientApp {
             win.show_blank(&self.wl, self.gpu_buffers.as_mut());
         } else {
             win.obey_geometry();
+            // Only a commit makes the acknowledged state the window's. A new size waits for its
+            // picture, and so does a tinted one: see `ClientApp::tint`.
+            if !size_changed && win.pending_resize_prev.is_none() {
+                win.window.commit();
+            }
         }
 
         if non_size_changed || size_changed || first {
