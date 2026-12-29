@@ -2069,7 +2069,9 @@ impl AppState {
             let started = Instant::now();
             let read_files = uri_list.is_some();
             let paths = uri_list
-                .and_then(|pipe| read_selection_fd_complete(pipe.into()))
+                .and_then(|pipe| {
+                    oriel_proto::read_whole_selection_text(pipe.into(), SELECTION_IO_TIMEOUT)
+                })
                 .and_then(|body| oriel_proto::xfer::parse_file_uri_list(&body));
             let took = started.elapsed();
             if read_files && (paths.is_none() || took > Duration::from_millis(500)) {
@@ -5785,7 +5787,8 @@ impl ClipboardRequest {
             offer_id, mimes, ..
         } = self;
         std::thread::spawn(move || {
-            let body = uri_fd.and_then(read_selection_fd_complete);
+            let body = uri_fd
+                .and_then(|fd| oriel_proto::read_whole_selection_text(fd, SELECTION_IO_TIMEOUT));
             let paths = body.and_then(|body| oriel_proto::xfer::parse_file_uri_list(&body));
             let text = text_fd.and_then(|fd| {
                 let (buf, complete) = oriel_proto::read_selection_fd_max(
@@ -5818,16 +5821,6 @@ fn pick_preferred_text_mime(mime_types: &[String]) -> Option<String> {
 fn read_selection_fd_bounded(fd: OwnedFd) -> Option<String> {
     let (buf, _complete) = oriel_proto::read_selection_fd(fd, SELECTION_IO_TIMEOUT);
     String::from_utf8(buf).ok().filter(|s| !s.is_empty())
-}
-
-/// Like [`read_selection_fd_bounded`], but `None` unless the owner sent everything: a
-/// file list cut mid-path could name a different file.
-fn read_selection_fd_complete(fd: OwnedFd) -> Option<String> {
-    let (buf, complete) = oriel_proto::read_selection_fd(fd, SELECTION_IO_TIMEOUT);
-    complete
-        .then(|| String::from_utf8(buf).ok())
-        .flatten()
-        .filter(|s| !s.is_empty())
 }
 
 /// Connection to the session bus for FileTransfer portal transfers, kept for the server's
