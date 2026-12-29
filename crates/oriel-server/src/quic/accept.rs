@@ -7,7 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use oriel_proto::xfer::XferOwner;
 use oriel_proto::xfer_fuse::XferMount;
 use oriel_proto::{
-    read_control_message_max, read_protocol_preamble, write_control_message, ClientRole,
+    config, read_control_message_max, read_protocol_preamble, write_control_message, ClientRole,
     ControlMessage, PeerProtocol, VideoCodec, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH,
     MAX_AUTH_FRAME_BYTES, PROTOCOL_VERSION,
 };
@@ -43,6 +43,8 @@ pub(super) struct Shared {
     /// Where files offered by the display client are presented; `None` without FUSE.
     pub(super) xfer_mount: Option<Arc<XferMount>>,
     pub(super) desktop: oriel_desktop::Desktop,
+    /// How long after its last change a popup gets its exact pixels.
+    pub(super) full_quality_after: Duration,
 }
 
 /// Handle incoming authenticated client sessions on an endpoint from [`bind_endpoint`].
@@ -102,6 +104,9 @@ pub async fn run_server_with_limits(
         xfer_owner: Arc::new(XferOwner::new()),
         xfer_mount,
         desktop,
+        full_quality_after: Duration::from_millis(
+            config::get().performance.full_quality_after_ms.into(),
+        ),
     });
     while let Some(incoming) = endpoint.accept().await {
         let pending = match PendingAuth::admit(&shared.pending_auth, &shared.auth_limits, &incoming)

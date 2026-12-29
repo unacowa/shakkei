@@ -6,39 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use oriel_proto::rate_limit::RateLimiter;
 use oriel_proto::xfer::XferOwner;
-use oriel_proto::{config, write_control_message, ControlMessage, FrameRect, VideoCodec, WindowId};
+use oriel_proto::{write_control_message, ControlMessage, StreamLimits, VideoCodec, WindowId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::compositor::{CompositorCommand, CompositorEvent};
-use crate::media::WindowVideoEncoder;
 use crate::video::link_rate::LinkRate;
 use crate::video::{spawn_window_video_pipeline, RawVideoFrame, WindowVideoPipeline};
 
+use super::messages::message_of;
 use super::offers::spawn_clipboard_worker;
-
-struct PopupEncoderState {
-    encoder: WindowVideoEncoder,
-    width: u32,
-    height: u32,
-    logical_width: u32,
-    logical_height: u32,
-    geometry: FrameRect,
-    input_bounds: FrameRect,
-    opaque: FrameRect,
-    last_update: Instant,
-    last_refresh_sent: Option<Instant>,
-}
-
-/// How long after its last change a window or popup gets its exact pixels.
-fn full_quality_after() -> Duration {
-    Duration::from_millis(config::get().performance.full_quality_after_ms.into())
-}
-
-const POPUP_STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
-
-const POPUP_REFRESH_CHUNK_PACING: Duration = Duration::from_millis(4);
+use super::popups::{PopupPictures, PopupShape};
 
 /// Forwards compositor events to one display client and tracks what that client has been
 /// told, so a snapshot can retract windows it missed the end of.
@@ -47,7 +27,7 @@ pub(super) struct EventForwarder {
     selected_codec: VideoCodec,
     session_start: Instant,
     video_pipelines: HashMap<WindowId, WindowVideoPipeline>,
-    popup_encoders: HashMap<WindowId, PopupEncoderState>,
+    popups: PopupPictures,
     /// Windows and popups announced to the client and not closed since.
     announced_windows: HashSet<WindowId>,
     /// The session's clipboard offer and primary selection the client was last told, so
@@ -58,8 +38,8 @@ pub(super) struct EventForwarder {
     synced: bool,
     /// Clipboard changes, applied in order by [`spawn_clipboard_worker`].
     clipboard_tx: mpsc::UnboundedSender<CompositorEvent>,
-    limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
-    streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+    limits_rx: watch::Receiver<StreamLimits>,
+    streaming_limiter: Arc<RateLimiter>,
     link_rate: Arc<Mutex<LinkRate>>,
     active_audio_streams: Arc<AtomicUsize>,
 }
@@ -69,10 +49,11 @@ impl EventForwarder {
     pub(super) fn new(
         conn: quinn::Connection,
         selected_codec: VideoCodec,
+        full_quality_after: Duration,
         xfer_owner: Arc<XferOwner>,
         out_tx: mpsc::UnboundedSender<ControlMessage>,
-        limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
-        streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+        limits_rx: watch::Receiver<StreamLimits>,
+        streaming_limiter: Arc<RateLimiter>,
         active_audio_streams: Arc<AtomicUsize>,
     ) -> Self {
         Self {
@@ -81,7 +62,7 @@ impl EventForwarder {
             selected_codec,
             session_start: Instant::now(),
             video_pipelines: HashMap::new(),
-            popup_encoders: HashMap::new(),
+            popups: PopupPictures::new(selected_codec, full_quality_after),
             announced_windows: HashSet::new(),
             told_clipboard: None,
             told_primary: None,
@@ -108,10 +89,7 @@ impl EventForwarder {
             window_id,
             "the client could not decode a frame; starting over"
         );
-        if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
-            pipeline.task.abort();
-        }
-        self.popup_encoders.remove(&window_id);
+        self.forget_picture(window_id);
         let (reply, picture) = oneshot::channel();
         // Without an answer, the next frame of the window starts over all the same.
         let _ = cmd_tx.send(CompositorCommand::Picture { window_id, reply });
@@ -123,56 +101,18 @@ impl EventForwarder {
 
     /// The popup whose pending progressive refresh is due next, and how long until it is.
     pub(super) fn next_popup_refresh(&self) -> Option<(WindowId, Duration)> {
-        self.popup_encoders
-            .iter()
-            .filter_map(|(&wid, st)| {
-                let stage = st.encoder.pending_refresh_stage()?;
-                let target_delay = match stage {
-                    oriel_codec::smart_tile::RefreshStage::FastDct => POPUP_STAGE1_REFRESH_DELAY,
-                    oriel_codec::smart_tile::RefreshStage::Lossless => full_quality_after(),
-                };
-                let stage_wait = target_delay.saturating_sub(st.last_update.elapsed());
-                let pace_wait = st.last_refresh_sent.map_or(Duration::ZERO, |t| {
-                    POPUP_REFRESH_CHUNK_PACING.saturating_sub(t.elapsed())
-                });
-                Some((wid, stage_wait.max(pace_wait)))
-            })
-            .min_by_key(|&(_, wait)| wait)
+        self.popups.next_refresh()
     }
 
-    pub(super) async fn send_popup_lossless_refresh(
+    pub(super) async fn send_popup_refresh(
         &mut self,
         send: &mut quinn::SendStream,
-        wid: WindowId,
+        window_id: WindowId,
     ) -> Result<()> {
-        let pts_ns = self.session_start.elapsed().as_nanos() as u64;
-        let Some(st) = self.popup_encoders.get_mut(&wid) else {
-            return Ok(());
-        };
-        let Some(frame) = st
-            .encoder
-            .encode_lossless_refresh(st.width, st.height, pts_ns)
-        else {
-            st.last_refresh_sent = Some(Instant::now());
-            return Ok(());
-        };
-        st.last_refresh_sent = Some(Instant::now());
-        write_control_message(
-            send,
-            &ControlMessage::PopupFrame {
-                window_id: wid,
-                width: frame.width,
-                height: frame.height,
-                logical_width: st.logical_width,
-                logical_height: st.logical_height,
-                geometry: st.geometry,
-                input_bounds: st.input_bounds,
-                opaque: st.opaque,
-                is_keyframe: frame.is_keyframe,
-                bgra: frame.data,
-            },
-        )
-        .await
+        match self.popups.refresh(window_id) {
+            Some(message) => write_control_message(send, &message).await,
+            None => Ok(()),
+        }
     }
 
     pub(super) fn ack_frame(&self, window_id: WindowId, pts_ns: u64) {
@@ -234,328 +174,7 @@ impl EventForwarder {
         send: &mut quinn::SendStream,
         ev: CompositorEvent,
     ) -> Result<()> {
-        match ev {
-            CompositorEvent::WindowCreated {
-                window_id,
-                title,
-                app_id,
-                width,
-                height,
-            } => {
-                self.announced_windows.insert(window_id);
-                write_control_message(
-                    send,
-                    &ControlMessage::WindowCreated {
-                        window_id,
-                        title,
-                        app_id,
-                        width,
-                        height,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::PopupCreated {
-                window_id,
-                parent_id,
-                x,
-                y,
-                width,
-                height,
-            } => {
-                if !self.announced_windows.contains(&parent_id) {
-                    return Ok(());
-                }
-                // From a snapshot, a popup the client has is only put where it is now.
-                let message = if self.announced_windows.insert(window_id) {
-                    ControlMessage::PopupCreated {
-                        window_id,
-                        parent_id,
-                        x,
-                        y,
-                        width,
-                        height,
-                    }
-                } else {
-                    ControlMessage::PopupRepositioned {
-                        window_id,
-                        x,
-                        y,
-                        width,
-                        height,
-                    }
-                };
-                write_control_message(send, &message).await?;
-            }
-            CompositorEvent::PopupRepositioned {
-                window_id,
-                x,
-                y,
-                width,
-                height,
-            } => {
-                if !self.announced_windows.contains(&window_id) {
-                    return Ok(());
-                }
-                write_control_message(
-                    send,
-                    &ControlMessage::PopupRepositioned {
-                        window_id,
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::PopupFrame {
-                window_id,
-                width,
-                height,
-                logical_width,
-                logical_height,
-                geometry,
-                input_bounds,
-                opaque,
-                bgra,
-            } => {
-                if !self.announced_windows.contains(&window_id) {
-                    return Ok(());
-                }
-                let selected_codec = self.selected_codec;
-                let st =
-                    self.popup_encoders
-                        .entry(window_id)
-                        .or_insert_with(|| PopupEncoderState {
-                            encoder: WindowVideoEncoder::new(selected_codec),
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            geometry,
-                            input_bounds,
-                            opaque,
-                            last_update: Instant::now(),
-                            last_refresh_sent: None,
-                        });
-                st.width = width;
-                st.height = height;
-                st.logical_width = logical_width;
-                st.logical_height = logical_height;
-                st.geometry = geometry;
-                st.input_bounds = input_bounds;
-                st.opaque = opaque;
-                st.last_update = Instant::now();
-                st.last_refresh_sent = None;
-                let pts_ns = self.session_start.elapsed().as_nanos() as u64;
-                let frame = st.encoder.encode_bgra(width, height, pts_ns, &bgra, 80);
-                write_control_message(
-                    send,
-                    &ControlMessage::PopupFrame {
-                        window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width,
-                        logical_height,
-                        geometry,
-                        input_bounds,
-                        opaque,
-                        is_keyframe: frame.is_keyframe,
-                        bgra: frame.data,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::StartMove { window_id } => {
-                write_control_message(send, &ControlMessage::StartMove { window_id }).await?;
-            }
-            CompositorEvent::StartResize { window_id, edge } => {
-                write_control_message(send, &ControlMessage::StartResize { window_id, edge })
-                    .await?;
-            }
-            CompositorEvent::SetMaximized {
-                window_id,
-                maximized,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::SetMaximized {
-                        window_id,
-                        maximized,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::ActivateWindow {
-                window_id,
-                activation_token,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::ActivateWindow {
-                        window_id,
-                        activation_token,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::SetMinimized { window_id } => {
-                write_control_message(send, &ControlMessage::SetMinimized { window_id }).await?;
-            }
-            CompositorEvent::SetFullscreen {
-                window_id,
-                fullscreen,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::SetFullscreen {
-                        window_id,
-                        fullscreen,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::WindowParent {
-                window_id,
-                parent_id,
-                modal,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::WindowParent {
-                        window_id,
-                        parent_id,
-                        modal,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::ShowWindowMenu { window_id, x, y } => {
-                write_control_message(send, &ControlMessage::ShowWindowMenu { window_id, x, y })
-                    .await?;
-            }
-            CompositorEvent::TextField { window_id, field } => {
-                write_control_message(send, &ControlMessage::TextField { window_id, field })
-                    .await?;
-            }
-            CompositorEvent::SetDecorationMode {
-                window_id,
-                server_side,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::SetDecorationMode {
-                        window_id,
-                        server_side,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::WindowClosed { window_id } => {
-                if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
-                    pipeline.task.abort();
-                }
-                self.popup_encoders.remove(&window_id);
-                if self.announced_windows.remove(&window_id) {
-                    write_control_message(send, &ControlMessage::WindowClosed { window_id })
-                        .await?;
-                }
-            }
-            CompositorEvent::CursorUpdate {
-                window_id,
-                visible,
-                shape_name,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::CursorUpdate {
-                        window_id,
-                        visible,
-                        shape_name,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::CursorBitmap {
-                window_id,
-                width,
-                height,
-                logical_width,
-                logical_height,
-                hotspot_x,
-                hotspot_y,
-                bgra,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::CursorBitmap {
-                        window_id,
-                        width,
-                        height,
-                        logical_width,
-                        logical_height,
-                        hotspot_x,
-                        hotspot_y,
-                        bgra,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::TabletToolCursorUpdate {
-                tool_id,
-                visible,
-                shape_name,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::TabletToolCursorUpdate {
-                        tool_id,
-                        visible,
-                        shape_name,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::TabletToolCursorBitmap {
-                tool_id,
-                width,
-                height,
-                logical_width,
-                logical_height,
-                hotspot_x,
-                hotspot_y,
-                bgra,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::TabletToolCursorBitmap {
-                        tool_id,
-                        width,
-                        height,
-                        logical_width,
-                        logical_height,
-                        hotspot_x,
-                        hotspot_y,
-                        bgra,
-                    },
-                )
-                .await?;
-            }
-            CompositorEvent::ClipboardOffer { offer_id, .. }
-                if self.told_clipboard.replace(offer_id) == Some(offer_id) => {}
-            ev @ (CompositorEvent::ClipboardOffer { .. } | CompositorEvent::DragOffer { .. }) => {
-                let _ = self.clipboard_tx.send(ev);
-            }
-            CompositorEvent::DragFinished { offer_id } => {
-                write_control_message(send, &ControlMessage::DragFinished { offer_id }).await?;
-            }
-            CompositorEvent::PrimarySelectionText { serial, text } => {
-                if self.told_primary.replace(serial) != Some(serial) {
-                    write_control_message(send, &ControlMessage::PrimarySelectionText { text })
-                        .await?;
-                }
-            }
+        let message = match ev {
             CompositorEvent::FrameCommitted {
                 window_id,
                 width,
@@ -568,30 +187,8 @@ impl EventForwarder {
                 pixels,
                 damage,
             } => {
-                let (conn, selected_codec, session_start) =
-                    (&self.conn, self.selected_codec, self.session_start);
-                if self
-                    .video_pipelines
-                    .get(&window_id)
-                    .is_some_and(|p| p.task.is_finished())
-                {
-                    warn!(window_id, "respawning finished video pipeline");
-                    self.video_pipelines.remove(&window_id);
-                }
-                let pipeline = self.video_pipelines.entry(window_id).or_insert_with(|| {
-                    spawn_window_video_pipeline(
-                        window_id,
-                        conn.clone(),
-                        selected_codec,
-                        session_start,
-                        self.limits_rx.clone(),
-                        Arc::clone(&self.streaming_limiter),
-                        Arc::clone(&self.link_rate),
-                        Arc::clone(&self.active_audio_streams),
-                    )
-                });
-                pipeline.push_frame(RawVideoFrame {
-                    captured_pts_ns: session_start.elapsed().as_nanos() as u64,
+                let frame = RawVideoFrame {
+                    captured_pts_ns: self.session_start.elapsed().as_nanos() as u64,
                     width,
                     height,
                     logical_width,
@@ -601,25 +198,137 @@ impl EventForwarder {
                     opaque,
                     pixels,
                     damage,
-                });
+                };
+                self.pipeline(window_id).push_frame(frame);
+                None
             }
-            CompositorEvent::IdleInhibit { window_id, active } => {
-                let state = oriel_proto::desktop::IdleInhibit::Window { window_id, active };
-                write_control_message(send, &ControlMessage::IdleInhibit(state)).await?;
+            CompositorEvent::PopupFrame {
+                window_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                geometry,
+                input_bounds,
+                opaque,
+                bgra,
+            } => {
+                let shape = PopupShape {
+                    width,
+                    height,
+                    logical_width,
+                    logical_height,
+                    geometry,
+                    input_bounds,
+                    opaque,
+                };
+                let known = self.announced_windows.contains(&window_id);
+                known.then(|| self.popups.show(window_id, shape, &bgra))
             }
-            CompositorEvent::SnapshotTaken { .. } => {}
+            CompositorEvent::ClipboardOffer { offer_id, .. }
+                if self.told_clipboard.replace(offer_id) == Some(offer_id) =>
+            {
+                None
+            }
+            ev @ (CompositorEvent::ClipboardOffer { .. } | CompositorEvent::DragOffer { .. }) => {
+                let _ = self.clipboard_tx.send(ev);
+                None
+            }
+            CompositorEvent::PrimarySelectionText { serial, .. }
+                if self.told_primary.replace(serial) == Some(serial) =>
+            {
+                None
+            }
+            ev => self.note(ev).and_then(message_of),
+        };
+        match message {
+            Some(message) => write_control_message(send, &message).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    pub(super) fn shutdown(&mut self) {
-        for (_, pipeline) in self.video_pipelines.drain() {
+    /// Keep up which windows and popups the client has. Gives the event to tell it, which for
+    /// a popup it has is where that is now, and for one it has no place for, none.
+    fn note(&mut self, ev: CompositorEvent) -> Option<CompositorEvent> {
+        match ev {
+            CompositorEvent::WindowCreated { window_id, .. } => {
+                self.announced_windows.insert(window_id);
+            }
+            CompositorEvent::PopupCreated {
+                window_id,
+                parent_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if !self.announced_windows.contains(&parent_id) {
+                    return None;
+                }
+                if !self.announced_windows.insert(window_id) {
+                    return Some(CompositorEvent::PopupRepositioned {
+                        window_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
+            CompositorEvent::PopupRepositioned { window_id, .. } => {
+                if !self.announced_windows.contains(&window_id) {
+                    return None;
+                }
+            }
+            CompositorEvent::WindowClosed { window_id } => {
+                self.forget_picture(window_id);
+                if !self.announced_windows.remove(&window_id) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(ev)
+    }
+
+    /// What sends the picture of `window_id`, started if need be.
+    fn pipeline(&mut self, window_id: WindowId) -> &WindowVideoPipeline {
+        if self
+            .video_pipelines
+            .get(&window_id)
+            .is_some_and(|p| p.task.is_finished())
+        {
+            warn!(window_id, "respawning finished video pipeline");
+            self.video_pipelines.remove(&window_id);
+        }
+        self.video_pipelines.entry(window_id).or_insert_with(|| {
+            spawn_window_video_pipeline(
+                window_id,
+                self.conn.clone(),
+                self.selected_codec,
+                self.session_start,
+                self.limits_rx.clone(),
+                Arc::clone(&self.streaming_limiter),
+                Arc::clone(&self.link_rate),
+                Arc::clone(&self.active_audio_streams),
+            )
+        })
+    }
+
+    /// Forget what was sent of the picture of `window_id`.
+    fn forget_picture(&mut self, window_id: WindowId) {
+        if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
             pipeline.task.abort();
         }
-        self.popup_encoders.clear();
+        self.popups.forget(window_id);
+    }
+
+    pub(super) fn shutdown(self) {
+        for pipeline in self.video_pipelines.into_values() {
+            pipeline.task.abort();
+        }
     }
 }
-
 /// The windows and popups in `announced`, which a client was told of, that `snapshot` no
 /// longer names.
 fn stale_windows(announced: &HashSet<WindowId>, snapshot: &[CompositorEvent]) -> Vec<WindowId> {
