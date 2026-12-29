@@ -728,6 +728,7 @@ mod tests {
         let died = gone(pid);
         if !died {
             // Still ours: it never died, so its PID can't have been reused.
+            // SAFETY: takes no pointers.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

@@ -134,7 +134,7 @@ impl BoxDownscaler {
     /// [`Self::filter_rects`] compiled for AVX2, which roughly halves its time.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn filter_rects_avx2(
+    fn filter_rects_avx2(
         &mut self,
         src: &[u8],
         src_stride: usize,

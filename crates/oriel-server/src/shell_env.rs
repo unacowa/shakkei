@@ -216,6 +216,7 @@ struct GroupKiller(Option<i32>);
 impl Drop for GroupKiller {
     fn drop(&mut self) {
         if let Some(pgid) = self.0.filter(|&p| p > 0) {
+            // SAFETY: takes no pointers. The group is ours: its leader has not been waited for.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
@@ -248,9 +249,11 @@ struct Account {
 }
 
 fn account() -> Option<Account> {
+    // SAFETY: a C struct of integers and pointers, for which zero is a value.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut result: *mut libc::passwd = std::ptr::null_mut();
     let mut buf: Vec<libc::c_char> = vec![0; 16 * 1024];
+    // SAFETY: the pointers are to locals that outlive the call, and `buf` is as long as said.
     let rc = unsafe {
         libc::getpwuid_r(
             libc::getuid(),
@@ -267,6 +270,7 @@ fn account() -> Option<Account> {
         if ptr.is_null() {
             return OsString::new();
         }
+        // SAFETY: not null, and getpwuid_r ended the string with a NUL in `buf`, still alive.
         let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
         OsString::from_vec(bytes.to_vec())
     };
@@ -553,6 +557,7 @@ async fn run_shell(
     // death signal follows the spawning thread: here that is the main thread (startup) or
     // a tokio worker (`attach`), both of which live until the process exits.
     let parent = rustix::process::getpid().as_raw_nonzero().get();
+    // SAFETY: only async-signal-safe calls between fork and exec, and no allocation.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -941,6 +946,7 @@ mod tests {
         }
         let died = gone(pid);
         // The shell led its own process group; clean up what the profile started.
+        // SAFETY: takes no pointers.
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }

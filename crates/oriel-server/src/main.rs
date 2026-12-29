@@ -812,6 +812,7 @@ async fn run_attach(
     } else {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
+    // SAFETY: setsid is async-signal-safe, all that may be called between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -995,6 +996,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "child still running");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // SAFETY: signal 0 only asks whether the process is there.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child was reaped early");
         child.wait().unwrap();
         assert!(!process_running(pid));
