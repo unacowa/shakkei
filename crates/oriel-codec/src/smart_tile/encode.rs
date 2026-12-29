@@ -17,8 +17,11 @@ use crate::smart_tile::vram;
 
 pub(super) mod choose;
 mod cpu_frame;
+mod dct;
 #[cfg(feature = "gpu-encoder")]
 pub(super) mod gpu_batch;
+#[cfg(feature = "gpu-encoder")]
+mod gpu_tile;
 pub(super) mod intrabc;
 pub(super) mod lossless;
 pub(super) mod motion;
@@ -30,7 +33,7 @@ mod scaling;
 pub(super) mod screen;
 pub(super) mod scroll;
 pub(super) mod spectral;
-mod tile;
+pub(super) mod tile;
 pub(super) mod track;
 #[cfg(feature = "gpu-encoder")]
 mod vram_frame;

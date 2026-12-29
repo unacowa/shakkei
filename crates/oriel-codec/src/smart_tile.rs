@@ -20,6 +20,7 @@ mod format;
 pub mod gpu;
 mod loop_filter;
 mod pixels;
+mod planes;
 mod postfilter;
 mod predict;
 mod quant;

@@ -23,9 +23,9 @@ use crate::smart_tile::encode::intrabc::{hash_8x8_direct, IntraBcHashTable};
 use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::motion::tile_equals;
-use crate::smart_tile::encode::plane::{
-    encode_and_reconstruct_plane, encode_and_reconstruct_plane_ext,
-};
+use crate::smart_tile::encode::plane::encode_and_reconstruct_plane_ext;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::tile::{TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::SmartTileEncoder;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::format::FLAG_PREV_REF;
@@ -423,9 +423,9 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
         let mut rcb_old = [0i32; 1024];
         let mut rcr_old = [0i32; 1024];
         let mut tmp = Vec::new();
-        encode_and_reconstruct_plane(&cy, None, &mut ry_old, 64, 8, 8, &lq, &mut tmp);
-        encode_and_reconstruct_plane(&ccb, None, &mut rcb_old, 32, 4, 4, &cq, &mut tmp);
-        encode_and_reconstruct_plane(&ccr, None, &mut rcr_old, 32, 4, 4, &cq, &mut tmp);
+        encode_and_reconstruct_plane_ext(&cy, None, &mut ry_old, 64, 8, 8, &lq, true, &mut tmp);
+        encode_and_reconstruct_plane_ext(&ccb, None, &mut rcb_old, 32, 4, 4, &cq, true, &mut tmp);
+        encode_and_reconstruct_plane_ext(&ccr, None, &mut rcr_old, 32, 4, 4, &cq, true, &mut tmp);
         let mut out_old = vec![0u8; 64 * 64 * 4];
         ycbcr420_to_bgra_tile(
             &ry_old,
@@ -526,31 +526,35 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             let cq = build_quant_table(&BASE_CHROMA_QUANT, 68);
             let mut raw_pkt = vec![PACKET_VERSION, 0, 68, 0];
             raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
-            let (used_lossy_g, used_lmv_g, _, _) = encode_tiles_with_gpu(
-                &engine,
-                &mut enc_g.ref_bgra,
-                &mut enc_g.prev_ref_bgra,
-                true,
-                None,
-                &f2,
-                &mut enc_g.tiles,
-                w,
-                h,
-                &dirty,
-                68,
-                false,
-                true,
-                None,
-                &lq,
-                &cq,
-                &mut raw_pkt,
-                || {},
+            let policy = TilePolicy {
+                allow_single_frame_lossy: true,
+                frame_mv: None,
+                ..TilePolicy::new(68, (&lq, &cq))
+            };
+            let frame_band = TileBand {
+                reference: &mut enc_g.ref_bgra,
+                prev_ref: None,
+                prev_src: None,
+                cur: &f2,
+                tiles: &mut enc_g.tiles,
+                size: (w, h),
+                y_offset: 0,
+                tidx_offset: 0,
+            };
+            let mut out = TileOutput {
+                bytes: raw_pkt,
+                ..TileOutput::default()
+            };
+            let prev_ref = &mut enc_g.prev_ref_bgra;
+            encode_tiles_with_gpu(
+                &engine, &policy, frame_band, prev_ref, true, &dirty, &mut out,
             )
             .expect("GPU SCC DCT batch encode should succeed");
-            if used_lmv_g {
+            let mut raw_pkt = out.bytes;
+            if out.used_local_mv {
                 raw_pkt[1] |= FLAG_PREV_REF;
             }
-            let gpu_payload = compress_packet_adaptive(&raw_pkt, used_lossy_g);
+            let gpu_payload = compress_packet_adaptive(&raw_pkt, out.used_lossy);
             assert_eq!(
                 gpu_payload, p2_simd.payload,
                 "smart_tile_gpu MODE_DCT_SCC packet must match CPU bit-for-bit"

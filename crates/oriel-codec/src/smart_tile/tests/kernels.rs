@@ -19,6 +19,8 @@ use crate::smart_tile::encode::motion::tile_equals;
 use crate::smart_tile::encode::screen::tile_is_opaque;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::tile::{TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::SmartTileEncoder;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_PREV_REF, PACKET_VERSION};
@@ -795,31 +797,35 @@ fn gpu_compute_shaders_match_cpu_bit_for_bit() {
             raw_pkt.extend_from_slice(&dy.to_le_bytes());
         }
         raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
-        let (used_lossy_gpu, used_lmv, _, _) = encode_tiles_with_gpu(
-            &engine,
-            &mut enc_gpu.ref_bgra,
-            &mut enc_gpu.prev_ref_bgra,
-            true,
-            None,
-            frame,
-            &mut enc_gpu.tiles,
-            ew,
-            eh,
-            &dirty,
-            75,
-            false,
-            true,
-            detected_mv,
-            &lq,
-            &cq,
-            &mut raw_pkt,
-            || {},
+        let policy = TilePolicy {
+            allow_single_frame_lossy: true,
+            frame_mv: detected_mv,
+            ..TilePolicy::new(75, (&lq, &cq))
+        };
+        let frame_band = TileBand {
+            reference: &mut enc_gpu.ref_bgra,
+            prev_ref: None,
+            prev_src: None,
+            cur: frame,
+            tiles: &mut enc_gpu.tiles,
+            size: (ew, eh),
+            y_offset: 0,
+            tidx_offset: 0,
+        };
+        let mut out = TileOutput {
+            bytes: raw_pkt,
+            ..TileOutput::default()
+        };
+        let prev_ref = &mut enc_gpu.prev_ref_bgra;
+        encode_tiles_with_gpu(
+            &engine, &policy, frame_band, prev_ref, true, &dirty, &mut out,
         )
         .expect("GPU batch encode should succeed");
-        if used_lmv {
+        let mut raw_pkt = out.bytes;
+        if out.used_local_mv {
             raw_pkt[1] |= FLAG_PREV_REF;
         }
-        let gpu_payload = compress_packet_adaptive(&raw_pkt, used_lossy_gpu);
+        let gpu_payload = compress_packet_adaptive(&raw_pkt, out.used_lossy);
         assert_eq!(
             gpu_payload, cpu_pkt.payload,
             "GPU compute shader encoded packet must be 100% bit-identical to CPU!"

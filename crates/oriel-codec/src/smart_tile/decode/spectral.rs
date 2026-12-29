@@ -4,11 +4,12 @@ use anyhow::{bail, Context, Result};
 
 use crate::smart_tile::color::{ycbcr420_cfl_to_bgra_tile, ycbcr420_to_bgra_tile};
 use crate::smart_tile::dct::{apply_inv_superblock_wht_dcs, idct_8x8, C4, ZIGZAG};
-use crate::smart_tile::decode::dct::{DctDecodeScratch, Grid};
+use crate::smart_tile::decode::dct::DctDecodeScratch;
 use crate::smart_tile::decode::plane::read_coeff;
 use crate::smart_tile::decode::tile::{TileAt, TileReader};
 use crate::smart_tile::format::SPECTRAL_SPLIT;
 use crate::smart_tile::loop_filter::deblock_and_sao_plane;
+use crate::smart_tile::planes::{FullPlanes, Grid};
 
 /// Cached Pass-1 quantized spectral base coefficients (`zi = 0..SPECTRAL_SPLIT`) for an Intra
 /// tile awaiting Spectral Pass 2 (`MODE_FLAG_SPECTRAL_HF`).
@@ -37,13 +38,13 @@ impl TileReader<'_> {
             (self.tile_quality()?, (0, 0))
         };
         let (luma_q, chroma_q) = self.quant.tables(quality);
-        let Grid { luma, chroma } = Grid::new(at, 1);
-        let blocks = luma.x * luma.y + 2 * chroma.x * chroma.y;
+        let Grid { luma, chroma } = Grid::new(at.tw, at.th, 1);
+        let blocks = luma.count() + 2 * chroma.count();
         let mut q_base = Vec::with_capacity(blocks * SPECTRAL_SPLIT);
         for (out, plane, quant) in [
-            (&mut sc.recon_y[..], luma, luma_q),
-            (&mut sc.recon_cb[..], chroma, chroma_q),
-            (&mut sc.recon_cr[..], chroma, chroma_q),
+            (&mut sc.full.recon.y[..], luma, luma_q),
+            (&mut sc.full.recon.cb[..], chroma, chroma_q),
+            (&mut sc.full.recon.cr[..], chroma, chroma_q),
         ] {
             decode_plane_spectral_base(
                 self.packet.raw,
@@ -63,7 +64,7 @@ impl TileReader<'_> {
             chroma_from_luma,
             q_base,
         };
-        state.show(at, sc, bgra, self.packet.size.0);
+        state.show(at, &sc.full.recon, bgra, self.packet.size.0);
         Ok(state)
     }
 
@@ -86,18 +87,18 @@ impl TileReader<'_> {
             bail!("spectral HF {scc}tile ({tx}, {ty}) mismatched {other} base state");
         }
         let (luma_q, chroma_q) = self.quant.tables(state.quality);
-        let Grid { luma, chroma } = Grid::new(at, 1);
-        let luma_len = luma.x * luma.y * SPECTRAL_SPLIT;
-        let chroma_len = chroma.x * chroma.y * SPECTRAL_SPLIT;
+        let Grid { luma, chroma } = Grid::new(at.tw, at.th, 1);
+        let luma_len = luma.count() * SPECTRAL_SPLIT;
+        let chroma_len = chroma.count() * SPECTRAL_SPLIT;
         if state.q_base.len() != luma_len + 2 * chroma_len {
             bail!("spectral HF {scc}tile ({tx}, {ty}) cache length mismatch");
         }
         let (base_y, base_c) = state.q_base.split_at(luma_len);
         let (base_cb, base_cr) = base_c.split_at(chroma_len);
         for (base, out, plane, quant) in [
-            (base_y, &mut sc.recon_y[..], luma, luma_q),
-            (base_cb, &mut sc.recon_cb[..], chroma, chroma_q),
-            (base_cr, &mut sc.recon_cr[..], chroma, chroma_q),
+            (base_y, &mut sc.full.recon.y[..], luma, luma_q),
+            (base_cb, &mut sc.full.recon.cb[..], chroma, chroma_q),
+            (base_cr, &mut sc.full.recon.cr[..], chroma, chroma_q),
         ] {
             decode_plane_spectral_hf(
                 self.packet.raw,
@@ -111,17 +112,17 @@ impl TileReader<'_> {
                 !is_scc,
             )?;
         }
-        state.show(at, sc, bgra, self.packet.size.0);
+        state.show(at, &sc.full.recon, bgra, self.packet.size.0);
         Ok(())
     }
 }
 
 impl DecoderSpectralTile {
-    fn show(&self, at: TileAt, sc: &DctDecodeScratch, bgra: &mut [u8], width: u32) {
+    fn show(&self, at: TileAt, recon: &FullPlanes, bgra: &mut [u8], width: u32) {
         let TileAt {
             x0, top, tw, th, ..
         } = at;
-        let (y, cb, cr) = (&sc.recon_y, &sc.recon_cb, &sc.recon_cr);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
         if self.is_scc {
             let (acb, acr) = self.chroma_from_luma;
             ycbcr420_cfl_to_bgra_tile(y, cb, cr, None, acb, acr, bgra, width, x0, top, tw, th);

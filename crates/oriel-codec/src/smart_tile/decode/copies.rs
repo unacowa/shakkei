@@ -7,7 +7,7 @@ use crate::smart_tile::color::{
     bgra_tile_to_alpha, bgra_tile_to_ycbcr420, ycbcr420_to_bgra_tile_masked,
 };
 use crate::smart_tile::decode::band::decode_band;
-use crate::smart_tile::decode::dct::DctDecodeScratch;
+use crate::smart_tile::decode::dct::{DctDecodeScratch, PlanePair};
 use crate::smart_tile::decode::plane::{decode_plane_masked, read_coeff};
 use crate::smart_tile::decode::tile::PacketTiles;
 use crate::smart_tile::format::{
@@ -15,6 +15,7 @@ use crate::smart_tile::format::{
     PLANE_MODE_CBP, PLANE_MODE_DENSE, PLANE_MODE_ZERO, TILE_SIZE,
 };
 use crate::smart_tile::pixels::copy_frame;
+use crate::smart_tile::planes::Grid;
 
 /// Read the mask of a tile that only changes in some of its 16x16 blocks.
 fn read_subblock_mask(raw: &[u8], pos: &mut usize, tw: u32, th: u32) -> Result<u16> {
@@ -130,7 +131,7 @@ pub(super) fn skip_masked_tile(
 pub(super) fn decode_masked_tile(
     raw: &[u8],
     pos: &mut usize,
-    (luma_q, chroma_q): (&[i32; 64], &[i32; 64]),
+    quant: (&[i32; 64], &[i32; 64]),
     has_alpha: bool,
     bgra: &mut [u8],
     width: u32,
@@ -138,30 +139,26 @@ pub(super) fn decode_masked_tile(
     sc: &mut DctDecodeScratch,
 ) -> Result<()> {
     let mask = read_subblock_mask(raw, pos, tw, th)?;
-    let sb_cols = (tw as usize).div_ceil(16);
-    let (bx, by) = ((tw as usize).div_ceil(8), (th as usize).div_ceil(8));
-    let cbx = (tw as usize).div_ceil(2).div_ceil(8);
-    let cby = (th as usize).div_ceil(2).div_ceil(8);
-    let (ry, rcb, rcr) = (&mut sc.ref_y, &mut sc.ref_cb, &mut sc.ref_cr);
-    bgra_tile_to_ycbcr420(bgra, width, x0, y0, tw, th, ry, rcb, rcr);
+    let PlanePair { refs, recon } = &mut sc.full;
+    let (y, cb, cr) = (&mut refs.y, &mut refs.cb, &mut refs.cr);
+    bgra_tile_to_ycbcr420(bgra, width, x0, y0, tw, th, y, cb, cr);
     if has_alpha {
-        bgra_tile_to_alpha(bgra, width, x0, y0, tw, th, &mut sc.ref_a);
+        bgra_tile_to_alpha(bgra, width, x0, y0, tw, th, &mut refs.a);
     }
-    let (y, cb, cr) = (&mut sc.recon_y, &mut sc.recon_cb, &mut sc.recon_cr);
-    decode_plane_masked(raw, pos, ry, y, 64, bx, by, sb_cols, false, mask, luma_q)?;
-    decode_plane_masked(
-        raw, pos, rcb, cb, 32, cbx, cby, sb_cols, true, mask, chroma_q,
-    )?;
-    decode_plane_masked(
-        raw, pos, rcr, cr, 32, cbx, cby, sb_cols, true, mask, chroma_q,
-    )?;
-    let alpha = if has_alpha {
-        let (ra, a) = (&sc.ref_a, &mut sc.recon_a);
-        decode_plane_masked(raw, pos, ra, a, 64, bx, by, sb_cols, false, mask, luma_q)?;
-        Some(&sc.recon_a)
-    } else {
-        None
-    };
+    let sb_cols = (tw as usize).div_ceil(16);
+    let layout = Grid::new(tw, th, 1).planes(quant);
+    let planes = refs.all().into_iter().zip(recon.all_mut());
+    for (((before, out), (blocks, quant)), is_chroma) in planes
+        .zip(layout)
+        .zip([false, true, true, false])
+        .take(3 + usize::from(has_alpha))
+    {
+        decode_plane_masked(
+            raw, pos, before, out, blocks.dim, blocks.x, blocks.y, sb_cols, is_chroma, mask, quant,
+        )?;
+    }
+    let alpha = has_alpha.then_some(&recon.a);
+    let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
     ycbcr420_to_bgra_tile_masked(y, cb, cr, alpha, bgra, width, x0, y0, tw, th, mask);
     Ok(())
 }

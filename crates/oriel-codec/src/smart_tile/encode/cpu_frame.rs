@@ -2,12 +2,10 @@
 
 use std::time::Instant;
 
-use crate::smart_tile::caches::RowColorCache;
 use crate::smart_tile::compression::compress_packet_adaptive;
 use crate::smart_tile::encode::choose::tile_has_strong_motion;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
-use crate::smart_tile::encode::intrabc::IntraBcHashTable;
 use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 use crate::smart_tile::encode::motion::tile_equals;
 use crate::smart_tile::encode::refresh::{
@@ -15,10 +13,8 @@ use crate::smart_tile::encode::refresh::{
 };
 use crate::smart_tile::encode::scaling::FrameMotion;
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
-use crate::smart_tile::encode::spectral::{
-    emit_and_reconstruct_spectral_hf_tile, EncoderSpectralTile,
-};
-use crate::smart_tile::encode::tile::encode_tile_batch;
+use crate::smart_tile::encode::spectral::emit_and_reconstruct_spectral_hf_tile;
+use crate::smart_tile::encode::tile::{encode_tiles, TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::track::{
     damaged_tile_mask, remap_tiles_preserve_overlap, TileFidelity, TileTrack,
     MOTION_STREAK_THRESHOLD, MOTION_WINDOW, RESIZE_CONGESTED_QUALITY, RESIZE_LOSSY_WINDOW,
@@ -32,7 +28,6 @@ use crate::smart_tile::format::{
 };
 use crate::smart_tile::pixels::{mark_stale, resize_bgra_preserve_overlap, sync_stale_tiles};
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
-use crate::smart_tile::{apply_test_overrides, snapshot_test_overrides};
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::{gpu, use_gpu};
 
@@ -421,289 +416,82 @@ impl SmartTileEncoder {
             dirty_tiles = remaining;
         }
 
-        let num_workers = if dirty_tiles.len() >= 48 && rows >= 4 {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(4))
-                .unwrap_or(1)
-        } else {
-            1
-        };
-
-        let resize_active = self.resizing;
-        let prev_src_full: Option<&[u8]> = if source_valid {
-            Some(self.source_bgra.as_slice())
-        } else {
-            None
-        };
         #[cfg(not(feature = "gpu-encoder"))]
-        let gpu_encoded: Option<(bool, bool, RowColorCache, Vec<(u32, u32)>)> = None;
+        let wants_gpu = false;
         #[cfg(feature = "gpu-encoder")]
-        let gpu_encoded = if use_gpu()
-            && !is_keyframe
-            && !any_cache_hit
-            && !allow_spectral
-            && !allow_aq
-            && !allow_chroma_444
-            && !prefer_half_res
-            && !prefer_quarter_res
-            && dirty_tiles.len() >= gpu::GPU_MIN_BATCH_TILES
-        {
-            let prev_ref_buf = &mut self.prev_ref_bgra;
-            gpu::global_gpu_engine().and_then(|engine| {
-                encode_tiles_with_gpu(
-                    engine,
-                    &mut self.ref_bgra,
-                    prev_ref_buf,
-                    frame_mv.is_some() || enable_local_mv,
-                    prev_src_full,
-                    bgra,
-                    &mut self.tiles,
-                    width,
-                    height,
-                    &dirty_tiles,
-                    quality,
-                    resize_active,
-                    allow_single_frame_lossy,
-                    frame_mv,
-                    &luma_q,
-                    &chroma_q,
-                    &mut self.scratch_packet,
-                    || {},
-                )
-            })
-        } else {
-            None
-        };
-
-        #[cfg(feature = "gpu-encoder")]
-        let gpu_batch_window = !is_keyframe
+        let wants_gpu = !is_keyframe
             && !allow_spectral
             && !allow_aq
             && !allow_chroma_444
             && !prefer_half_res
             && !prefer_quarter_res
             && dirty_tiles.len() >= gpu::GPU_MIN_BATCH_TILES;
-        #[cfg(not(feature = "gpu-encoder"))]
-        let gpu_batch_window = false;
         let allow_var_tx = !prefer_half_res && !prefer_quarter_res && !allow_chroma_444;
-        let allow_inter_var_tx = allow_var_tx && !gpu_batch_window;
-        let (mut used_lossy, used_local_mv, mut tail_row_cache) =
-            if let Some((g_lossy, g_lmv, g_row_cache, g_cached_tiles)) = gpu_encoded {
-                for (cx0, cy0) in g_cached_tiles {
-                    self.tile_cache
-                        .insert_fb(&self.ref_bgra, width, cx0, cy0, true);
-                }
-                (g_lossy, g_lmv, g_row_cache)
-            } else {
-                let prev_ref_slice: Option<&[u8]> = if need_prev_ref {
-                    Some(self.prev_ref_bgra.as_slice())
-                } else {
-                    None
-                };
-                if num_workers > 1 {
-                    // Partition dirty tiles by horizontal tile-row bands so each worker owns
-                    // a disjoint mutable slice of `self.ref_bgra` and `self.tiles` with zero locks.
-                    let rows_per_band = rows.div_ceil(num_workers);
-                    let stride = width as usize * 4;
-                    let mut band_tiles: Vec<Vec<(usize, usize, u32, u32, u32, u32, usize)>> =
-                        vec![Vec::new(); num_workers];
-                    for item in dirty_tiles {
-                        let band = (item.1 / rows_per_band).min(num_workers - 1);
-                        band_tiles[band].push(item);
-                    }
-
-                    let mut ref_rem = self.ref_bgra.as_mut_slice();
-                    let mut tile_rem = self.tiles.as_mut_slice();
-                    let mut band_slices = Vec::with_capacity(num_workers);
-                    let mut start_row = 0usize;
-                    #[allow(clippy::needless_range_loop)]
-                    for band_idx in 0..num_workers {
-                        if start_row >= rows {
-                            break;
-                        }
-                        let end_row = ((band_idx + 1) * rows_per_band).min(rows);
-                        let y_offset = ((start_row as u32) * TILE_SIZE).min(height);
-                        let y_end = ((end_row as u32) * TILE_SIZE).min(height);
-                        let px_rows = (y_end - y_offset) as usize;
-                        let byte_len = px_rows * stride;
-                        let (ref_chunk, next_ref) = ref_rem.split_at_mut(byte_len);
-                        ref_rem = next_ref;
-
-                        let tile_len = (end_row - start_row) * cols;
-                        let (tile_chunk, next_tiles) = tile_rem.split_at_mut(tile_len);
-                        tile_rem = next_tiles;
-
-                        let cur_start_byte = (y_offset as usize) * stride;
-                        let cur_chunk = &bgra[cur_start_byte..cur_start_byte + byte_len];
-                        let prev_src_chunk =
-                            prev_src_full.map(|s| &s[cur_start_byte..cur_start_byte + byte_len]);
-                        band_slices.push((
-                            ref_chunk,
-                            cur_chunk,
-                            prev_src_chunk,
-                            tile_chunk,
-                            y_offset,
-                            start_row * cols,
-                            std::mem::take(&mut band_tiles[band_idx]),
-                        ));
-                        start_row = end_row;
-                    }
-
-                    let test_overrides = snapshot_test_overrides();
-                    let mut band_outputs: Vec<(
-                        Vec<u8>,
-                        bool,
-                        bool,
-                        RowColorCache,
-                        Vec<(usize, EncoderSpectralTile)>,
-                        Vec<(u32, u32)>,
-                    )> = Vec::with_capacity(num_workers);
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(num_workers);
-                        for (
-                            ref_chunk,
-                            cur_chunk,
-                            prev_src_chunk,
-                            tile_chunk,
-                            y_offset,
-                            tidx_offset,
-                            items,
-                        ) in band_slices
-                        {
-                            handles.push(s.spawn(move || {
-                                apply_test_overrides(test_overrides);
-                                let mut out = Vec::with_capacity(items.len() * 512);
-                                let mut local_lossy = false;
-                                let mut local_mv_used = false;
-                                let mut row_cache = RowColorCache::new();
-                                let mut intrabc = Box::new(IntraBcHashTable::new());
-                                let mut spectral_out = Vec::new();
-                                let mut cache_out = Vec::new();
-                                encode_tile_batch(
-                                    ref_chunk,
-                                    prev_ref_slice,
-                                    prev_src_chunk,
-                                    cur_chunk,
-                                    tile_chunk,
-                                    width,
-                                    height,
-                                    y_offset,
-                                    tidx_offset,
-                                    &items,
-                                    is_keyframe,
-                                    lossy_keyframe,
-                                    resize_active,
-                                    quality,
-                                    allow_single_frame_lossy,
-                                    allow_spectral,
-                                    allow_aq,
-                                    allow_var_tx,
-                                    allow_inter_var_tx,
-                                    allow_chroma_444,
-                                    prefer_half_res,
-                                    prefer_quarter_res,
-                                    allow_single_frame_scaled,
-                                    frame_mv,
-                                    &luma_q,
-                                    &chroma_q,
-                                    &mut row_cache,
-                                    Some(&mut intrabc),
-                                    &mut out,
-                                    &mut local_lossy,
-                                    &mut local_mv_used,
-                                    &mut spectral_out,
-                                    &mut cache_out,
-                                );
-                                (
-                                    out,
-                                    local_lossy,
-                                    local_mv_used,
-                                    row_cache,
-                                    spectral_out,
-                                    cache_out,
-                                )
-                            }));
-                        }
-                        for h in handles {
-                            band_outputs.push(h.join().expect("SmartTile worker panicked"));
-                        }
-                    });
-
-                    let mut any_lossy = false;
-                    let mut any_local_mv = false;
-                    let mut last_cache = RowColorCache::new();
-                    for (chunk_out, lossy, lmv, band_cache, band_spectral, band_cached_tiles) in
-                        band_outputs
-                    {
-                        if !chunk_out.is_empty() {
-                            last_cache = band_cache;
-                        }
-                        self.scratch_packet.extend_from_slice(&chunk_out);
-                        any_lossy |= lossy;
-                        any_local_mv |= lmv;
-                        for (tidx, spec) in band_spectral {
-                            self.spectral_pending.insert(tidx, spec);
-                        }
-                        for (cx0, cy0) in band_cached_tiles {
-                            self.tile_cache
-                                .insert_fb(&self.ref_bgra, width, cx0, cy0, true);
-                        }
-                    }
-                    (any_lossy, any_local_mv, last_cache)
-                } else {
-                    let mut any_lossy = false;
-                    let mut any_local_mv = false;
-                    let mut row_cache = RowColorCache::new();
-                    let mut intrabc = Box::new(IntraBcHashTable::new());
-                    let mut spectral_out = Vec::new();
-                    let mut cache_out = Vec::new();
-                    encode_tile_batch(
-                        &mut self.ref_bgra,
-                        prev_ref_slice,
-                        prev_src_full,
-                        bgra,
-                        &mut self.tiles,
-                        width,
-                        height,
-                        0,
-                        0,
-                        &dirty_tiles,
-                        is_keyframe,
-                        lossy_keyframe,
-                        resize_active,
-                        quality,
-                        allow_single_frame_lossy,
-                        allow_spectral,
-                        allow_aq,
-                        allow_var_tx,
-                        allow_inter_var_tx,
-                        allow_chroma_444,
-                        prefer_half_res,
-                        prefer_quarter_res,
-                        allow_single_frame_scaled,
-                        frame_mv,
-                        &luma_q,
-                        &chroma_q,
-                        &mut row_cache,
-                        Some(&mut intrabc),
-                        &mut self.scratch_packet,
-                        &mut any_lossy,
-                        &mut any_local_mv,
-                        &mut spectral_out,
-                        &mut cache_out,
-                    );
-                    for (tidx, spec) in spectral_out {
-                        self.spectral_pending.insert(tidx, spec);
-                    }
-                    for (cx0, cy0) in cache_out {
-                        self.tile_cache
-                            .insert_fb(&self.ref_bgra, width, cx0, cy0, true);
-                    }
-                    (any_lossy, any_local_mv, row_cache)
-                }
-            };
-
-        if used_local_mv {
+        let policy = &TilePolicy {
+            is_keyframe,
+            lossy_keyframe,
+            resizing: self.resizing,
+            quality,
+            quant: (&luma_q, &chroma_q),
+            allow_single_frame_lossy,
+            allow_single_frame_scaled,
+            prefer_half_res,
+            prefer_quarter_res,
+            allow_spectral,
+            allow_aq,
+            allow_var_tx,
+            // The GPU has none, and its packets are to be the same.
+            allow_inter_var_tx: allow_var_tx && !wants_gpu,
+            allow_chroma_444,
+            frame_mv,
+        };
+        let mut out = TileOutput {
+            bytes: std::mem::take(&mut self.scratch_packet),
+            ..TileOutput::default()
+        };
+        let mut frame = TileBand {
+            reference: &mut self.ref_bgra,
+            prev_ref: None,
+            prev_src: source_valid.then_some(&self.source_bgra),
+            cur: bgra,
+            tiles: &mut self.tiles,
+            size: (width, height),
+            y_offset: 0,
+            tidx_offset: 0,
+        };
+        #[cfg(feature = "gpu-encoder")]
+        let done = wants_gpu
+            && !any_cache_hit
+            && use_gpu()
+            && gpu::global_gpu_engine().is_some_and(|engine| {
+                let (frame, prev_ref) = (frame.reborrow(), &mut self.prev_ref_bgra);
+                let items = &dirty_tiles;
+                encode_tiles_with_gpu(
+                    engine,
+                    policy,
+                    frame,
+                    prev_ref,
+                    need_prev_ref,
+                    items,
+                    &mut out,
+                )
+                .is_some()
+            });
+        #[cfg(not(feature = "gpu-encoder"))]
+        let done = false;
+        if !done {
+            frame.prev_ref = need_prev_ref.then_some(&self.prev_ref_bgra);
+            encode_tiles(policy, frame, &dirty_tiles, &mut out);
+        }
+        self.spectral_pending.extend(out.spectral);
+        for (x0, y0) in out.cached {
+            self.tile_cache
+                .insert_fb(&self.ref_bgra, width, x0, y0, true);
+        }
+        self.scratch_packet = out.bytes;
+        let mut used_lossy = out.used_lossy;
+        let mut tail_row_cache = out.row_cache;
+        if out.used_local_mv {
             self.scratch_packet[1] |= FLAG_PREV_REF;
         }
 

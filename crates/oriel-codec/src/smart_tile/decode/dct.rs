@@ -16,110 +16,28 @@ use crate::smart_tile::format::{
     MODE_DCT_QUARTER_INTER, MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA,
     SUBTILE_MV_SENTINEL, TILE_SIZE,
 };
+use crate::smart_tile::planes::{
+    FullPlanes, FullPlanes444, Grid, HalfPlanes, Planes, QuarterPlanes,
+};
 
-/// The planes of one tile, too large for the stack of every call.
-pub(super) struct DctDecodeScratch {
-    pub(super) ref_y: [i32; 64 * 64],
-    pub(super) ref_cb: [i32; 32 * 32],
-    pub(super) ref_cr: [i32; 32 * 32],
-    pub(super) ref_a: [i32; 64 * 64],
-    pub(super) recon_y: [i32; 64 * 64],
-    pub(super) recon_cb: [i32; 32 * 32],
-    pub(super) recon_cr: [i32; 32 * 32],
-    pub(super) recon_a: [i32; 64 * 64],
-    ref_hy: [i32; 32 * 32],
-    ref_hcb: [i32; 16 * 16],
-    ref_hcr: [i32; 16 * 16],
-    ref_ha: [i32; 32 * 32],
-    recon_hy: [i32; 32 * 32],
-    recon_hcb: [i32; 16 * 16],
-    recon_hcr: [i32; 16 * 16],
-    recon_ha: [i32; 32 * 32],
-    ref_qy: [i32; 16 * 16],
-    ref_qcb: [i32; 8 * 8],
-    ref_qcr: [i32; 8 * 8],
-    ref_qa: [i32; 16 * 16],
-    recon_qy: [i32; 16 * 16],
-    recon_qcb: [i32; 8 * 8],
-    recon_qcr: [i32; 8 * 8],
-    recon_qa: [i32; 16 * 16],
-    ref_cb444: [i32; 64 * 64],
-    ref_cr444: [i32; 64 * 64],
-    recon_cb444: [i32; 64 * 64],
-    recon_cr444: [i32; 64 * 64],
+/// The planes of one tile, and of what it is predicted from: too large for the stack of every
+/// call.
+#[derive(Default)]
+pub(super) struct PlanePair<P> {
+    pub(super) refs: P,
+    pub(super) recon: P,
 }
 
-impl Default for DctDecodeScratch {
-    fn default() -> Self {
-        Self {
-            ref_y: [0; 64 * 64],
-            ref_cb: [0; 32 * 32],
-            ref_cr: [0; 32 * 32],
-            ref_a: [0; 64 * 64],
-            recon_y: [0; 64 * 64],
-            recon_cb: [0; 32 * 32],
-            recon_cr: [0; 32 * 32],
-            recon_a: [0; 64 * 64],
-            ref_hy: [0; 32 * 32],
-            ref_hcb: [0; 16 * 16],
-            ref_hcr: [0; 16 * 16],
-            ref_ha: [0; 32 * 32],
-            recon_hy: [0; 32 * 32],
-            recon_hcb: [0; 16 * 16],
-            recon_hcr: [0; 16 * 16],
-            recon_ha: [0; 32 * 32],
-            ref_qy: [0; 16 * 16],
-            ref_qcb: [0; 8 * 8],
-            ref_qcr: [0; 8 * 8],
-            ref_qa: [0; 16 * 16],
-            recon_qy: [0; 16 * 16],
-            recon_qcb: [0; 8 * 8],
-            recon_qcr: [0; 8 * 8],
-            recon_qa: [0; 16 * 16],
-            ref_cb444: [0; 64 * 64],
-            ref_cr444: [0; 64 * 64],
-            recon_cb444: [0; 64 * 64],
-            recon_cr444: [0; 64 * 64],
-        }
-    }
+#[derive(Default)]
+pub(super) struct DctDecodeScratch {
+    pub(super) full: PlanePair<FullPlanes>,
+    half: PlanePair<HalfPlanes>,
+    quarter: PlanePair<QuarterPlanes>,
+    full_444: Option<Box<PlanePair<FullPlanes444>>>,
 }
 
 /// The four motion vectors of a tile, in half pixels.
 pub(super) type TileMvs = [(i8, i8); 4];
-
-/// The 8x8 blocks of a tile's planes at 1/`scale` of its size.
-#[derive(Clone, Copy)]
-pub(super) struct Grid {
-    pub(super) luma: Blocks,
-    pub(super) chroma: Blocks,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Blocks {
-    /// The width of the buffer that holds the plane.
-    pub(super) dim: usize,
-    pub(super) x: usize,
-    pub(super) y: usize,
-}
-
-impl Grid {
-    pub(super) fn new(at: TileAt, scale: usize) -> Self {
-        let w = (at.tw as usize).div_ceil(scale);
-        let h = (at.th as usize).div_ceil(scale);
-        Self {
-            luma: Blocks {
-                dim: 64 / scale,
-                x: w.div_ceil(8),
-                y: h.div_ceil(8),
-            },
-            chroma: Blocks {
-                dim: 32 / scale,
-                x: w.div_ceil(2).div_ceil(8),
-                y: h.div_ceil(2).div_ceil(8),
-            },
-        }
-    }
-}
 
 /// Which pixels a tile is predicted from.
 #[derive(Clone, Copy)]
@@ -140,10 +58,6 @@ struct DctTile<'a> {
     /// The frame before.
     prev: &'a [u8],
 }
-
-/// Y, Cb, Cr and alpha.
-type Planes<'a> = [&'a [i32]; 4];
-type PlanesMut<'a> = [&'a mut [i32]; 4];
 
 impl TileReader<'_> {
     /// Where the tile comes from if the whole frame moved.
@@ -274,42 +188,28 @@ impl TileReader<'_> {
         bgra: &mut [u8],
         sc: &mut DctDecodeScratch,
     ) -> Result<()> {
+        let packet = self.packet;
+        let width = packet.size.0;
+        let TileAt {
+            x0, top, tw, th, ..
+        } = tile.at;
+        let PlanePair { refs, recon } = &mut sc.full;
         let quality = self.tile_quality()?;
-        tile.load_420(self.packet.size.0, bgra, sc);
-        let refs: Planes = [&sc.ref_y, &sc.ref_cb, &sc.ref_cr, &sc.ref_a];
-        let out: PlanesMut = [
-            &mut sc.recon_y,
-            &mut sc.recon_cb,
-            &mut sc.recon_cr,
-            &mut sc.recon_a,
-        ];
-        let grid = Grid::new(tile.at, 1);
-        let quant = self.quant.tables(quality);
+        tile.load_420(width, bgra, refs);
+        let (grid, quant) = (Grid::new(tw, th, 1), self.quant.tables(quality));
         decode_planes(
-            self.packet.raw,
+            packet.raw,
             &mut self.pos,
             tile.mode,
             grid,
             quant,
             refs,
-            out,
+            recon,
             true,
         )?;
-        let TileAt {
-            x0, top, tw, th, ..
-        } = tile.at;
-        ycbcr420_to_bgra_tile(
-            &sc.recon_y,
-            &sc.recon_cb,
-            &sc.recon_cr,
-            tile.mode.has_alpha.then_some(&sc.recon_a),
-            bgra,
-            self.packet.size.0,
-            x0,
-            top,
-            tw,
-            th,
-        );
+        let alpha = tile.mode.has_alpha.then_some(&recon.a);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+        ycbcr420_to_bgra_tile(y, cb, cr, alpha, bgra, width, x0, top, tw, th);
         Ok(())
     }
 
@@ -320,51 +220,35 @@ impl TileReader<'_> {
         bgra: &mut [u8],
         sc: &mut DctDecodeScratch,
     ) -> Result<()> {
-        let width = self.packet.size.0;
+        let packet = self.packet;
+        let width = packet.size.0;
         let TileAt {
             x0, top, tw, th, ..
         } = tile.at;
+        let PlanePair { refs, recon } = sc.full_444.get_or_insert_default().as_mut();
         let quality = self.tile_quality()?;
         if tile.mode.is_inter() {
-            let (src, sx, sy) = tile.source(bgra);
-            let (ry, rcb, rcr) = (&mut sc.ref_y, &mut sc.ref_cb444, &mut sc.ref_cr444);
-            bgra_tile_to_ycbcr444_hpel(src, width, sx, sy, tw, th, ry, rcb, rcr);
+            let (src, x, y) = tile.source(bgra);
+            let (ry, rcb, rcr) = (&mut refs.y, &mut refs.cb, &mut refs.cr);
+            bgra_tile_to_ycbcr444_hpel(src, width, x, y, tw, th, ry, rcb, rcr);
             if tile.mode.has_alpha {
-                bgra_tile_to_alpha_hpel(src, width, sx, sy, tw, th, &mut sc.ref_a);
+                bgra_tile_to_alpha_hpel(src, width, x, y, tw, th, &mut refs.a);
             }
         }
-        let refs: Planes = [&sc.ref_y, &sc.ref_cb444, &sc.ref_cr444, &sc.ref_a];
-        let out: PlanesMut = [
-            &mut sc.recon_y,
-            &mut sc.recon_cb444,
-            &mut sc.recon_cr444,
-            &mut sc.recon_a,
-        ];
-        let luma = Grid::new(tile.at, 1).luma;
-        let grid = Grid { luma, chroma: luma };
-        let quant = self.quant.tables(quality);
+        let (grid, quant) = (Grid::new_444(tw, th), self.quant.tables(quality));
         decode_planes(
-            self.packet.raw,
+            packet.raw,
             &mut self.pos,
             tile.mode,
             grid,
             quant,
             refs,
-            out,
+            recon,
             true,
         )?;
-        ycbcr444_to_bgra_tile(
-            &sc.recon_y,
-            &sc.recon_cb444,
-            &sc.recon_cr444,
-            tile.mode.has_alpha.then_some(&sc.recon_a),
-            bgra,
-            width,
-            x0,
-            top,
-            tw,
-            th,
-        );
+        let alpha = tile.mode.has_alpha.then_some(&recon.a);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+        ycbcr444_to_bgra_tile(y, cb, cr, alpha, bgra, width, x0, top, tw, th);
         Ok(())
     }
 
@@ -375,48 +259,32 @@ impl TileReader<'_> {
         bgra: &mut [u8],
         sc: &mut DctDecodeScratch,
     ) -> Result<()> {
-        let (alpha_cb, alpha_cr) = self.chroma_from_luma(if tile.mode.is_inter() {
+        let packet = self.packet;
+        let width = packet.size.0;
+        let TileAt {
+            x0, top, tw, th, ..
+        } = tile.at;
+        let PlanePair { refs, recon } = &mut sc.full;
+        let (acb, acr) = self.chroma_from_luma(if tile.mode.is_inter() {
             "MODE_DCT_SCC_INTER"
         } else {
             "MODE_DCT_SCC_INTRA"
         })?;
-        tile.load_420(self.packet.size.0, bgra, sc);
-        let refs: Planes = [&sc.ref_y, &sc.ref_cb, &sc.ref_cr, &sc.ref_a];
-        let out: PlanesMut = [
-            &mut sc.recon_y,
-            &mut sc.recon_cb,
-            &mut sc.recon_cr,
-            &mut sc.recon_a,
-        ];
-        let grid = Grid::new(tile.at, 1);
-        let quant = self.packet.quant;
+        tile.load_420(width, bgra, refs);
+        let (grid, quant) = (Grid::new(tw, th, 1), packet.quant);
         decode_planes(
-            self.packet.raw,
+            packet.raw,
             &mut self.pos,
             tile.mode,
             grid,
             quant,
             refs,
-            out,
+            recon,
             false,
         )?;
-        let TileAt {
-            x0, top, tw, th, ..
-        } = tile.at;
-        ycbcr420_cfl_to_bgra_tile(
-            &sc.recon_y,
-            &sc.recon_cb,
-            &sc.recon_cr,
-            tile.mode.has_alpha.then_some(&sc.recon_a),
-            alpha_cb,
-            alpha_cr,
-            bgra,
-            self.packet.size.0,
-            x0,
-            top,
-            tw,
-            th,
-        );
+        let alpha = tile.mode.has_alpha.then_some(&recon.a);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+        ycbcr420_cfl_to_bgra_tile(y, cb, cr, alpha, acb, acr, bgra, width, x0, top, tw, th);
         Ok(())
     }
 
@@ -426,50 +294,35 @@ impl TileReader<'_> {
         bgra: &mut [u8],
         sc: &mut DctDecodeScratch,
     ) -> Result<()> {
-        let width = self.packet.size.0;
+        let packet = self.packet;
+        let width = packet.size.0;
         let TileAt {
             x0, top, tw, th, ..
         } = tile.at;
+        let PlanePair { refs, recon } = &mut sc.half;
         if tile.mode.is_inter() {
-            let (src, sx, sy) = tile.source(bgra);
-            let (sx, sy) = (sx >> 1, sy >> 1);
-            let (ry, rcb, rcr) = (&mut sc.ref_hy, &mut sc.ref_hcb, &mut sc.ref_hcr);
-            bgra_tile_to_ycbcr420_half(src, width, sx, sy, tw, th, ry, rcb, rcr);
+            let (src, x, y) = tile.source(bgra);
+            let (x, y) = (x >> 1, y >> 1);
+            let (ry, rcb, rcr) = (&mut refs.y, &mut refs.cb, &mut refs.cr);
+            bgra_tile_to_ycbcr420_half(src, width, x, y, tw, th, ry, rcb, rcr);
             if tile.mode.has_alpha {
-                bgra_tile_to_alpha_half(src, width, sx, sy, tw, th, &mut sc.ref_ha);
+                bgra_tile_to_alpha_half(src, width, x, y, tw, th, &mut refs.a);
             }
         }
-        let refs: Planes = [&sc.ref_hy, &sc.ref_hcb, &sc.ref_hcr, &sc.ref_ha];
-        let out: PlanesMut = [
-            &mut sc.recon_hy,
-            &mut sc.recon_hcb,
-            &mut sc.recon_hcr,
-            &mut sc.recon_ha,
-        ];
-        let grid = Grid::new(tile.at, 2);
-        let quant = self.packet.quant;
+        let (grid, quant) = (Grid::new(tw, th, 2), packet.quant);
         decode_planes(
-            self.packet.raw,
+            packet.raw,
             &mut self.pos,
             tile.mode,
             grid,
             quant,
             refs,
-            out,
+            recon,
             true,
         )?;
-        ycbcr420_half_to_bgra_tile(
-            &sc.recon_hy,
-            &sc.recon_hcb,
-            &sc.recon_hcr,
-            tile.mode.has_alpha.then_some(&sc.recon_ha),
-            bgra,
-            width,
-            x0,
-            top,
-            tw,
-            th,
-        );
+        let alpha = tile.mode.has_alpha.then_some(&recon.a);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+        ycbcr420_half_to_bgra_tile(y, cb, cr, alpha, bgra, width, x0, top, tw, th);
         Ok(())
     }
 
@@ -479,50 +332,35 @@ impl TileReader<'_> {
         bgra: &mut [u8],
         sc: &mut DctDecodeScratch,
     ) -> Result<()> {
-        let width = self.packet.size.0;
+        let packet = self.packet;
+        let width = packet.size.0;
         let TileAt {
             x0, top, tw, th, ..
         } = tile.at;
+        let PlanePair { refs, recon } = &mut sc.quarter;
         if tile.mode.is_inter() {
-            let (src, sx, sy) = tile.source(bgra);
-            let (sx, sy) = (sx >> 1, sy >> 1);
-            let (ry, rcb, rcr) = (&mut sc.ref_qy, &mut sc.ref_qcb, &mut sc.ref_qcr);
-            bgra_tile_to_ycbcr420_quarter(src, width, sx, sy, tw, th, ry, rcb, rcr);
+            let (src, x, y) = tile.source(bgra);
+            let (x, y) = (x >> 1, y >> 1);
+            let (ry, rcb, rcr) = (&mut refs.y, &mut refs.cb, &mut refs.cr);
+            bgra_tile_to_ycbcr420_quarter(src, width, x, y, tw, th, ry, rcb, rcr);
             if tile.mode.has_alpha {
-                bgra_tile_to_alpha_quarter(src, width, sx, sy, tw, th, &mut sc.ref_qa);
+                bgra_tile_to_alpha_quarter(src, width, x, y, tw, th, &mut refs.a);
             }
         }
-        let refs: Planes = [&sc.ref_qy, &sc.ref_qcb, &sc.ref_qcr, &sc.ref_qa];
-        let out: PlanesMut = [
-            &mut sc.recon_qy,
-            &mut sc.recon_qcb,
-            &mut sc.recon_qcr,
-            &mut sc.recon_qa,
-        ];
-        let grid = Grid::new(tile.at, 4);
-        let quant = self.packet.quant;
+        let (grid, quant) = (Grid::new(tw, th, 4), packet.quant);
         decode_planes(
-            self.packet.raw,
+            packet.raw,
             &mut self.pos,
             tile.mode,
             grid,
             quant,
             refs,
-            out,
+            recon,
             true,
         )?;
-        ycbcr420_quarter_to_bgra_tile(
-            &sc.recon_qy,
-            &sc.recon_qcb,
-            &sc.recon_qcr,
-            tile.mode.has_alpha.then_some(&sc.recon_qa),
-            bgra,
-            width,
-            x0,
-            top,
-            tw,
-            th,
-        );
+        let alpha = tile.mode.has_alpha.then_some(&recon.a);
+        let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+        ycbcr420_quarter_to_bgra_tile(y, cb, cr, alpha, bgra, width, x0, top, tw, th);
         Ok(())
     }
 }
@@ -538,48 +376,45 @@ impl DctTile<'_> {
     }
 
     /// Fill the reference planes if the tile is predicted from any.
-    fn load_420(&self, width: u32, bgra: &[u8], sc: &mut DctDecodeScratch) {
+    fn load_420(&self, width: u32, bgra: &[u8], refs: &mut FullPlanes) {
         if !self.mode.is_inter() {
             return;
         }
         let TileAt { x0, y0, tw, th, .. } = self.at;
         let (src, sx, sy) = self.source(bgra);
-        let (ry, rcb, rcr) = (&mut sc.ref_y, &mut sc.ref_cb, &mut sc.ref_cr);
+        let (ry, rcb, rcr) = (&mut refs.y, &mut refs.cb, &mut refs.cr);
         if let Prediction::Quads(mvs) = self.pred {
             bgra_tile_to_ycbcr420_quad_mvs(src, width, x0, y0, mvs, ry, rcb, rcr);
         } else {
             bgra_tile_to_ycbcr420_hpel(src, width, sx, sy, tw, th, ry, rcb, rcr);
         }
         if self.mode.has_alpha {
-            bgra_tile_to_alpha_hpel(src, width, sx, sy, tw, th, &mut sc.ref_a);
+            bgra_tile_to_alpha_hpel(src, width, sx, sy, tw, th, &mut refs.a);
         }
     }
 }
 
 /// Decode the planes of one tile, on top of `refs` in the inter modes.
 #[allow(clippy::too_many_arguments)]
-fn decode_planes(
+fn decode_planes<const L: usize, const C: usize>(
     raw: &[u8],
     pos: &mut usize,
     mode: TileMode,
     grid: Grid,
-    (luma_q, chroma_q): (&[i32; 64], &[i32; 64]),
-    refs: Planes,
-    out: PlanesMut,
+    quant: (&[i32; 64], &[i32; 64]),
+    refs: &Planes<L, C>,
+    recon: &mut Planes<L, C>,
     loop_filter: bool,
 ) -> Result<()> {
-    let layout = [
-        (grid.luma, luma_q),
-        (grid.chroma, chroma_q),
-        (grid.chroma, chroma_q),
-        (grid.luma, luma_q),
-    ];
-    let planes = refs.into_iter().zip(out).zip(layout);
-    for ((reference, out), (blocks, quant)) in planes.take(3 + usize::from(mode.has_alpha)) {
+    let planes = refs.all().into_iter().zip(recon.all_mut());
+    for ((before, out), (blocks, quant)) in planes
+        .zip(grid.planes(quant))
+        .take(3 + usize::from(mode.has_alpha))
+    {
         decode_plane_ext(
             raw,
             pos,
-            mode.is_inter().then_some(reference),
+            mode.is_inter().then_some(before),
             out,
             blocks.dim,
             blocks.x,

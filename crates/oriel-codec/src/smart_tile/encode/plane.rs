@@ -684,30 +684,6 @@ pub(crate) fn encode_plane_packed(
 /// Encode a single plane (`plane_w x plane_w`, 64 or 32) of 8x8 DCT blocks and reconstruct
 /// the exact decoded plane in-place (into `recon_plane`) so encoder and decoder stay bit-identical.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_and_reconstruct_plane(
-    cur_plane: &[i32],
-    ref_plane: Option<&[i32]>,
-    recon_plane: &mut [i32],
-    plane_dim: usize,
-    blocks_x: usize,
-    blocks_y: usize,
-    quant: &[i32; 64],
-    out: &mut Vec<u8>,
-) {
-    encode_and_reconstruct_plane_ext(
-        cur_plane,
-        ref_plane,
-        recon_plane,
-        plane_dim,
-        blocks_x,
-        blocks_y,
-        quant,
-        true,
-        out,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_and_reconstruct_plane_ext(
     cur_plane: &[i32],
     ref_plane: Option<&[i32]>,

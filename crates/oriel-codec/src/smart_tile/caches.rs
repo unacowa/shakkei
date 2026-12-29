@@ -148,6 +148,12 @@ pub(super) struct RowColorCache {
     pub(super) colors: [u32; 16],
 }
 
+impl Default for RowColorCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RowColorCache {
     #[inline]
     pub(super) const fn new() -> Self {
