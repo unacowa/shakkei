@@ -517,6 +517,8 @@ impl XwmHandler for AppState {
         if let Some(ref wl) = wl_opt {
             self.surface_to_window.insert(wl.id(), window_id);
         }
+        // Before mapping, a window asks with its `_NET_WM_STATE` instead of a message.
+        let (maximized, fullscreen) = (window.is_maximized(), window.is_fullscreen());
         self.x11.id_by_win.insert(x11_win, window_id);
         self.x11.last_focused = Some(window_id);
         self.x11.windows.insert(
@@ -528,6 +530,12 @@ impl XwmHandler for AppState {
             },
         );
         self.ledger.add_toplevel(window_id, ssd);
+        if maximized {
+            self.ask(window_id, Ask::Maximized(true));
+        }
+        if fullscreen {
+            self.ask(window_id, Ask::Fullscreen(true));
+        }
         if let Some(wl) = wl_opt {
             self.recomposite_x11_window(window_id, &wl);
         }
