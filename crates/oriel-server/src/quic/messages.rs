@@ -18,12 +18,16 @@ pub(super) fn message_of(event: CompositorEvent) -> Option<ControlMessage> {
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
         } => M::WindowCreated {
             window_id,
             title,
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
         },
         E::WindowParent {
             window_id,

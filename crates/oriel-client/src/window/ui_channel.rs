@@ -27,6 +27,8 @@ pub enum ClientUiEvent {
         app_id: String,
         width: u32,
         height: u32,
+        maximized: bool,
+        fullscreen: bool,
     },
     /// See [`oriel_proto::desktop::IdleInhibit::Window`].
     IdleInhibit {

@@ -323,6 +323,8 @@ mod tests {
             app_id: String::new(),
             width: 1,
             height: 1,
+            maximized: false,
+            fullscreen: false,
         };
         let popup = CompositorEvent::PopupCreated {
             window_id: 3,

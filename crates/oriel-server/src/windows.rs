@@ -64,6 +64,8 @@ pub(crate) enum Event<P> {
         app_id: String,
         width: u32,
         height: u32,
+        maximized: bool,
+        fullscreen: bool,
     },
     Decoration {
         id: WindowId,
@@ -110,6 +112,9 @@ pub(crate) struct Toplevel {
     width: u32,
     height: u32,
     server_side_decoration: bool,
+    /// As a client last had the window. The next one opens it so.
+    maximized: bool,
+    fullscreen: bool,
     /// As last told to clients.
     pub(crate) dialog_of: DialogOf,
     /// What the app asked for and no client has answered yet with a size of its own.
@@ -310,8 +315,9 @@ impl<P: Clone + PartialEq> Ledger<P> {
 
     /// A client gave the window its size and state: from here on its desktop knows better
     /// than what the app once asked for.
-    pub(crate) fn answered(&mut self, id: WindowId) {
+    pub(crate) fn answered(&mut self, id: WindowId, maximized: bool, fullscreen: bool) {
         if let Some((_, toplevel)) = self.toplevel_mut(id) {
+            (toplevel.maximized, toplevel.fullscreen) = (maximized, fullscreen);
             toplevel.asked_maximized = None;
             toplevel.asked_fullscreen = None;
         }
@@ -454,6 +460,8 @@ fn created<P>(id: WindowId, toplevel: &Toplevel) -> Event<P> {
         app_id: toplevel.app_id.clone(),
         width: toplevel.width,
         height: toplevel.height,
+        maximized: toplevel.asked_maximized.unwrap_or(toplevel.maximized),
+        fullscreen: toplevel.asked_fullscreen.unwrap_or(toplevel.fullscreen),
     }
 }
 
@@ -550,6 +558,7 @@ mod tests {
                         app_id,
                         width,
                         height,
+                        ..
                     } => {
                         let window = self.windows.entry(id).or_default();
                         window.title = title;
@@ -635,6 +644,8 @@ mod tests {
                 app_id: "app".into(),
                 width: 80,
                 height: 60,
+                maximized: false,
+                fullscreen: false,
             }
         );
         assert_eq!(kinds(&commit(&mut ledger, 1, 7)), [] as [&str; 0]);
@@ -693,7 +704,7 @@ mod tests {
         let announced = commit(&mut ledger, 1, 1);
         assert_eq!(announced[2], asked);
         assert!(ledger.snapshot().contains(&asked));
-        ledger.answered(1);
+        ledger.answered(1, true, false);
         assert!(!ledger.snapshot().contains(&asked));
         let fullscreen = Ask::Fullscreen(false);
         let asked = Event::Asked {
@@ -702,6 +713,36 @@ mod tests {
         };
         assert_eq!(ledger.ask(1, fullscreen), Some(asked.clone()));
         assert!(ledger.snapshot().contains(&asked));
+    }
+
+    #[test]
+    fn a_window_is_told_in_the_state_a_client_last_had_it_in() {
+        let mut ledger = Ledger::default();
+        let state = |events: &Events| match events[0] {
+            Event::Created {
+                maximized,
+                fullscreen,
+                ..
+            } => (maximized, fullscreen),
+            ref other => panic!("expected a window, got {other:?}"),
+        };
+        let asked = |events: &Events| kinds(events).contains(&"asked");
+        ledger.add_toplevel(1, false);
+        ledger.ask(1, Ask::Maximized(true));
+        assert_eq!(state(&commit(&mut ledger, 1, 1)), (true, false));
+        // The client's desktop gives it. A later client opens it so, unasked.
+        ledger.answered(1, true, false);
+        assert_eq!(state(&ledger.snapshot()), (true, false));
+        assert!(!asked(&ledger.snapshot()));
+        ledger.answered(1, true, true);
+        assert_eq!(state(&ledger.snapshot()), (true, true));
+        // The user takes it back, whatever the app once asked for.
+        ledger.answered(1, false, false);
+        assert_eq!(state(&ledger.snapshot()), (false, false));
+        // Asked while no client is there to answer.
+        ledger.ask(1, Ask::Fullscreen(true));
+        assert_eq!(state(&ledger.snapshot()), (false, true));
+        assert!(asked(&ledger.snapshot()));
     }
 
     #[test]
@@ -851,7 +892,7 @@ mod tests {
                     _ => Ask::Fullscreen(random.below(2) == 0),
                 };
                 if random.below(3) == 0 {
-                    ledger.answered(id);
+                    ledger.answered(id, random.below(2) == 0, random.below(2) == 0);
                 }
                 ledger.ask(id, ask).into_iter().collect()
             }

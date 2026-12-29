@@ -23,6 +23,8 @@ pub enum CompositorEvent {
         app_id: String,
         width: u32,
         height: u32,
+        maximized: bool,
+        fullscreen: bool,
     },
     /// See [`ControlMessage::WindowParent`].
     WindowParent {
@@ -242,12 +244,16 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 app_id,
                 width,
                 height,
+                maximized,
+                fullscreen,
             } => Self::WindowCreated {
                 window_id: id,
                 title,
                 app_id,
                 width,
                 height,
+                maximized,
+                fullscreen,
             },
             Event::Decoration { id, server_side } => Self::SetDecorationMode {
                 window_id: id,

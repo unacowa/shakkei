@@ -102,7 +102,7 @@ impl AppState {
         let scale = sanitize_scale(scale_factor);
         let mut scale_updated = false;
         let mut toplevel_surface: Option<WlSurface> = None;
-        self.ledger.answered(window_id);
+        self.ledger.answered(window_id, maximized, fullscreen);
         if let Some(tracked) = self.windows.get_mut(&window_id) {
             if (tracked.scale_factor - scale).abs() > 0.005 {
                 tracked.scale_factor = scale;

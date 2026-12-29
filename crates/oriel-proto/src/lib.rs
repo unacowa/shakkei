@@ -560,13 +560,16 @@ pub enum ControlMessage {
         selected_codec: VideoCodec,
     },
 
-    /// Server -> Client: a new `xdg_toplevel` window appeared.
+    /// Server -> Client: a new `xdg_toplevel` window appeared, or its names changed.
     WindowCreated {
         window_id: WindowId,
         title: String,
         app_id: String,
         width: u32,
         height: u32,
+        /// The state to open the window in. A window the client has already keeps its own.
+        maximized: bool,
+        fullscreen: bool,
     },
     /// Server -> Client: a toplevel's dialog relationship: the window it is a dialog of
     /// (`xdg_toplevel.set_parent`, X11 `WM_TRANSIENT_FOR`), `None` for an ordinary window,
@@ -1568,6 +1571,8 @@ mod tests {
             app_id: "Alacritty".into(),
             width: 1280,
             height: 720,
+            maximized: true,
+            fullscreen: false,
         };
 
         write_control_message(&mut tx, &original).await.unwrap();

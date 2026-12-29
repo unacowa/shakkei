@@ -250,12 +250,16 @@ fn ui_event(msg: ControlMessage) -> Option<ClientUiEvent> {
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
         } => ClientUiEvent::WindowCreated {
             window_id,
             title,
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
         },
         ControlMessage::PopupCreated {
             window_id,

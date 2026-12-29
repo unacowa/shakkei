@@ -49,11 +49,14 @@ impl ClientApp {
                 app_id,
                 width,
                 height,
+                maximized,
+                fullscreen,
             } => {
                 if self.windows.contains_key(&window_id) {
                     self.rename_window(window_id, title, app_id);
                 } else {
-                    self.open_window(window_id, title, app_id, (width, height));
+                    let (size, state) = ((width, height), (maximized, fullscreen));
+                    self.open_window(window_id, title, app_id, size, state);
                 }
             }
             ClientUiEvent::IdleInhibit { window_id, active } => {
@@ -169,6 +172,7 @@ impl ClientApp {
         title: String,
         app_id: String,
         size: (u32, u32),
+        (maximized, fullscreen): (bool, bool),
     ) {
         let wl = &self.wl;
         let surface = wl.compositor_state.create_surface(&wl.qh);
@@ -220,6 +224,13 @@ impl ClientApp {
             self.apply_window_icon(window_id, false);
         }
         if let Some(win) = self.windows.get(&window_id) {
+            // Before the initial commit, so that the window never shows in another state.
+            if maximized {
+                win.window.set_maximized();
+            }
+            if fullscreen {
+                win.window.set_fullscreen(None);
+            }
             win.window.commit();
         }
         self.frame_ready(window_id);
