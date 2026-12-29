@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::h264;
 use crate::smart_tile::encode::track::TileFidelity;
 use crate::smart_tile::encode::{EncodeFrameStats, SmartTileEncoder, SmartTilePacket};
-use crate::smart_tile::format::{H264_HALF_SIZE, H264_MAGIC, TILE_SIZE};
+use crate::smart_tile::format::{h264_picture_size, H264_HALF_SIZE, H264_MAGIC, TILE_SIZE};
 use crate::smart_tile::vram;
 
 /// Windows with fewer pixels than this never need pictures of half the size.
@@ -120,8 +120,10 @@ impl SmartTileEncoder {
         let t_start = Instant::now();
         // Sharp text at the usual quality of 90, coarser when the network is congested.
         let qp = 22 + 90u8.saturating_sub(quality) / 3;
-        let scale = 1 + u32::from(half_size);
-        let size = (self.width.div_ceil(scale), self.height.div_ceil(scale));
+        // Nobody sees the colour of each pixel in something that moves (4:2:0). A picture of half
+        // the size has no finer ones anyway.
+        let half_chroma = !half_size;
+        let size = h264_picture_size(self.width, self.height, half_size);
         let encoder = if half_size {
             &mut self.pictures.half_encoder
         } else {
@@ -133,7 +135,7 @@ impl SmartTileEncoder {
             .is_none_or(|e| e.dimensions() != size || e.is_compact() != compact)
         {
             *encoder = None;
-            *encoder = Some(h264::Encoder::new(size.0, size.1, compact)?);
+            *encoder = Some(h264::Encoder::new(size.0, size.1, compact, half_chroma)?);
         }
         self.pictures.last_half = half_size;
         let t_opened = Instant::now();
@@ -173,7 +175,7 @@ impl SmartTileEncoder {
             .vram_state
             .as_mut()
             .context("no VRAM frame to encode")?
-            .read_cur_yuv444(half_size)
+            .read_cur_yuv(half_size)
             .context("failed to read the VRAM frame as YUV")?;
         let t_read = Instant::now();
         let slot = if half_size {

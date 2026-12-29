@@ -1,4 +1,4 @@
-// Low-latency H.264 4:4:4 (full range, BT.709): x264 to encode, libavcodec to decode.
+// Low-latency H.264 (full range, BT.709): x264 to encode, libavcodec to decode.
 // One picture in, one picture out: no lookahead, no frame threads, no B-frames.
 #include <libavcodec/avcodec.h>
 #include <stdint.h>
@@ -8,6 +8,8 @@
 struct planes {
     const uint8_t *data[3];
     int stride[3];
+    int half_chroma; // 4:2:0 instead of 4:4:4
+    int chroma_step; // bytes from one value of a chroma plane to the next
 };
 
 #ifdef ORIEL_H264_ENCODER
@@ -19,7 +21,8 @@ struct oriel_h264_enc {
     int64_t pts;
 };
 
-struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads, int compact) {
+struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads, int compact,
+                                         int half_chroma) {
     struct oriel_h264_enc *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     x264_param_t *p = &e->param;
@@ -27,7 +30,7 @@ struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads, i
     p->i_log_level = X264_LOG_ERROR;
     p->i_width = width;
     p->i_height = height;
-    p->i_csp = X264_CSP_I444;
+    p->i_csp = half_chroma ? X264_CSP_I420 : X264_CSP_I444;
     p->i_threads = threads;
     p->b_sliced_threads = threads > 1;
     p->i_slice_count = threads;
@@ -51,7 +54,7 @@ struct oriel_h264_enc *oriel_h264_enc_open(int width, int height, int threads, i
     p->b_annexb = 1;
     // The caller keeps the reconstruction as the reference shared with the decoder.
     p->b_full_recon = 1;
-    if (x264_param_apply_profile(p, "high444") < 0) goto fail;
+    if (x264_param_apply_profile(p, half_chroma ? "high" : "high444") < 0) goto fail;
     e->x264 = x264_encoder_open(p);
     if (!e->x264) goto fail;
     return e;
@@ -74,11 +77,15 @@ int oriel_h264_enc_encode(struct oriel_h264_enc *e, const uint8_t *yuv, int stri
     in.i_type = X264_TYPE_AUTO;
     in.i_pts = e->pts++;
     in.i_qpplus1 = qp + 1;
-    in.img.i_csp = X264_CSP_I444;
+    int half_chroma = e->param.i_csp == X264_CSP_I420;
+    in.img.i_csp = e->param.i_csp;
     in.img.i_plane = 3;
+    uint8_t *plane = (uint8_t *)yuv;
     for (int i = 0; i < 3; i++) {
-        in.img.plane[i] = (uint8_t *)yuv + (size_t)stride * e->param.i_height * i;
-        in.img.i_stride[i] = stride;
+        int half = i > 0 && half_chroma;
+        in.img.plane[i] = plane;
+        in.img.i_stride[i] = stride >> half;
+        plane += (size_t)(stride >> half) * (e->param.i_height >> half);
     }
     x264_nal_t *nals;
     int count;
@@ -88,6 +95,15 @@ int oriel_h264_enc_encode(struct oriel_h264_enc *e, const uint8_t *yuv, int stri
     for (int i = 0; i < 3; i++) {
         recon->data[i] = pic.img.plane[i];
         recon->stride[i] = pic.img.i_stride[i];
+    }
+    recon->half_chroma = half_chroma;
+    recon->chroma_step = 1;
+    if (half_chroma) {
+        // x264 keeps the two chroma planes interleaved.
+        if (pic.img.i_csp != X264_CSP_NV12) return -2;
+        recon->data[2] = pic.img.plane[1] + 1;
+        recon->stride[2] = pic.img.i_stride[1];
+        recon->chroma_step = 2;
     }
     return size;
 }
@@ -137,9 +153,11 @@ int oriel_h264_dec_decode(struct oriel_h264_dec *d, const uint8_t *data, int siz
     if (avcodec_receive_frame(d->ctx, d->frame) < 0) return -3;
     AVFrame *f = d->frame;
     if (f->width != width || f->height != height) return -4;
-    if (f->format != AV_PIX_FMT_YUV444P && f->format != AV_PIX_FMT_YUVJ444P) return -5;
+    out->half_chroma = f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P;
+    if (!out->half_chroma && f->format != AV_PIX_FMT_YUV444P && f->format != AV_PIX_FMT_YUVJ444P)
+        return -5;
+    out->chroma_step = 1;
     for (int i = 0; i < 3; i++) {
-        if (f->linesize[i] < width) return -6;
         out->data[i] = f->data[i];
         out->stride[i] = f->linesize[i];
     }

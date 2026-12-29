@@ -32,6 +32,17 @@ pub fn packet_codec(width: u32, height: u32, payload: &[u8]) -> &'static str {
 /// change the translucent edge of a window, and the lossless refresh repairs what else might.
 pub(super) const H264_HALF_SIZE: u32 = 1 << 31;
 
+/// Columns and rows of the H.264 picture of a window. One of the full size is 4:2:0, which needs
+/// both to be even.
+pub(super) fn h264_picture_size(width: u32, height: u32, half_size: bool) -> (u32, u32) {
+    let halves = (width.div_ceil(2), height.div_ceil(2));
+    if half_size {
+        halves
+    } else {
+        (halves.0 * 2, halves.1 * 2)
+    }
+}
+
 pub(super) const FLAG_KEYFRAME: u8 = 1 << 0;
 
 /// Frame carries a dominant scroll motion vector `(mv_dx, mv_dy)` (`i16`, `i16`) after copy rects,

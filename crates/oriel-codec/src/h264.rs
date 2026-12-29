@@ -1,4 +1,4 @@
-//! H.264 4:4:4 pictures inside `SmartTile` packets, for changes too large for tiles.
+//! H.264 pictures inside `SmartTile` packets, for changes too large for tiles.
 
 #![warn(
     unsafe_op_in_unsafe_fn,
@@ -23,12 +23,16 @@ use anyhow::{bail, Context, Result};
 struct RawPlanes {
     data: [*const u8; 3],
     stride: [c_int; 3],
+    half_chroma: c_int,
+    chroma_step: c_int,
 }
 
 impl RawPlanes {
     const EMPTY: Self = Self {
         data: [std::ptr::null(); 3],
         stride: [0; 3],
+        half_chroma: 0,
+        chroma_step: 0,
     };
 }
 
@@ -39,38 +43,94 @@ pub(crate) struct Picture<'a> {
     stride: [usize; 3],
     width: usize,
     height: usize,
+    /// Four pixels share a colour (4:2:0).
+    half_chroma: bool,
+    /// From one value of a chroma plane to the next.
+    chroma_step: usize,
 }
 
 impl Picture<'_> {
     /// # Safety
-    /// Each plane must hold `height` rows of `width` bytes, `stride` apart, for the lifetime.
+    /// Each plane must hold `height` rows of `width` values, `stride` apart, for the lifetime, or
+    /// half as many of half as many for `half_chroma`. Those of chroma are `chroma_step` apart.
     unsafe fn from_raw(raw: &RawPlanes, width: usize, height: usize) -> Result<Self> {
         // Negative strides, of pictures stored upside down, become 0 and are refused.
         let stride = raw.stride.map(|s| usize::try_from(s).unwrap_or(0));
-        if raw.data.iter().any(|p| p.is_null()) || stride.iter().any(|&s| s < width) {
+        let half_chroma = raw.half_chroma != 0;
+        let chroma_step = usize::try_from(raw.chroma_step).unwrap_or(0).max(1);
+        // Rows, and bytes from the first value of a row to the end of the last.
+        let size = |i: usize| match i {
+            0 => (height, width),
+            _ if half_chroma => (
+                height.div_ceil(2),
+                (width.div_ceil(2) - 1) * chroma_step + 1,
+            ),
+            _ => (height, (width - 1) * chroma_step + 1),
+        };
+        if (0..3).any(|i| raw.data[i].is_null() || size(i).0 == 0 || stride[i] < size(i).1) {
             bail!("H.264 picture has no pixels");
         }
         // SAFETY: guaranteed by the caller.
         let planes = std::array::from_fn(|i| unsafe {
-            std::slice::from_raw_parts(raw.data[i], stride[i] * (height - 1) + width)
+            std::slice::from_raw_parts(raw.data[i], stride[i] * (size(i).0 - 1) + size(i).1)
         });
         Ok(Self {
             planes,
             stride,
             width,
             height,
+            half_chroma,
+            chroma_step,
         })
     }
 
     /// Convert the pixels from `(x, y)` on to fill `out`, a row of opaque BGRA pixels. Client and
     /// server must agree on every bit: the result is the reference for later tiles.
     pub(crate) fn write_bgra_row(&self, x: usize, y: usize, out: &mut [u8]) {
+        if self.half_chroma {
+            for (i, out) in out.chunks_mut(256).enumerate() {
+                self.write_bgra_row_of_half_chroma(x + i * 64, y, out);
+            }
+            return;
+        }
         let px = out.len() / 4;
         let row = |i: usize| {
             let start = y * self.stride[i] + x;
             &self.planes[i][start..start + px]
         };
-        let (luma, cb, cr) = (row(0), row(1), row(2));
+        Self::convert(row(0), row(1), row(2), out);
+    }
+
+    /// At most 64 pixels from an even `x` on.
+    fn write_bgra_row_of_half_chroma(&self, x: usize, y: usize, out: &mut [u8]) {
+        let px = out.len() / 4;
+        let chroma = |i: usize| {
+            let start = y / 2 * self.stride[i] + x / 2 * self.chroma_step;
+            let values = &self.planes[i][start..];
+            let mut twice = [0; 64];
+            let pairs = twice.as_chunks_mut::<2>().0;
+            if self.chroma_step == 1 {
+                for (pair, &v) in pairs.iter_mut().zip(values) {
+                    *pair = [v; 2];
+                }
+            } else {
+                // The last value of a plane has none of the other chroma behind it.
+                let (values, last) = values.as_chunks::<2>();
+                if let (Some(pair), Some(&v)) = (pairs.get_mut(values.len()), last.first()) {
+                    *pair = [v; 2];
+                }
+                for (pair, v) in pairs.iter_mut().zip(values) {
+                    *pair = [v[0]; 2];
+                }
+            }
+            twice
+        };
+        let start = y * self.stride[0] + x;
+        let luma = &self.planes[0][start..start + px];
+        Self::convert(luma, &chroma(1), &chroma(2), out);
+    }
+
+    fn convert(luma: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
         let out = out.as_chunks_mut::<4>().0;
         for (((o, &y), &cb), &cr) in out.iter_mut().zip(luma).zip(cb).zip(cr) {
             let (y, cb, cr) = (y as i32, cb as i32 - 128, cr as i32 - 128);
@@ -269,6 +329,7 @@ mod encoder {
             height: c_int,
             threads: c_int,
             compact: c_int,
+            half_chroma: c_int,
         ) -> *mut RawEncoder;
         fn oriel_h264_enc_close(enc: *mut RawEncoder);
         fn oriel_h264_enc_encode(
@@ -287,6 +348,7 @@ mod encoder {
         height: u32,
         /// Entropy coding with CABAC instead of CAVLC.
         compact: bool,
+        half_chroma: bool,
         recon: RawPlanes,
     }
 
@@ -296,12 +358,25 @@ mod encoder {
 
     impl Encoder {
         /// `compact` pictures are smaller, but take longer on both sides the larger they are.
-        pub(crate) fn new(width: u32, height: u32, compact: bool) -> Result<Self> {
+        /// With `half_chroma`, four pixels share a colour, and both sizes must be even.
+        pub(crate) fn new(
+            width: u32,
+            height: u32,
+            compact: bool,
+            half_chroma: bool,
+        ) -> Result<Self> {
             let int = |n| c_int::try_from(n).context("H.264 picture too large");
             let (columns, rows) = (int(width)?, int(height)?);
             // SAFETY: plain call; the result is checked.
-            let raw =
-                unsafe { oriel_h264_enc_open(columns, rows, threads(), c_int::from(compact)) };
+            let raw = unsafe {
+                oriel_h264_enc_open(
+                    columns,
+                    rows,
+                    threads(),
+                    c_int::from(compact),
+                    c_int::from(half_chroma),
+                )
+            };
             if raw.is_null() {
                 bail!("x264 cannot encode {width}x{height}");
             }
@@ -310,6 +385,7 @@ mod encoder {
                 width,
                 height,
                 compact,
+                half_chroma,
                 recon: RawPlanes::EMPTY,
             })
         }
@@ -322,7 +398,8 @@ mod encoder {
             (self.width, self.height)
         }
 
-        /// Append the picture `yuv` (three planes of `stride * height` bytes) to `out`.
+        /// Append the picture `yuv` to `out`: a plane of `stride * height` bytes, then two more, or
+        /// two of half the stride and height with `half_chroma`.
         pub(crate) fn encode(
             &mut self,
             yuv: &[u8],
@@ -330,7 +407,7 @@ mod encoder {
             qp: u8,
             out: &mut Vec<u8>,
         ) -> Result<()> {
-            if stride < self.width as usize || yuv.len() < stride * self.height as usize * 3 {
+            if stride < self.width as usize || yuv.len() < self.min_len(stride) {
                 bail!("YUV picture is smaller than {}x{}", self.width, self.height);
             }
             let row = c_int::try_from(stride).context("H.264 picture too large")?;
@@ -354,6 +431,15 @@ mod encoder {
             // SAFETY: x264 lays out the picture's NAL units back to back, `len` bytes in all.
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
             Ok(())
+        }
+
+        fn min_len(&self, stride: usize) -> usize {
+            let luma = stride * self.height as usize;
+            if self.half_chroma {
+                luma + luma / 2
+            } else {
+                luma * 3
+            }
         }
 
         /// The last picture as the decoder shows it.
@@ -393,7 +479,7 @@ mod tests {
                 })
                 .collect()
         };
-        let mut encoder = Encoder::new(SIZE as u32, SIZE as u32, false).unwrap();
+        let mut encoder = Encoder::new(SIZE as u32, SIZE as u32, false, false).unwrap();
         let mut size = |n, qp| {
             let mut out = Vec::new();
             encoder.encode(&picture(n), SIZE, qp, &mut out).unwrap();
