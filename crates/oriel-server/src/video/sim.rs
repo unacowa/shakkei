@@ -1,7 +1,8 @@
 //! The decisions of a window's video against a made-up network and client, on a made-up clock:
 //! no QUIC, no tokio, and the same result every time.
 //!
-//! The link is a queue that empties at a given rate, behind a fixed delay with some jitter. The
+//! The link is a queue that empties at a given rate, behind a delay with some jitter. What QUIC
+//! knows of a round trip, it knows once the acknowledgement is back. The
 //! client reads a frame, hands it to its decoder and reads the next one meanwhile, as far ahead
 //! as `Client::reads_ahead` allows; the decoder takes `decode` seconds for each frame. A new
 //! picture of the window is there every 60th of a second, and its size doubles every 16 steps
@@ -36,7 +37,15 @@ fn at(schedule: &Schedule, t: f64) -> f64 {
 struct Net {
     /// Bytes per second.
     rate: Schedule,
-    round_trip: f64,
+    /// Seconds there and back.
+    round_trip: Schedule,
+    /// When the last byte so far reached the client: a shorter path does not reorder them.
+    delivered: f64,
+    /// The round trips of frames, by when their acknowledgements are back.
+    acks: VecDeque<(f64, f64)>,
+    /// The round trip that the latest acknowledgements showed, and the shortest of them all.
+    rtt: f64,
+    shortest: f64,
     /// The most a byte is late, on top of the delay.
     jitter: f64,
     busy_until: f64,
@@ -53,9 +62,19 @@ impl Net {
     fn carry(&mut self, t: f64, bytes: usize) -> (f64, f64) {
         let start = t.max(self.busy_until);
         self.busy_until = start + bytes as f64 / at(&self.rate, start);
-        let first = start + self.round_trip / 2.0 + self.late();
-        let last = self.busy_until + self.round_trip / 2.0 + self.late();
-        (first, last.max(first))
+        let there = at(&self.round_trip, t) / 2.0;
+        let first = (start + there + self.late()).max(self.delivered);
+        let last = (self.busy_until + there + self.late()).max(first);
+        self.delivered = last;
+        // Half of a frame's packets wait behind the other half.
+        let rtt = at(&self.round_trip, t) + (start + self.busy_until) / 2.0 - t + self.late();
+        self.acks.push_back((t + rtt, rtt));
+        (first, last)
+    }
+
+    /// How long the client's answers take.
+    fn back(&self, t: f64) -> f64 {
+        at(&self.round_trip, t) / 2.0
     }
 
     fn queue(&self, t: f64) -> f64 {
@@ -64,13 +83,18 @@ impl Net {
 
     /// As a sender that knows the link's rate would set it (BBR: twice what a round trip holds).
     fn cwnd(&self, t: f64) -> u64 {
-        ((2.0 * at(&self.rate, t) * self.round_trip) as u64).max(45_000)
+        ((2.0 * at(&self.rate, t) * at(&self.round_trip, t)) as u64).max(45_000)
     }
 
-    fn path(&self, t: f64) -> PathStats {
+    fn path(&mut self, t: f64) -> PathStats {
+        while let Some(&(_, rtt)) = self.acks.front().filter(|ack| ack.0 <= t) {
+            self.acks.pop_front();
+            self.rtt = rtt;
+            self.shortest = self.shortest.min(rtt);
+        }
         PathStats {
-            rtt: Duration::from_secs_f64(self.round_trip + self.queue(t)),
-            min_rtt: Duration::from_secs_f64(self.round_trip),
+            rtt: Duration::from_secs_f64(self.rtt),
+            min_rtt: Duration::from_secs_f64(self.shortest),
             sent_packets: 0,
             lost_packets: 0,
             congestion_events: 0,
@@ -169,6 +193,8 @@ struct Sim {
     refinements: u32,
     /// The frames are not lossy: their size does not follow the quality.
     lossless: bool,
+    /// Sound plays all the time.
+    audio: bool,
     /// For each pause, the seconds from the last frame until the exact pixels were decoded.
     refined_after: Vec<f64>,
 }
@@ -211,7 +237,11 @@ impl Sim {
         Self {
             net: Net {
                 rate,
-                round_trip: round_trip_ms / 1e3,
+                round_trip: vec![(0.0, round_trip_ms / 1e3)],
+                delivered: 0.0,
+                acks: VecDeque::new(),
+                rtt: round_trip_ms / 1e3,
+                shortest: round_trip_ms / 1e3,
                 jitter: 0.0,
                 busy_until: 0.0,
                 seed: 1,
@@ -230,6 +260,7 @@ impl Sim {
             scroll: None,
             refinements: 0,
             lossless: false,
+            audio: false,
             refined_after: Vec::new(),
         }
     }
@@ -306,9 +337,10 @@ impl Sim {
                 };
                 continue;
             };
+            let audio_active = self.audio;
             let moment = |t: f64| Moment {
                 now: instant(t),
-                audio_active: false,
+                audio_active,
             };
             let rtt = self.net.path(t).rtt;
             // The full picture of a preview does not wait.
@@ -368,9 +400,8 @@ impl Sim {
             if kind == Kind::Refresh && refinements_left == 0 {
                 self.refined_after.push(answer.decoded - last_sent_at);
             }
-            let back = self.net.round_trip / 2.0;
             events.push((
-                answer.last + back,
+                answer.last + self.net.back(answer.last),
                 Event::Arrived {
                     pts_ns,
                     first: answer.first,
@@ -378,7 +409,10 @@ impl Sim {
                     late: answer.late,
                 },
             ));
-            events.push((answer.decoded + back, Event::Decoded { pts_ns }));
+            events.push((
+                answer.decoded + self.net.back(answer.decoded),
+                Event::Decoded { pts_ns },
+            ));
             // What does not fit the congestion window is written as fast as the link takes it.
             let blocked = bytes.saturating_sub(cwnd as usize) as f64 / at(&self.net.rate, t);
             if kind != Kind::Refresh {
@@ -655,15 +689,16 @@ fn before(sent: &[Sent], until: f64) -> Vec<Sent> {
 #[test]
 fn little_queues_before_the_rate_of_a_slow_link_is_known() {
     // (Mbit/s, round trip in ms, bytes of a frame, lossless, the longest queue allowed in ms)
-    // The first frame is as large as on a fast link: 193 kB take 771 ms at 2 Mbit/s. Nothing
-    // may add to that, and frames that the quality cannot shrink may not pile up.
+    // The first frame is as large as on a fast link: 193 kB take 771 ms at 2 Mbit/s. On a
+    // faster link up to three are written before the first round trip tells of a queue.
+    // Nothing may add to that, and frames that the quality cannot shrink may not pile up.
     for (mbit, round_trip_ms, bytes, lossless, at_most) in [
         (2.0, 100.0, 250e3, false, 775.0),
-        (5.0, 60.0, 250e3, false, 310.0),
-        (20.0, 40.0, 250e3, false, 80.0),
+        (5.0, 60.0, 250e3, false, 430.0),
+        (20.0, 40.0, 250e3, false, 325.0),
         (2.0, 100.0, 3e3, false, 15.0),
-        (20.0, 40.0, 100e3, true, 70.0),
-        (2.0, 100.0, 30e3, true, 240.0),
+        (20.0, 40.0, 100e3, true, 140.0),
+        (2.0, 100.0, 30e3, true, 860.0),
     ] {
         let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], round_trip_ms);
         sim.frame_bytes = bytes;
