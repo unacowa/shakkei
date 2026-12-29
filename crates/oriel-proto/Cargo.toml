@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 fuser.workspace = true
 libc.workspace = true
+perfetto-sdk.workspace = true
 postcard.workspace = true
 quinn.workspace = true
 serde.workspace = true
