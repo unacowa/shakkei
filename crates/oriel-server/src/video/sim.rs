@@ -363,7 +363,7 @@ impl Sim {
             let pts_ns = ns(t);
             let congested = pacer.recently_congested(&moment(t));
             let cwnd = self.net.cwnd(t);
-            let budget = pacer.sending(&moment(t), congested, pts_ns, bytes);
+            let budget = pacer.sending(&moment(t), false, pts_ns, bytes);
             let answer = self.client.receive(self.net.carry(t, bytes));
             if kind == Kind::Refresh && refinements_left == 0 {
                 self.refined_after.push(answer.decoded - last_sent_at);

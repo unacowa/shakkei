@@ -336,18 +336,18 @@ impl Pacer {
         self.quality.apply_max_quality(max_quality);
     }
 
-    /// A frame is about to be written. Returns how large a frame the link carries in a frame's
-    /// time, once that is known.
+    /// A frame is about to be written, `paced` if in pieces with pauses between them. Returns
+    /// how large a frame the link carries in a frame's time, once that is known.
     pub(crate) fn sending(
         &mut self,
         at: &Moment,
-        congested: bool,
+        paced: bool,
         pts_ns: u64,
         bytes: usize,
     ) -> Option<f64> {
-        // The pacing for audio stretches the frame, not the link. A frame that the congestion
-        // window holds back is still sent as fast as the link takes it, as far as QUIC knows.
-        let burst = !(at.audio_active && congested);
+        // Pauses stretch the frame, not the link. A frame that the congestion window holds
+        // back is still sent as fast as the link takes it, as far as QUIC knows.
+        let burst = !paced;
         let at_ns = at.now.saturating_duration_since(self.session_start);
         let at_ns = u64::try_from(at_ns.as_nanos()).unwrap_or(u64::MAX);
         let mut link = self.link_rate();
@@ -440,6 +440,35 @@ mod tests {
         assert!(link.loses_packets());
         // Short round trips count at once when the queue is gone.
         assert_eq!(link.queue_delay(ms(31), ms(30)), ms(1));
+    }
+
+    #[test]
+    fn only_frames_sent_with_pauses_are_left_out_of_the_rate() {
+        const MS: u64 = 1_000_000;
+        let start = Instant::now();
+        let settings = VideoSettings::from(&oriel_proto::config::Config::DEFAULT.performance);
+        let link_rate = Arc::new(Mutex::new(LinkRate::default()));
+        let path = PathStats {
+            rtt: Duration::from_millis(20),
+            min_rtt: Duration::from_millis(20),
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+        };
+        let mut pacer = Pacer::new(1, start, &settings, 90, Arc::clone(&link_rate), &path);
+        // Audio plays. A frame too small to be spread out for it shows the link's rate.
+        let at = Moment {
+            now: start,
+            audio_active: true,
+        };
+        assert!(pacer.sending(&at, false, 1, 60_000).is_none());
+        pacer.link_rate().arrived(1, 1, 10 * MS, 18 * MS, false);
+        let rate = pacer.link_rate().bytes_per_second();
+        assert!(rate.is_some_and(|rate| (7e6..8e6).contains(&rate)));
+        // One sent in pieces every 6 ms does not.
+        assert!(pacer.sending(&at, true, 2, 60_000).is_some());
+        pacer.link_rate().arrived(1, 2, 30 * MS, 54 * MS, false);
+        assert_eq!(pacer.link_rate().bytes_per_second(), rate);
     }
 
     #[test]
