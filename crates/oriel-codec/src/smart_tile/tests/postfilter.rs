@@ -1,0 +1,260 @@
+//! What the decoder does to the picture it shows, not to the reference.
+
+use super::super::*;
+
+#[test]
+fn cross_tile_video_deblock_smooths_64x64_seams_without_touching_ui_or_ref() {
+    let w = 1280u32;
+    let h = 768u32;
+    let make_frame = |phase: u32| -> Vec<u8> {
+        let mut fb = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                if x < 128 {
+                    // Crisp flat UI sidebar with 1px border at x=127 and sharp text bars.
+                    let is_border = x == 127 || (y % 24 == 0) || ((x % 16 == 4) && (y % 24 < 12));
+                    if is_border {
+                        fb[o..o + 4].copy_from_slice(&[235, 235, 235, 255]);
+                    } else {
+                        fb[o..o + 4].copy_from_slice(&[30, 30, 34, 255]);
+                    }
+                } else {
+                    // Moving band-limited natural video waves + soft highlights across
+                    // 64x64 tile boundaries so low-Q scaled DCT creates real tile-seam steps.
+                    let fx = (x as f64 + phase as f64 * 23.0) / 36.0;
+                    let fy = (y as f64 + phase as f64 * 17.0) / 31.0;
+                    let r =
+                        (128.0 + 72.0 * fx.sin() + 34.0 * (fx * 1.9 + fy).cos()).clamp(8.0, 248.0);
+                    let g =
+                        (120.0 + 68.0 * fy.cos() + 32.0 * (fx - fy * 1.7).sin()).clamp(8.0, 248.0);
+                    let b = (115.0 + 64.0 * (fx * 1.3 + fy * 1.5).sin()).clamp(8.0, 248.0);
+                    fb[o] = b as u8;
+                    fb[o + 1] = g as u8;
+                    fb[o + 2] = r as u8;
+                    fb[o + 3] = 255;
+                }
+            }
+        }
+        fb
+    };
+
+    let mut enc = SmartTileEncoder::new();
+    let mut dec = SmartTileDecoder::new();
+
+    // Keyframe
+    let f0 = make_frame(0);
+    let p0 = enc.encode(w, h, &f0, 80);
+    let (d0, _) = dec.decode_with_damage(w, h, &p0.payload).unwrap();
+    assert_eq!(*dec.bgra, enc.ref_bgra);
+    assert_eq!(*d0, f0);
+
+    // 4 consecutive video frames at low quality (Q=28) so video region enters Half/Quarter-Res DCT.
+    let mut last_frame = f0;
+    let mut last_disp = d0;
+    for step in 1..=4u32 {
+        let f = make_frame(step);
+        let pkt = enc.encode(w, h, &f, 28);
+        let (disp, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+        assert_eq!(
+            *dec.bgra, enc.ref_bgra,
+            "decoder reference buffer must remain 100% bit-exact on step {step}"
+        );
+        last_frame = f;
+        last_disp = disp;
+    }
+
+    // 1. UI sidebar (x < 128) must be 100% bit-exact untouched by cross-tile video deblocking.
+    for y in 0..h {
+        for x in 0..128u32 {
+            let o = ((y * w + x) * 4) as usize;
+            assert_eq!(
+                &last_disp[o..o + 4],
+                &last_frame[o..o + 4],
+                "cross-tile video deblocking touched lossless UI pixel ({x}, {y})"
+            );
+        }
+    }
+
+    // 2. Measure 64x64 seam discontinuity error (step error vs ground-truth gradient)
+    // inside the video region (x >= 192) before vs after display-only deblocking.
+    let seam_step_err_mse = |buf: &[u8]| -> f64 {
+        let mut sum = 0.0f64;
+        let mut n = 0u64;
+        for tx in 3..(w / TILE_SIZE) {
+            let bx = tx * TILE_SIZE;
+            for y in 0..h {
+                let o0 = ((y * w + (bx - 1)) * 4) as usize;
+                let o1 = ((y * w + bx) * 4) as usize;
+                for c in 0..3 {
+                    let d_rec = buf[o1 + c] as f64 - buf[o0 + c] as f64;
+                    let d_src = last_frame[o1 + c] as f64 - last_frame[o0 + c] as f64;
+                    let err = d_rec - d_src;
+                    sum += err * err;
+                    n += 1;
+                }
+            }
+        }
+        for ty in 1..(h / TILE_SIZE) {
+            let by = ty * TILE_SIZE;
+            for x in 192..w {
+                let o0 = (((by - 1) * w + x) * 4) as usize;
+                let o1 = ((by * w + x) * 4) as usize;
+                for c in 0..3 {
+                    let d_rec = buf[o1 + c] as f64 - buf[o0 + c] as f64;
+                    let d_src = last_frame[o1 + c] as f64 - last_frame[o0 + c] as f64;
+                    let err = d_rec - d_src;
+                    sum += err * err;
+                    n += 1;
+                }
+            }
+        }
+        sum / n.max(1) as f64
+    };
+
+    let raw_seam_mse = seam_step_err_mse(&dec.bgra);
+    let filt_seam_mse = seam_step_err_mse(&last_disp);
+    assert!(
+        filt_seam_mse < raw_seam_mse * 0.90,
+        "expected cross-tile deblocking to reduce 64x64 seam step error by >= 10% (raw={raw_seam_mse:.2}, filtered={filt_seam_mse:.2})"
+    );
+
+    // 3. After idle lossless refresh completes, decode_with_damage must return zero-copy exact ref.
+    let mut final_disp = last_disp;
+    while let Some(rp) =
+        enc.encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+    {
+        let (d, _) = dec.decode_with_damage(w, h, &rp.payload).unwrap();
+        assert_eq!(*dec.bgra, enc.ref_bgra);
+        final_disp = d;
+    }
+    assert!(
+        Arc::ptr_eq(&final_disp, &dec.bgra),
+        "after lossless convergence, display_bgra must be zero-copy Arc::clone(&dec.bgra)"
+    );
+    assert_eq!(*final_disp, last_frame);
+}
+
+#[test]
+fn cdef_lut_and_multiband_match_reference() {
+    for strength in 1..=24 {
+        let lut = build_cdef_lut(strength, 5);
+        for diff in -255..=255i32 {
+            assert_eq!(
+                lut[(diff + 255) as usize] as i32,
+                cdef_constrain(diff, strength, 5),
+                "CDEF LUT mismatch for strength={strength} diff={diff}"
+            );
+        }
+    }
+    // Non-multiple-of-64 grid large enough to trigger multi-threaded band splitting (>= 48 tiles, >= 4 rows).
+    let w = 540usize;
+    let h = 390usize;
+    let cols = w.div_ceil(TILE_SIZE as usize);
+    let rows = h.div_ceil(TILE_SIZE as usize);
+    assert!(cols * rows >= 48 && rows >= 4);
+    let mut frame_mt = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            frame_mt[off] = ((x * 13 + y * 7) % 256) as u8;
+            frame_mt[off + 1] = (((x * 5) ^ (y * 11)) % 256) as u8;
+            frame_mt[off + 2] = ((x * 3 + y * 17) % 256) as u8;
+            frame_mt[off + 3] = 255;
+        }
+    }
+    let mut frame_st = frame_mt.clone();
+    let scales: Vec<u8> = (0..cols * rows)
+        .map(|i| match i % 5 {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        })
+        .collect();
+    let base_pri = (((70i32 - 50i32) * 12) / 50).clamp(2, 12);
+    apply_cdef_band(&mut frame_st, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
+    apply_cdef_video_tiles(&mut frame_mt, w, h, cols, rows, &scales, 50);
+    assert_eq!(frame_mt, frame_st, "multi-band CDEF must match single-band");
+}
+
+#[test]
+fn smooth_scaled_chroma_removes_4x4_staircase_and_keeps_grayscale_exact() {
+    let w = 128usize;
+    let h = 128usize;
+    let cols = 2usize;
+    let rows = 2usize;
+    let scales = [2u8; 4];
+
+    // 1. Grayscale must be untouched bit-for-bit.
+    let mut gray_ref = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((x * 2 + y) & 0xFF) as u8;
+            let i = (y * w + x) * 4;
+            gray_ref[i] = v;
+            gray_ref[i + 1] = v;
+            gray_ref[i + 2] = v;
+            gray_ref[i + 3] = 255;
+        }
+    }
+    let mut gray_disp = gray_ref.clone();
+    smooth_scaled_chroma_video_tiles(&mut gray_disp, &gray_ref, w, h, cols, rows, &scales);
+    assert_eq!(gray_disp, gray_ref, "grayscale must remain bit-exact");
+
+    // 2. 4x4 block-quantized red/green gradient should smooth across x%4==3->0 boundaries
+    //    while leaving ref_bgra untouched.
+    let mut color_ref = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let bx = (x / 4) as i32;
+            let by = (y / 4) as i32;
+            let r = (128 + (bx - 16) * 4).clamp(20, 235) as u8;
+            let g = (128 - (by - 16) * 4).clamp(20, 235) as u8;
+            let b = 120u8;
+            let i = (y * w + x) * 4;
+            color_ref[i] = b;
+            color_ref[i + 1] = g;
+            color_ref[i + 2] = r;
+            color_ref[i + 3] = 255;
+        }
+    }
+    let color_orig = color_ref.clone();
+    let mut color_disp = color_ref.clone();
+    smooth_scaled_chroma_video_tiles(&mut color_disp, &color_ref, w, h, cols, rows, &scales);
+    assert_eq!(color_ref, color_orig, "reference buffer must never mutate");
+
+    let boundary_ratio = |buf: &[u8]| -> (f64, f64) {
+        let (mut c_sum, mut c_n, mut i_sum, mut i_n) = (0u64, 0u64, 0u64, 0u64);
+        for y in 8..(h - 8) {
+            for x in 8..(w - 9) {
+                let o = (y * w + x) * 4;
+                let d = ((buf[o + 2] as i32 - buf[o + 1] as i32)
+                    - (buf[o + 6] as i32 - buf[o + 5] as i32))
+                    .unsigned_abs() as u64;
+                if x % 4 == 3 {
+                    c_sum += d;
+                    c_n += 1;
+                } else {
+                    i_sum += d;
+                    i_n += 1;
+                }
+            }
+        }
+        (c_sum as f64 / c_n as f64, i_sum as f64 / i_n as f64)
+    };
+    let (b_before, i_before) = boundary_ratio(&color_orig);
+    let (b_after, i_after) = boundary_ratio(&color_disp);
+    assert_eq!(i_before, 0.0);
+    assert!(
+        b_before > 3.5,
+        "expected sharp 4x4 step before, got {b_before}"
+    );
+    assert!(
+        b_after < b_before * 0.45,
+        "expected smoothed 4x4 step after: before={b_before:.2} after={b_after:.2}"
+    );
+    assert!(
+        i_after > 0.5,
+        "expected smooth interpolation inside 4x4 block: {i_after:.2}"
+    );
+}

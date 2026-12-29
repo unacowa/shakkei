@@ -1,0 +1,404 @@
+//! Large changes sent as H.264 pictures.
+
+use super::super::*;
+
+#[test]
+fn vram_h264_pictures_stay_in_lockstep_and_converge_losslessly() {
+    check_h264_lockstep(false, false, false);
+}
+
+/// The same with pictures encoded in the background, sometimes while the next frame already is.
+#[test]
+fn vram_h264_pictures_in_the_background_stay_in_lockstep() {
+    check_h264_lockstep(true, false, false);
+}
+
+/// The same on a network that gets slower and faster every other frame.
+#[test]
+fn vram_h264_pictures_stay_in_lockstep_while_the_network_changes() {
+    check_h264_lockstep(false, true, false);
+    check_h264_lockstep(true, true, false);
+}
+
+/// The same with both sides giving back what they can after every step.
+#[test]
+fn vram_h264_pictures_stay_in_lockstep_after_releasing_buffers() {
+    check_h264_lockstep(false, false, true);
+    check_h264_lockstep(true, false, true);
+}
+
+fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping H.264 test: no wgpu adapter available");
+        return;
+    };
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    enc.set_h264(true);
+    enc.set_half_size(Some(250.0), Some(Duration::from_millis(200)));
+    enc.set_background_pictures(background);
+    // A packet whose picture was still being encoded when the next frame came, and its size.
+    let mut late: Option<(PendingPicture, u32, u32)> = None;
+    let mut in_background = 0;
+    let mut dec = SmartTileDecoder::new();
+    let (mut pictures, mut tile_packets, mut moves) = (0, 0, 0);
+    // What to do after a step: width, height, page, scroll offset and cursor position.
+    enum Then {
+        Nothing,
+        Check,
+        Settle,
+    }
+    use Then::*;
+    let steps = [
+        // Partial tiles and a YUV stride wider than the window at the edges.
+        (1910u32, 1070u32, 0u32, 0u32, 0u32, Check),
+        (1910, 1070, 1, 0, 0, Check),
+        (1910, 1070, 1, 0, 1, Check),
+        // Pictures in a row, with the reference left behind.
+        (1910, 1070, 2, 0, 0, Nothing),
+        (1910, 1070, 3, 0, 0, Nothing),
+        (1910, 1070, 3, 0, 2, Check),
+        (1910, 1070, 4, 0, 0, Nothing),
+        // A scroll and a small change straight after a picture.
+        (1910, 1070, 4, 100, 0, Check),
+        (1910, 1070, 5, 0, 0, Settle),
+        (1910, 1070, 6, 0, 0, Nothing),
+        // A resize keeps the overlap of both sizes.
+        (1281, 963, 6, 0, 0, Check),
+        (1281, 963, 7, 0, 0, Settle),
+        (1281, 963, 8, 0, 0, Nothing),
+        (1281, 963, 8, 0, 3, Settle),
+        // Fast scrolls after pictures that the reference lacks, and a jump that shares nothing.
+        (1910, 1070, 9, 0, 0, Check),
+        (1910, 1070, 10, 0, 0, Nothing),
+        (1910, 1070, 11, 0, 0, Nothing),
+        (1910, 1070, 11, 300, 0, Check),
+        (1910, 1070, 11, 800, 0, Check),
+        (1910, 1070, 12, 0, 0, Check),
+        (1910, 1070, 12, 450, 0, Settle),
+        // From here on, scrolls that stay fast go into pictures of half the size, but not a
+        // jump after a pause or the first moves.
+        (1910, 1070, 12, 900, 0, Check),
+        (1910, 1070, 12, 1350, 0, Nothing),
+        (1910, 1070, 12, 1750, 0, Nothing),
+        (1910, 1070, 12, 2150, 0, Check),
+        (1910, 1070, 12, 2550, 0, Check),
+        (1910, 1070, 12, 2950, 0, Nothing),
+        // One short step in between changes nothing.
+        (1910, 1070, 12, 3000, 0, Check),
+        (1910, 1070, 12, 3400, 0, Nothing),
+        (1910, 1070, 12, 3440, 0, Nothing),
+        (1910, 1070, 12, 3460, 0, Nothing),
+        // Slower, after a picture that the reference lacks.
+        (1910, 1070, 12, 3470, 0, Check),
+        (1910, 1070, 12, 3475, 0, Settle),
+        // Odd sizes, and slower after a picture that the reference has.
+        (1281, 963, 12, 3475, 0, Check),
+        (1281, 963, 12, 3075, 0, Check),
+        (1281, 963, 12, 2675, 0, Check),
+        (1281, 963, 12, 2275, 0, Check),
+        (1281, 963, 12, 1875, 0, Check),
+        (1281, 963, 12, 1475, 0, Nothing),
+        (1281, 963, 12, 1465, 0, Nothing),
+        (1281, 963, 12, 1455, 0, Check),
+        (1281, 963, 12, 1445, 4, Settle),
+        // Another page after a pause is previewed in half the size, one right after it not.
+        (1281, 963, 13, 0, 0, Check),
+        (1281, 963, 14, 0, 0, Settle),
+        (1281, 963, 15, 0, 0, Nothing),
+        (1281, 963, 15, 10, 0, Settle),
+        (1281, 963, 16, 0, 0, Settle),
+    ];
+    const HALF_SIZE_FROM: usize = 21;
+    let mut half_size = Vec::new();
+    let mut previews = Vec::new();
+    for (i, (w, h, page, offset, cursor, then)) in steps.into_iter().enumerate() {
+        // Text of varied colors, a gradient strip, and a margin that never changes.
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let wy = y + offset;
+                let cell = ((wy / 20).wrapping_mul(7919)
+                    ^ (x / 10).wrapping_mul(104_729)
+                    ^ page.wrapping_mul(31_337))
+                .wrapping_mul(2_654_435_761)
+                    >> 12;
+                let ink = (3..17).contains(&(wy % 20))
+                    && (cell >> ((x % 10 / 2) + (wy % 20 / 4))) & 1 == 1;
+                let at_cursor = cursor > 0 && x / 8 == 20 + cursor && y / 20 == 10;
+                src.extend_from_slice(&if at_cursor {
+                    [0, 0, 0, 255]
+                } else if x >= w - 2 && page > 2 && !background {
+                    // The translucent edge of a window.
+                    [(wy / 9 + page) as u8, 40, 60, 128]
+                } else if x < 130 {
+                    [240, 240, 235, 255]
+                } else if x > w - 200 {
+                    [(wy / 4) as u8, (x / 2) as u8, (page * 40) as u8, 255]
+                } else if ink {
+                    [(cell >> 9) as u8, 30, (cell >> 14) as u8, 255]
+                } else {
+                    [250, 250, 250, 255]
+                });
+            }
+        }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_h264_tex"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        engine.queue().write_texture(
+            tex.as_image_copy(),
+            &src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        let frame = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture: tex,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+            hold: None,
+        };
+        enc.set_slow_network(network_changes && i % 4 >= 2);
+        let fast = i >= HALF_SIZE_FROM;
+        enc.advance_test_clock(Duration::from_millis(if fast { 16 } else { 50 }));
+        if i == HALF_SIZE_FROM {
+            enc.half_size_min_pixels = 0;
+        }
+        let mut pkt = enc.encode_gpu_texture(&frame, 90).unwrap();
+        if enc.in_fast_scroll {
+            half_size.push(i);
+        }
+        if enc.detail_pending() {
+            previews.push(i);
+            assert!(late.is_none());
+            dec.decode(w, h, &pkt.payload).unwrap();
+            pkt = enc.encode_detail(&frame, 90).unwrap();
+            assert!(!enc.detail_pending());
+        }
+        if let Some((picture, w, h)) = late.take() {
+            let payload = picture.0.blocking_recv().unwrap().0;
+            dec.decode(w, h, &payload).unwrap();
+        }
+        if let Some(picture) = enc.take_pending_picture() {
+            assert!(background && pkt.payload.is_empty());
+            in_background += 1;
+            if matches!(then, Nothing) {
+                late = Some((picture, w, h));
+                pictures += 1;
+                continue;
+            }
+            pkt.payload = picture.0.blocking_recv().unwrap().0;
+        }
+        let is_picture = pkt.payload.starts_with(&H264_MAGIC.to_le_bytes());
+        if is_picture {
+            pictures += 1;
+        } else {
+            tile_packets += 1;
+        }
+        moves += i32::from(pkt.had_copy_rect);
+        let shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+        if is_picture {
+            let squares = shown.iter().zip(&src).map(|(a, b)| {
+                let d = a.abs_diff(*b) as u64;
+                d * d
+            });
+            let mse = squares.sum::<u64>() as f64 / src.len() as f64;
+            let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
+            eprintln!("step {i}: {} bytes, {psnr:.1} dB", pkt.payload.len());
+            let expected = if enc.in_fast_scroll { 12.0 } else { 34.0 };
+            assert!(psnr > expected, "picture of step {i} is off: {psnr:.1} dB");
+        }
+        if releases {
+            enc.release_change_buffers();
+            dec.release_spare_frames();
+        }
+        if matches!(then, Nothing) {
+            continue;
+        }
+        enc.flush_h264_reference();
+        let reference = enc.vram_state.as_ref().unwrap().download_ref_bgra();
+        assert!(reference.unwrap() == shown, "client drifted after step {i}");
+        if matches!(then, Settle) {
+            enc.advance_test_clock(Duration::from_millis(400));
+            let mut settled = shown;
+            while let Some(pkt) = enc.encode_lossless_refresh(64, 1 << 20) {
+                settled = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+            }
+            assert!(settled == src, "step {i} did not become lossless");
+        }
+    }
+    eprintln!("{pictures} pictures, {tile_packets} tile packets");
+    assert!(pictures >= 7, "only {pictures} pictures");
+    assert!(
+        in_background >= if background { 9 } else { 0 },
+        "only {in_background} pictures in the background"
+    );
+    assert_eq!(half_size, [25, 26, 27, 28, 29, 30, 37, 38, 39, 40]);
+    assert_eq!(previews, [42, 44, 46]);
+    assert_eq!(moves, 15, "fast scrolls missed");
+    assert!(tile_packets >= 5, "only {tile_packets} tile packets");
+}
+
+/// The server fails to bring its reference up to date with a picture: whatever comes next, a
+/// change, a refinement or a resize, the client must end up with the right pixels.
+#[test]
+fn a_lost_reference_starts_the_window_over() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping lost reference test: no wgpu adapter available");
+        return;
+    };
+    let make_frame = |w: u32, h: u32, page: u32, cursor: u32| -> (Vec<u8>, _) {
+        let src: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let cell = (y / 20 + page * 77).wrapping_mul(7919) ^ (x / 10 * 104_729);
+                let ink = y % 20 > 3 && (cell >> (x % 10 / 2 + y % 20 / 4)) & 1 == 1;
+                let at_cursor = x / 8 == 30 + cursor && y / 20 == 20;
+                let grey = if ink != at_cursor { 30 } else { 250 };
+                [grey, grey, grey, 255]
+            })
+            .collect();
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_lost_reference_tex"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        engine.queue().write_texture(
+            texture.as_image_copy(),
+            &src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        let frame = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+            hold: None,
+        };
+        (src, frame)
+    };
+    let (w, h) = (1280u32, 960u32);
+    let small_change = Some((w, h, 1u32, 1u32));
+    let large_change = Some((w, h, 2, 0));
+    let resize = Some((w - 100, h - 60, 1, 0));
+    for (what, next) in [
+        ("a small change", small_change),
+        ("a large change", large_change),
+        ("a resize", resize),
+        ("nothing", None),
+    ] {
+        for fail_upload in [false, true] {
+            let mut enc = SmartTileEncoder::new();
+            enc.enable_test_clock();
+            enc.set_h264(true);
+            enc.set_half_size(None, None);
+            let mut dec = SmartTileDecoder::new();
+            let (_, frame) = make_frame(w, h, 0, 0);
+            let first = enc.encode_gpu_texture(&frame, 80).unwrap();
+            dec.decode(w, h, &first.payload).unwrap();
+            enc.advance_test_clock(Duration::from_millis(500));
+            let (mut src, frame) = make_frame(w, h, 1, 0);
+            let picture = enc.encode_gpu_texture(&frame, 80).unwrap();
+            assert!(picture.payload.starts_with(&H264_MAGIC.to_le_bytes()));
+            dec.decode(w, h, &picture.payload).unwrap();
+            if fail_upload {
+                enc.vram_state.as_mut().unwrap().fail_upload = true;
+            } else {
+                // It has no reconstruction yet.
+                enc.h264 = Some(h264::Encoder::new(w, h, false).unwrap());
+            }
+            enc.advance_test_clock(Duration::from_millis(16));
+            let what = format!("{what} after a lost reference ({fail_upload})");
+            // What the client shows is what the server predicts the next tiles from.
+            let in_step = |enc: &SmartTileEncoder, shown: &[u8]| {
+                let vram_state = enc.vram_state.as_ref();
+                let reference = vram_state.map(|v| v.download_ref_bgra().unwrap());
+                let reference = reference.as_ref().unwrap_or(&enc.ref_bgra);
+                assert!(shown == reference, "the client drifted: {what}");
+            };
+            let mut size = (w, h);
+            if let Some((w, h, page, cursor)) = next {
+                let frame;
+                (src, frame) = make_frame(w, h, page, cursor);
+                size = (w, h);
+                let packet = enc.encode_gpu_texture(&frame, 80).unwrap();
+                dec.decode(w, h, &packet.payload).unwrap();
+                enc.flush_h264_reference();
+                if !enc.picture_lost {
+                    in_step(&enc, &dec.bgra);
+                }
+            }
+            enc.advance_test_clock(Duration::from_millis(500));
+            while let Some(packet) = enc.encode_lossless_refresh(64, 1 << 20) {
+                dec.decode(size.0, size.1, &packet.payload).unwrap();
+                in_step(&enc, &dec.bgra);
+            }
+            assert!(*dec.bgra == src, "{what} left wrong pixels");
+            assert!(enc.h264_enabled, "{what} gave up on pictures");
+        }
+    }
+}
+
+/// A packet holds one picture at most, however often a broken server repeats it.
+#[test]
+fn a_picture_inside_a_picture_is_refused() {
+    const SIZE: u32 = 64;
+    let mut dec = SmartTileDecoder::new();
+    let page = vec![255u8; (SIZE * SIZE * 4) as usize];
+    let keyframe = SmartTileEncoder::new().encode(SIZE, SIZE, &page, 80);
+    dec.decode(SIZE, SIZE, &keyframe.payload).unwrap();
+
+    let mut data = Vec::new();
+    let grey = vec![128u8; (SIZE * SIZE * 3) as usize];
+    h264::Encoder::new(SIZE, SIZE, false)
+        .unwrap()
+        .encode(&grey, SIZE as usize, 30, &mut data)
+        .unwrap();
+    let mut picture = H264_MAGIC.to_le_bytes().to_vec();
+    picture.push(1);
+    picture.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    picture.extend_from_slice(&data);
+    dec.decode(SIZE, SIZE, &picture).unwrap();
+    assert!(dec.decode(SIZE, SIZE, &picture.repeat(20_000)).is_err());
+}
