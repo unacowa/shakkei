@@ -90,7 +90,6 @@ impl VideoSender {
             max_quality,
             link_rate,
             &path_stats(&conn.stats().path),
-            Instant::now(),
         );
         Self {
             window_id,

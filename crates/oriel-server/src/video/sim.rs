@@ -249,7 +249,6 @@ impl Sim {
             MAX_QUALITY,
             Arc::clone(&link_rate),
             &self.net.path(0.0),
-            epoch,
         );
         let mut events: Vec<(f64, Event)> = Vec::new();
         let mut sent = Vec::new();

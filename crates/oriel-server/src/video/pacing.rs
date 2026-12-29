@@ -167,7 +167,6 @@ pub(crate) struct Pacer {
     prev_lost_packets: u64,
     prev_congestion_events: u64,
     net_min_rtt: Duration,
-    min_rtt_sample_at: Instant,
     link: LinkHistory,
 }
 
@@ -179,7 +178,6 @@ impl Pacer {
         max_quality: u8,
         link_rate: Arc<Mutex<LinkRate>>,
         path: &PathStats,
-        now: Instant,
     ) -> Self {
         Self {
             window_id,
@@ -193,7 +191,6 @@ impl Pacer {
             prev_lost_packets: path.lost_packets,
             prev_congestion_events: path.congestion_events,
             net_min_rtt: path.shortest_rtt(),
-            min_rtt_sample_at: now,
             link: LinkHistory::default(),
         }
     }
@@ -361,17 +358,7 @@ impl Pacer {
     /// A frame was written: learn from how that went, and adapt the quality of the next ones.
     pub(crate) fn sent(&mut self, at: &Moment, path: &PathStats, frame: SentFrame) -> SentReport {
         let now = at.now;
-        let sample_rtt = if path.min_rtt.is_zero() {
-            path.rtt
-        } else {
-            path.min_rtt
-        };
-        if sample_rtt < self.net_min_rtt
-            || now.saturating_duration_since(self.min_rtt_sample_at) >= Duration::from_secs(30)
-        {
-            self.net_min_rtt = path.shortest_rtt();
-            self.min_rtt_sample_at = now;
-        }
+        self.net_min_rtt = self.net_min_rtt.min(path.shortest_rtt());
         self.link
             .record(now, path.rtt, path.sent_packets, path.lost_packets);
         let net_queue_delay = self.link.queue_delay(path.rtt, self.net_min_rtt);
