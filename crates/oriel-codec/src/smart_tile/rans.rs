@@ -357,6 +357,16 @@ fn read_freq_table(payload: &[u8], pos: &mut usize) -> Result<[u16; 256]> {
     Ok(freqs)
 }
 
+/// The decoder reads the words in the opposite order.
+fn append_reversed(words: &[u16], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + words.len() * 2, 0);
+    let bytes = out[start..].as_chunks_mut::<2>().0;
+    for (o, w) in bytes.iter_mut().zip(words.iter().rev()) {
+        *o = w.to_le_bytes();
+    }
+}
+
 fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> Vec<u8> {
     let n = stage_input.len();
     assert!(raw_len < (RANS_MAGIC_BIT as usize));
@@ -426,9 +436,7 @@ fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32)
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    append_reversed(&words_rev, &mut out);
     out
 }
 
@@ -628,9 +636,7 @@ fn encode_rans_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> V
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    append_reversed(&words_rev, &mut out);
     out
 }
 
