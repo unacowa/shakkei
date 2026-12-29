@@ -43,9 +43,8 @@ struct Net {
     delivered: f64,
     /// The round trips of frames, by when their acknowledgements are back.
     acks: VecDeque<(f64, f64)>,
-    /// The round trip that the latest acknowledgements showed, and the shortest of them all.
+    /// The round trip that the latest acknowledgements showed.
     rtt: f64,
-    shortest: f64,
     /// The most a byte is late, on top of the delay.
     jitter: f64,
     busy_until: f64,
@@ -90,11 +89,9 @@ impl Net {
         while let Some(&(_, rtt)) = self.acks.front().filter(|ack| ack.0 <= t) {
             self.acks.pop_front();
             self.rtt = rtt;
-            self.shortest = self.shortest.min(rtt);
         }
         PathStats {
             rtt: Duration::from_secs_f64(self.rtt),
-            min_rtt: Duration::from_secs_f64(self.shortest),
             sent_packets: 0,
             lost_packets: 0,
             congestion_events: 0,
@@ -241,7 +238,6 @@ impl Sim {
                 delivered: 0.0,
                 acks: VecDeque::new(),
                 rtt: round_trip_ms / 1e3,
-                shortest: round_trip_ms / 1e3,
                 jitter: 0.0,
                 busy_until: 0.0,
                 seed: 1,
@@ -707,5 +703,48 @@ fn little_queues_before_the_rate_of_a_slow_link_is_known() {
         show("start", &sent, 6.0);
         assert!(longest_queue_ms(&before(&sent, 2.0)) < at_most);
         assert!(longest_queue_ms(&since(&sent, 2.0)) < at_most.min(140.0));
+    }
+}
+
+#[test]
+fn a_path_that_gets_longer_is_used_in_full() {
+    // From Wi-Fi to a phone's network under a VPN: the connection stays, its delay does not.
+    for (mbit, audio) in [(1000.0, false), (20.0, false), (1000.0, true), (20.0, true)] {
+        for (from_ms, to_ms) in [(2.0, 60.0), (60.0, 2.0)] {
+            let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], from_ms);
+            sim.net.round_trip = vec![(0.0, from_ms / 1e3), (4.0, to_ms / 1e3)];
+            sim.audio = audio;
+            let sent = sim.run(30.0);
+            show("path changes", &sent, 30.0);
+            let late = since(&sent, 16.0);
+            assert!(per_second(&late, 14.0) > 58.0);
+            assert!(longest_queue_ms(&late) < 50.0);
+        }
+    }
+}
+
+#[test]
+fn a_queue_of_its_own_frames_is_not_taken_for_a_longer_path() {
+    // Two minutes without a rest, on links that the frames fill.
+    for (mbit, round_trip_ms, jitter, at_most) in [
+        (2.0, 20.0, 0.0, 160.0),
+        (2.0, 60.0, 0.004, 180.0),
+        (5.0, 20.0, 0.0, 80.0),
+        (5.0, 60.0, 0.004, 105.0),
+        (20.0, 20.0, 0.004, 50.0),
+        (20.0, 60.0, 0.0, 55.0),
+    ] {
+        let mut sim = Sim::new(vec![(0.0, mbit * MBIT)], round_trip_ms);
+        sim.net.jitter = jitter;
+        let sent = sim.run(120.0);
+        let early = before(&since(&sent, 5.0), 35.0);
+        let late = since(&sent, 90.0);
+        println!(
+            "{mbit} Mbit/s, {round_trip_ms} ms: {:.0} ms, then {:.0} ms",
+            slowest_shown_ms(&early),
+            slowest_shown_ms(&late)
+        );
+        assert!(slowest_shown_ms(&late) < slowest_shown_ms(&early) + 15.0);
+        assert!(slowest_shown_ms(&late) < at_most);
     }
 }

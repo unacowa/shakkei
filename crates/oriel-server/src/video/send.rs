@@ -49,7 +49,6 @@ impl OutgoingFrame {
 fn path_stats(path: &quinn::PathStats) -> PathStats {
     PathStats {
         rtt: path.rtt,
-        min_rtt: path.min_rtt,
         sent_packets: path.sent_packets,
         lost_packets: path.lost_packets,
         congestion_events: path.congestion_events,

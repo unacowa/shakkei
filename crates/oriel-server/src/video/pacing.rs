@@ -105,22 +105,62 @@ pub(crate) fn frames_per_round_trip(
 /// What QUIC says of the path to the client.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PathStats {
+    /// The latest, smoothed.
     pub(crate) rtt: Duration,
-    /// Zero while unknown.
-    pub(crate) min_rtt: Duration,
     pub(crate) sent_packets: u64,
     pub(crate) lost_packets: u64,
     pub(crate) congestion_events: u64,
 }
 
-impl PathStats {
-    fn shortest_rtt(&self) -> Duration {
-        let rtt = if self.min_rtt.is_zero() {
-            self.rtt
-        } else {
-            self.min_rtt
-        };
+/// The path's own delay, as the shortest of the round trips of the last `WINDOW` (as in BBR).
+/// The shortest one QUIC has ever seen stays when the path changes under the connection: from
+/// Wi-Fi to a phone's network, or to a relay of the VPN.
+struct ShortestRtt {
+    rtt: Duration,
+    seen: Option<Instant>,
+    /// Since when frames go one at a time, and the shortest round trip since: see `probing`.
+    probe: Option<(Instant, Duration)>,
+}
+
+impl ShortestRtt {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const PROBE: Duration = Duration::from_millis(200);
+
+    fn new(rtt: Duration) -> Self {
+        Self {
+            rtt: Self::bounded(rtt),
+            seen: None,
+            probe: None,
+        }
+    }
+
+    fn bounded(rtt: Duration) -> Duration {
         rtt.clamp(Duration::from_micros(100), Duration::from_millis(120))
+    }
+
+    /// Whether frames must go one at a time. No round trip was as short as the shortest for
+    /// `WINDOW`: either the path got longer, or the frames wait in a queue of their own. Only
+    /// without that queue does a round trip show which (BBR's ProbeRTT).
+    fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// A frame was written, with nothing else underway if `alone`.
+    fn record(&mut self, now: Instant, rtt: Duration, alone: bool) {
+        let rtt = Self::bounded(rtt);
+        let fresh = self
+            .seen
+            .is_some_and(|seen| now.saturating_duration_since(seen) <= Self::WINDOW);
+        if rtt <= self.rtt || (!fresh && alone) {
+            // After a rest there is no queue to drain.
+            (self.rtt, self.seen, self.probe) = (rtt, Some(now), None);
+        } else if !fresh {
+            let (since, shortest) = self.probe.get_or_insert((now, rtt));
+            *shortest = rtt.min(*shortest);
+            if now.saturating_duration_since(*since) >= Self::PROBE.max(*shortest) {
+                (self.rtt, self.seen, self.probe) = (*shortest, Some(now), None);
+            }
+        }
     }
 }
 
@@ -169,7 +209,7 @@ pub(crate) struct Pacer {
     last_congestion: Option<Instant>,
     prev_lost_packets: u64,
     prev_congestion_events: u64,
-    net_min_rtt: Duration,
+    shortest_rtt: ShortestRtt,
     link: LinkHistory,
 }
 
@@ -193,7 +233,7 @@ impl Pacer {
             last_congestion: None,
             prev_lost_packets: path.lost_packets,
             prev_congestion_events: path.congestion_events,
-            net_min_rtt: path.shortest_rtt(),
+            shortest_rtt: ShortestRtt::new(path.rtt),
             link: LinkHistory::default(),
         }
     }
@@ -251,7 +291,7 @@ impl Pacer {
         live_rtt: impl Fn() -> Duration,
     ) -> bool {
         self.too_many_frames(at, resizing, 0, live_rtt)
-            || !self.link_rate().has_room(self.net_min_rtt, refinement)
+            || !self.link_rate().has_room(self.shortest_rtt.rtt, refinement)
     }
 
     /// Whether as many frames are underway as may be, or will be with `more`.
@@ -285,28 +325,32 @@ impl Pacer {
     fn sends_by_bytes(&self, at: &Moment) -> bool {
         !at.audio_active
             && !self.recently_congested(at)
+            && !self.shortest_rtt.probing()
             && self.link_rate().bytes_per_second().is_some()
     }
 
     /// How many frames may be on their way before the next one is encoded.
     fn max_in_flight_frames(&self, at: &Moment, resizing: bool, live_rtt: Duration) -> usize {
-        let live_queue_delay = self.link.queue_delay(live_rtt, self.net_min_rtt);
+        let live_queue_delay = self.link.queue_delay(live_rtt, self.shortest_rtt.rtt);
         let recently_congested = self.recently_congested(at);
         // Once the network's rate is known, `has_room` keeps the queue short. Before that, round
         // trips that got longer are the only sign that the frames are too large for the link:
         // then each waits for the one before, until enough of them arrived to tell the rate.
         let rate_known = self.link_rate().bytes_per_second().is_some();
         let queueing = !rate_known && live_queue_delay > Duration::from_millis(10);
-        if resizing || queueing || (at.audio_active && live_queue_delay > Duration::from_millis(10))
+        if resizing
+            || queueing
+            || self.shortest_rtt.probing()
+            || (at.audio_active && live_queue_delay > Duration::from_millis(10))
         {
             1
         } else if recently_congested {
             // A few packets lost on Wi-Fi leave no queue behind. Waiting for every frame to be
             // shown before encoding the next would then only cost frame rate.
-            frames_per_round_trip(self.net_min_rtt, 1, 2, self.max_frames_per_round_trip)
+            frames_per_round_trip(self.shortest_rtt.rtt, 1, 2, self.max_frames_per_round_trip)
         } else {
             frames_per_round_trip(
-                self.net_min_rtt,
+                self.shortest_rtt.rtt,
                 2,
                 LEAST_FRAMES_UNDERWAY,
                 self.max_frames_per_round_trip,
@@ -361,10 +405,11 @@ impl Pacer {
     /// A frame was written: learn from how that went, and adapt the quality of the next ones.
     pub(crate) fn sent(&mut self, at: &Moment, path: &PathStats, frame: SentFrame) -> SentReport {
         let now = at.now;
-        self.net_min_rtt = self.net_min_rtt.min(path.shortest_rtt());
+        let alone = self.in_flight_pts.is_empty() && self.refinement_pts.is_empty();
+        self.shortest_rtt.record(now, path.rtt, alone);
         self.link
             .record(now, path.rtt, path.sent_packets, path.lost_packets);
-        let net_queue_delay = self.link.queue_delay(path.rtt, self.net_min_rtt);
+        let net_queue_delay = self.link.queue_delay(path.rtt, self.shortest_rtt.rtt);
         let delta_lost = path.lost_packets.saturating_sub(self.prev_lost_packets);
         let delta_ce = path
             .congestion_events
@@ -446,6 +491,40 @@ mod tests {
     }
 
     #[test]
+    fn the_shortest_round_trip_follows_the_path() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut shortest = ShortestRtt::new(ms(2));
+        // Frames follow each other without a rest. A queue comes and goes.
+        for i in 0..500u64 {
+            shortest.record(start + ms(i * 20), ms(2 + i % 30), false);
+        }
+        assert_eq!(shortest.rtt, ms(2));
+        assert!(!shortest.probing());
+        // The path gets longer. For a while that could be a queue as well.
+        let start = start + ms(10_000);
+        for i in 0..400u64 {
+            shortest.record(start + ms(i * 20), ms(60 + i % 30), false);
+            assert_eq!(shortest.rtt, ms(2));
+        }
+        assert!(!shortest.probing());
+        // Then frames go one at a time, until a round trip and 200 ms passed without it.
+        let start = start + ms(10_000);
+        for i in 0..4u64 {
+            shortest.record(start + ms(1 + i * 60), ms(65 - i), false);
+            assert_eq!((shortest.rtt, shortest.probing()), (ms(2), true));
+        }
+        shortest.record(start + ms(281), ms(63), false);
+        assert_eq!((shortest.rtt, shortest.probing()), (ms(62), false));
+        // A shorter path shows at once.
+        shortest.record(start + ms(300), ms(3), false);
+        assert_eq!(shortest.rtt, ms(3));
+        // After a rest nothing queues: the first frame tells.
+        shortest.record(start + ms(20_000), ms(40), true);
+        assert_eq!((shortest.rtt, shortest.probing()), (ms(40), false));
+    }
+
+    #[test]
     fn only_frames_sent_with_pauses_are_left_out_of_the_rate() {
         const MS: u64 = 1_000_000;
         let start = Instant::now();
@@ -453,7 +532,6 @@ mod tests {
         let link_rate = Arc::new(Mutex::new(LinkRate::default()));
         let path = PathStats {
             rtt: Duration::from_millis(20),
-            min_rtt: Duration::from_millis(20),
             sent_packets: 0,
             lost_packets: 0,
             congestion_events: 0,
