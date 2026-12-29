@@ -14,6 +14,7 @@ use smithay_client_toolkit::primary_selection::{
     selection::{PrimarySelectionSource, PrimarySelectionSourceHandler},
     PrimarySelectionManagerState,
 };
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use tracing::debug;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
@@ -26,6 +27,10 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
 use crate::xfer::SelectionFetcher;
 
 use super::ClientApp;
+
+/// KWin tells the selections just after giving a window the keyboard, and nothing says that
+/// there is none.
+const SELECTION_WAIT: Duration = Duration::from_millis(100);
 
 pub(super) const SELECTION_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -110,6 +115,11 @@ pub(super) struct Clipboard {
     /// compositor ignores a selection set while none of our windows has keyboard focus;
     /// an unconfirmed one is set again on the next keyboard enter.
     pub(super) confirmed: bool,
+    /// `held` is from before we connected: older than any selection of a local app.
+    pub(super) older: bool,
+    /// One of our windows has had the keyboard for [`SELECTION_WAIT`]: if a local app has the
+    /// clipboard, we were told.
+    pub(super) told: bool,
     /// A type only our own clipboard sources offer, to recognise their echo exactly.
     pub(super) marker: String,
     pub(super) primary_manager: Option<PrimarySelectionManagerState>,
@@ -126,6 +136,8 @@ impl Clipboard {
             source: None,
             held: None,
             confirmed: false,
+            older: false,
+            told: false,
             marker: format!(
                 "{}{:016x}",
                 oriel_proto::selection::SOURCE_MARKER_PREFIX,
@@ -136,6 +148,15 @@ impl Clipboard {
             primary_source: None,
             primary_text: String::new(),
         }
+    }
+
+    /// A local app has the clipboard, as far as we were told.
+    pub(super) fn is_local(&self) -> bool {
+        let offer = self
+            .device
+            .as_ref()
+            .and_then(|d| d.data().selection_offer());
+        offer.is_some_and(|o| !o.with_mime_types(|mimes| mimes.contains(&self.marker)))
     }
 }
 
@@ -170,14 +191,27 @@ impl ClientApp {
         if self.clipboard.manager.is_some() && self.clipboard.device.is_some() {
             self.clipboard.held = Some((clip, fetch));
             self.clipboard.confirmed = false;
-            self.offer_held_clipboard(self.input.last_input_serial);
+            self.reassert_clipboard(self.input.last_input_serial);
         }
     }
 
-    /// Set the server's clipboard again if the compositor never took it (see
-    /// [`Clipboard::confirmed`]), now that a window has focus (`serial` from its enter).
-    pub(super) fn reassert_clipboard(&mut self, serial: u32) {
-        if !self.clipboard.confirmed {
+    /// A window has the keyboard (`serial` from its enter): set the server's clipboard again if
+    /// the compositor never took it (see [`Clipboard::confirmed`]).
+    pub(super) fn keyboard_brings_clipboard(&mut self, serial: u32) {
+        self.reassert_clipboard(serial);
+        let timer = Timer::from_duration(SELECTION_WAIT);
+        let _ = self.wl.loop_handle.insert_source(timer, move |_, _, app| {
+            app.clipboard.told = true;
+            if app.clipboard.older {
+                app.reassert_clipboard(app.input.last_input_serial);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    fn reassert_clipboard(&mut self, serial: u32) {
+        // An older one must not replace a local app's: wait until we know there is none.
+        if !self.clipboard.confirmed && (self.clipboard.told || !self.clipboard.older) {
             self.offer_held_clipboard(serial);
         }
     }

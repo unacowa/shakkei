@@ -30,19 +30,28 @@ use super::drag::IncomingDragEvent;
 use super::remote::RemoteWindow;
 use super::{ClientApp, ClientUiEvent};
 
-/// A clipboard offer this soon after connecting again is the server repeating its last one.
+/// A clipboard offer this soon after connecting is the server repeating its last one.
 const REPEATED_OFFER: Duration = Duration::from_secs(2);
 
 /// How long an app whose window was resized meanwhile may take to draw it in its new size.
 const NEW_SIZE_WAIT: Duration = Duration::from_secs(1);
 
-#[derive(Default)]
 pub(super) struct Keep {
     /// There is no connection: `ctrl_tx` leads nowhere, so that input is dropped.
     pub(super) lost: bool,
     unconfirmed: Option<Unconfirmed>,
-    /// When the connection was made again, if another app has had the clipboard since.
-    local_clipboard: Option<Instant>,
+    /// When the connection was made.
+    connected_at: Instant,
+}
+
+impl Keep {
+    pub(super) fn new() -> Self {
+        Self {
+            lost: false,
+            unconfirmed: None,
+            connected_at: Instant::now(),
+        }
+    }
 }
 
 /// Windows and popups from before the connection was lost, until the server names them again.
@@ -88,8 +97,10 @@ impl ClientApp {
             }
         }
         if let ClientUiEvent::ClipboardOffer { .. } = event {
-            let since = self.keep.local_clipboard.take();
-            return since.is_none_or(|since| since.elapsed() > REPEATED_OFFER);
+            // Nobody copies in the session without a client: what was copied here since the
+            // last one is newer. Which of the two it is may only show at the next focus.
+            self.clipboard.older = self.keep.connected_at.elapsed() < REPEATED_OFFER;
+            return !(self.clipboard.older && self.clipboard.is_local());
         }
         if let Some(unconfirmed) = &mut self.keep.unconfirmed {
             let gone = unconfirmed.heard(event);
@@ -149,7 +160,7 @@ impl ClientApp {
         self.ctrl_tx = mpsc::unbounded_channel().0;
         self.keep = Keep {
             lost: true,
-            ..Keep::default()
+            ..Keep::new()
         };
         self.latest_frames.clear();
         // The server lets go of all keys and buttons.
@@ -197,6 +208,7 @@ impl ClientApp {
 
     /// What a server has heard from a client that has been connected all the time.
     fn tell_server_everything(&mut self) {
+        self.keep.connected_at = Instant::now();
         self.scale.last_sent = 0.0;
         self.maybe_send_display_scale();
         if self.input.idle_notification.is_some() {
@@ -215,8 +227,7 @@ impl ClientApp {
             });
         }
         if self.clipboard.held.is_none() {
-            // It may have changed in the meantime, and is newer than the server's.
-            self.keep.local_clipboard = Some(Instant::now());
+            // It may have changed in the meantime.
             if let Some(device) = self.clipboard.device.as_ref().map(|d| d.inner().clone()) {
                 let (conn, qh) = (self.wl.conn.clone(), self.wl.qh.clone());
                 DataDeviceHandler::selection(self, &conn, &qh, &device);

@@ -235,7 +235,7 @@ impl KeyboardHandler for ClientApp {
         _: &[Keysym],
     ) {
         self.input.last_input_serial = serial;
-        self.reassert_clipboard(serial);
+        self.keyboard_brings_clipboard(serial);
         let surf_id = surface.id().protocol_id();
         if let Some(&window_id) = self.surface_to_remote.get(&surf_id) {
             self.input.focused_window_id = window_id;
@@ -254,6 +254,7 @@ impl KeyboardHandler for ClientApp {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.clipboard.told = false;
         let window_id = self
             .surface_to_remote
             .get(&surface.id().protocol_id())

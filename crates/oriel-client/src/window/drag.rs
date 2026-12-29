@@ -402,7 +402,7 @@ impl DataDeviceHandler for ClientApp {
             self.clipboard.confirmed = true;
             return;
         }
-        if self.clipboard.held.is_some() && !self.clipboard.confirmed {
+        if self.clipboard.held.is_some() && !self.clipboard.confirmed && !self.clipboard.older {
             // The compositor never took the server's clipboard (set while unfocused) and
             // holds another selection. Which is newer is unknown, so neither side
             // overwrites the other: stop offering the server's here, and keep this one

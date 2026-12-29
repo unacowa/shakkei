@@ -82,7 +82,7 @@ pub fn run_event_loop(
         surface_to_remote: HashMap::new(),
         latest_frames,
         ctrl_tx,
-        keep: Keep::default(),
+        keep: Keep::new(),
         exit: false,
     };
 
