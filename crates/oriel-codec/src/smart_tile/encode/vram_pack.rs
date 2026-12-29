@@ -7,16 +7,15 @@ use std::sync::Mutex;
 use crate::pool;
 use crate::smart_tile::caches::{RowColorCache, TileRingCache};
 use crate::smart_tile::compression::compress_packet_adaptive;
-use crate::smart_tile::encode::dct::{write_subblock_masked_dct_inter_tile, TileScratch};
+use crate::smart_tile::encode::dct::{
+    write_sharpened_tile, write_subblock_masked_dct_inter_tile, TileScratch,
+};
 use crate::smart_tile::encode::gpu_tile::{GpuTile, GpuTilePolicy, WrittenTile};
 use crate::smart_tile::encode::lossless::{
     write_lossless_refinement_tile, write_lossless_tile_extracted,
 };
-use crate::smart_tile::encode::refresh::write_fullres_dct_refinement_tile;
 use crate::smart_tile::encode::screen::{classify_cpu_tile, write_solid_tile, CPU_SCAN_SCC};
-use crate::smart_tile::encode::spectral::{
-    emit_and_reconstruct_spectral_hf_tile, EncoderSpectralTile,
-};
+use crate::smart_tile::encode::spectral::EncoderSpectralTile;
 use crate::smart_tile::encode::tile::{encode_tile_batch, TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::track::{TileFidelity, TileTrack};
 use crate::smart_tile::format::{
@@ -453,42 +452,28 @@ impl TilePacker<'_> {
         late: Option<EncoderSpectralTile>,
     ) {
         let tile = &self.input.dirty_tiles[i];
-        let (tw, th) = (tile.tw, tile.th);
         let (cur, reference) = self.input.read_back(i);
         let out = &mut self.out.tiles;
         out.begin_tile(tile.tx, tile.ty);
         let mut shown = [0u8; TILE_BYTES];
-        track.fidelity = if let Some(late) = late {
-            let to = &mut shown;
-            emit_and_reconstruct_spectral_hf_tile(&late, tw, th, to, 64, 0, 0, &mut out.bytes);
-            TileFidelity::FullDct {
-                q: late.quality.max(74),
-                scc: late.is_scc,
-            }
-        } else {
+        if late.is_none() {
             shown.copy_from_slice(reference);
-            let policy = &self.input.cpu;
-            let scc = track.fidelity.is_scc_hint()
-                || (self.input.cmds[i].flags & vram::CMD_FLAG_SCC) != 0;
-            write_fullres_dct_refinement_tile(
-                &mut shown,
-                cur,
-                64,
-                0,
-                0,
-                tw,
-                th,
-                scc,
-                policy.allow_aq,
-                policy.quant.0,
-                policy.quant.1,
-                &mut out.bytes,
-            );
-            TileFidelity::FullDct {
-                q: policy.quality,
-                scc,
-            }
-        };
+        }
+        let policy = &self.input.cpu;
+        let scc =
+            track.fidelity.is_scc_hint() || (self.input.cmds[i].flags & vram::CMD_FLAG_SCC) != 0;
+        track.fidelity = write_sharpened_tile(
+            late,
+            scc,
+            policy.allow_aq,
+            policy.quality,
+            policy.quant,
+            &mut shown,
+            cur,
+            64,
+            (0, 0, tile.tw, tile.th),
+            &mut out.bytes,
+        );
         out.used_lossy = true;
         track.motion_streak = 0;
         track.last_mv_hpel = (0, 0);

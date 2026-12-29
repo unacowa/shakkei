@@ -368,7 +368,7 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
         let d2 = dec.decode(w, h, &p2.payload).unwrap();
         assert_eq!(d2, enc.ref_bgra);
         enc.advance_test_clock(Duration::from_millis(16));
-        let p3 = enc.encode(w, h, &f3, 52); // Q=52 tests SCC staying Full-Res while in_half_res!
+        let p3 = enc.encode(w, h, &f3, 52); // Q=52 tests SCC staying Full-Res while the frame is half-res!
         let d3 = dec.decode(w, h, &p3.payload).unwrap();
         assert_eq!(d3, enc.ref_bgra);
         (p2, p3, enc.ref_bgra)

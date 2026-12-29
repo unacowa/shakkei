@@ -3,24 +3,20 @@
 use std::time::{Duration, Instant};
 
 use crate::smart_tile::caches::RowColorCache;
-use crate::smart_tile::color::{
-    bgra_tile_to_alpha, bgra_tile_to_ycbcr420, ycbcr420_cfl_to_bgra_tile, ycbcr420_to_bgra_tile,
-};
 use crate::smart_tile::compression::compress_packet_adaptive;
-use crate::smart_tile::encode::choose::{fit_cfl_alphas_cpu, should_use_inter_tile};
-use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
-use crate::smart_tile::encode::plane::encode_and_reconstruct_plane_ext;
+use crate::smart_tile::encode::dct::write_sharpened_tile;
+use crate::smart_tile::encode::frame::all_tiles;
 #[cfg(feature = "gpu-encoder")]
-use crate::smart_tile::encode::plane::encode_plane_packed;
+use crate::smart_tile::encode::gpu_tile::{GpuTile, GpuTilePolicy};
+use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 use crate::smart_tile::encode::scaling::Scaling;
-use crate::smart_tile::encode::screen::tile_is_opaque;
+#[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::spectral::emit_and_reconstruct_spectral_hf_tile;
+use crate::smart_tile::encode::tile::DirtyTile;
 use crate::smart_tile::encode::track::{TileFidelity, TileTrack};
 use crate::smart_tile::encode::{SmartTileEncoder, SmartTilePacket};
 use crate::smart_tile::format::{
-    is_cacheable_lossless_mode, MODE_DCT_INTER, MODE_DCT_INTRA, MODE_DCT_SCC_INTER,
-    MODE_DCT_SCC_INTRA, MODE_FLAG_ALPHA, MODE_FLAG_CACHE_HIT, MODE_MV_SKIP, PACKET_VERSION,
-    TILE_SIZE,
+    is_cacheable_lossless_mode, MODE_FLAG_CACHE_HIT, MODE_MV_SKIP, PACKET_VERSION, TILE_SIZE,
 };
 use crate::smart_tile::pixels::mark_stale;
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
@@ -200,18 +196,18 @@ impl SmartTileEncoder {
                 return Some(self.encode(self.width, self.height, &frame, STAGE1_DCT_QUALITY));
             }
         }
-        let tile_limit = max_tiles.max(1);
-        let byte_budget = max_compressed_bytes.max(16 * 1024);
-        let cols = self.width.div_ceil(TILE_SIZE) as usize;
-        let rows = self.height.div_ceil(TILE_SIZE) as usize;
-
+        let mut tiles = self.collect_refresh_candidates(stage);
+        tiles.truncate(max_tiles.max(1));
+        let budget = Budget::new(max_compressed_bytes.max(16 * 1024));
         let packet = match stage {
-            RefreshStage::FastDct => {
-                self.encode_stage1_dct_refresh(cols, rows, tile_limit, byte_budget)
+            #[cfg(feature = "gpu-encoder")]
+            RefreshStage::FastDct if self.vram_resident => {
+                self.sharpen_in_vram(&tiles, budget.bytes)
             }
-            RefreshStage::Lossless => {
-                self.encode_stage2_lossless_refresh(cols, rows, tile_limit, byte_budget)
-            }
+            #[cfg(feature = "gpu-encoder")]
+            RefreshStage::Lossless if self.vram_resident => self.finish_in_vram(&tiles, budget),
+            RefreshStage::FastDct => self.sharpen(&tiles, budget),
+            RefreshStage::Lossless => self.finish(&tiles, budget),
         };
         // Until every tile is exact, motion may go on: what it moves is then told apart from what
         // is new only by the frame before, not by the reference.
@@ -224,861 +220,416 @@ impl SmartTileEncoder {
         packet
     }
 
-    fn collect_refresh_candidates(
-        &self,
-        cols: usize,
-        rows: usize,
-        stage: RefreshStage,
-        tile_limit: usize,
-    ) -> Vec<(usize, usize, u32, u32, u32, u32, usize)> {
-        let mut cands: Vec<(bool, u32, usize, usize, u32, u32, u32, u32, usize)> = Vec::new();
-        for ty in 0..rows {
-            let y0 = (ty as u32) * TILE_SIZE;
-            let th = (self.height - y0).min(TILE_SIZE);
-            for tx in 0..cols {
-                let tidx = ty * cols + tx;
-                let fid = self.tiles[tidx].fidelity;
-                let eligible = match stage {
-                    RefreshStage::FastDct => fid.needs_stage1_dct(),
-                    RefreshStage::Lossless => fid.is_lossy(),
-                };
-                if !eligible {
-                    continue;
+    /// The tiles that `stage` has something to do for: text first, and otherwise spread over the
+    /// window.
+    fn collect_refresh_candidates(&self, stage: RefreshStage) -> Vec<DirtyTile> {
+        let mut tiles: Vec<DirtyTile> = all_tiles((self.width, self.height))
+            .filter(|&(.., tidx)| {
+                let fidelity = self.tiles[tidx].fidelity;
+                match stage {
+                    RefreshStage::FastDct => fidelity.needs_stage1_dct(),
+                    RefreshStage::Lossless => fidelity.is_lossy(),
                 }
-                let x0 = (tx as u32) * TILE_SIZE;
-                let tw = (self.width - x0).min(TILE_SIZE);
-                cands.push((
-                    !fid.is_scc_hint(),
-                    bayer_rank_2d(tx, ty),
-                    tx,
-                    ty,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    tidx,
-                ));
-            }
-        }
-        cands.sort_unstable_by_key(|&(non_scc, rank, ..)| (non_scc, rank));
-        cands
-            .into_iter()
-            .take(tile_limit)
-            .map(|(_, _, tx, ty, x0, y0, tw, th, tidx)| (tx, ty, x0, y0, tw, th, tidx))
-            .collect()
+            })
+            .collect();
+        tiles.sort_unstable_by_key(|&(tx, ty, .., tidx)| {
+            let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
+            (!is_scc, bayer_rank_2d(tx, ty))
+        });
+        tiles
     }
 
-    fn encode_stage1_dct_refresh(
+    /// Start a packet with `num_tiles` tiles, or 0 if their number is not known yet.
+    fn start_refresh(&mut self, num_tiles: usize) {
+        let packet = &mut self.scratch_packet;
+        packet.clear();
+        packet.extend([PACKET_VERSION, 0, STAGE1_DCT_QUALITY, 0]);
+        packet.extend_from_slice(&(num_tiles as u32).to_le_bytes());
+    }
+
+    fn begin_refresh_tile(&mut self, tx: usize, ty: usize) {
+        let packet = &mut self.scratch_packet;
+        packet.extend_from_slice(&(tx as u16).to_le_bytes());
+        packet.extend_from_slice(&(ty as u16).to_le_bytes());
+    }
+
+    fn end_refresh(
         &mut self,
-        cols: usize,
-        rows: usize,
-        tile_limit: usize,
-        byte_budget: usize,
+        num_tiles: usize,
+        used_lossy: bool,
+        payload: Option<Vec<u8>>,
     ) -> Option<SmartTilePacket> {
-        let luma_q = build_quant_table(&BASE_LUMA_QUANT, STAGE1_DCT_QUALITY);
-        let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, STAGE1_DCT_QUALITY);
-
-        #[cfg(feature = "gpu-encoder")]
-        if self.vram_resident {
-            let vram_batch_limit = if self.vram_stage1_bytes_per_tile == 0 {
-                tile_limit.min(32)
-            } else {
-                (byte_budget / self.vram_stage1_bytes_per_tile.max(96))
-                    .clamp(16.min(tile_limit), tile_limit)
-            };
-            let candidates = self.collect_refresh_candidates(
-                cols,
-                rows,
-                RefreshStage::FastDct,
-                vram_batch_limit,
-            );
-            if candidates.is_empty() {
-                return None;
-            }
-            let vram_state = self.vram_state.as_mut()?;
-
-            let mut spectral_cands = Vec::new();
-            let mut normal_cands = Vec::new();
-            for &cand in &candidates {
-                if self.spectral_pending.contains_key(&cand.6) {
-                    spectral_cands.push(cand);
-                } else {
-                    normal_cands.push(cand);
-                }
-            }
-
-            let refresh_count = candidates.len();
-            self.scratch_packet.clear();
-            self.scratch_packet.push(PACKET_VERSION);
-            self.scratch_packet.push(0);
-            self.scratch_packet.push(STAGE1_DCT_QUALITY);
-            self.scratch_packet.push(0);
-            self.scratch_packet
-                .extend_from_slice(&(refresh_count as u32).to_le_bytes());
-
-            let mut alpha_scatter_rects: Vec<vram::TileRect> = Vec::new();
-            let mut alpha_scatter_pixels: Vec<u8> = Vec::new();
-
-            // Spectral Pass 2 (HF 10..64) needs ZERO GPU forward DCT: serialize cached `q_words`
-            // directly on CPU and scatter bit-exact reconstructed tiles back to VRAM `ref_buf`.
-            for &(tx, ty, x0, y0, tw, th, tidx) in &spectral_cands {
-                if let Some(spec) = self.spectral_pending.remove(&tidx) {
-                    self.scratch_packet
-                        .extend_from_slice(&(tx as u16).to_le_bytes());
-                    self.scratch_packet
-                        .extend_from_slice(&(ty as u16).to_le_bytes());
-                    let mut ref_local = [0u8; 16384];
-                    emit_and_reconstruct_spectral_hf_tile(
-                        &spec,
-                        tw,
-                        th,
-                        &mut ref_local,
-                        64,
-                        0,
-                        0,
-                        &mut self.scratch_packet,
-                    );
-                    self.tiles[tidx].fidelity = TileFidelity::FullDct {
-                        q: spec.quality.max(74),
-                        scc: spec.is_scc,
-                    };
-                    alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
-                    alpha_scatter_pixels.extend_from_slice(&ref_local);
-                }
-            }
-
-            if !normal_cands.is_empty() {
-                let mut cmds = Vec::with_capacity(normal_cands.len());
-                let mut num_lossy_opaque = 0usize;
-                let mut num_extract = 0usize;
-                let mut next_q_word_offset = 0u32;
-                for &(_tx, _ty, x0, y0, tw, th, tidx) in &normal_cands {
-                    let sflags = vram_state.scan_flags(tidx);
-                    let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
-                    let is_scc = self.tiles[tidx].fidelity.is_scc_hint()
-                        || (sflags & vram::SCAN_FLAG_SCC) != 0;
-                    let mut cflags = vram::CMD_FLAG_WANTS_LOSSY;
-                    if is_opaque {
-                        cflags |= vram::CMD_FLAG_OPAQUE;
-                    }
-                    if is_scc {
-                        cflags |= vram::CMD_FLAG_SCC;
-                    }
-                    let (batch_idx, extract_idx, q_word_offset) = if is_opaque {
-                        let q_off = next_q_word_offset;
-                        next_q_word_offset += vram::qblocks_words_per_tile(1) as u32;
-                        let b = num_lossy_opaque as u32;
-                        num_lossy_opaque += 1;
-                        (b, u32::MAX, q_off)
-                    } else {
-                        let e = num_extract as u32;
-                        num_extract += 1;
-                        (u32::MAX, e, 0)
-                    };
-                    cmds.push(vram::VramTileCmd {
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        flags: cflags,
-                        batch_idx,
-                        extract_idx,
-                        q_word_offset,
-                    });
-                }
-
-                let out_buf = &mut self.scratch_packet;
-                let tiles_slice = &mut self.tiles;
-
-                vram_state.execute_encode_pass(
-                    &cmds,
-                    num_lossy_opaque,
-                    num_extract,
-                    1,
-                    false,
-                    false,
-                    STAGE1_DCT_QUALITY,
-                    None,
-                    false,
-                    &luma_q,
-                    &chroma_q,
-                    |_mv_res, qblocks_flat, extract_bytes| {
-                        for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx)) in
-                            normal_cands.iter().enumerate()
-                        {
-                            let cmd = cmds[cmd_idx];
-                            let is_opaque = (cmd.flags & vram::CMD_FLAG_OPAQUE) != 0;
-                            let is_scc_hint = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
-                            out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
-                            out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
-
-                            if is_opaque {
-                                let q_tile_base = cmd.q_word_offset as usize;
-                                let q_hdr = qblocks_flat[q_tile_base] as u32;
-                                let use_inter = (q_hdr & 1) != 0;
-                                let is_scc_dct = (q_hdr & 2) != 0;
-                                let alpha_cb = ((q_hdr >> 8) & 0xFF) as u8;
-                                let alpha_cr = ((q_hdr >> 16) & 0xFF) as u8;
-                                let q_blocks_base = q_tile_base + 1;
-
-                                let luma_bx = (tw as usize).div_ceil(8);
-                                let luma_by = (th as usize).div_ceil(8);
-                                let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
-                                let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
-                                let num_luma = luma_bx * luma_by;
-                                let num_chroma = chroma_bx * chroma_by;
-
-                                if use_inter {
-                                    out_buf.push(if is_scc_dct {
-                                        MODE_DCT_SCC_INTER
-                                    } else {
-                                        MODE_DCT_INTER
-                                    });
-                                } else {
-                                    out_buf.push(if is_scc_dct {
-                                        MODE_DCT_SCC_INTRA
-                                    } else {
-                                        MODE_DCT_INTRA
-                                    });
-                                }
-                                if is_scc_dct {
-                                    out_buf.push(alpha_cb);
-                                    out_buf.push(alpha_cr);
-                                }
-
-                                let luma_end = q_blocks_base + num_luma * 32;
-                                let cb_end = luma_end + num_chroma * 32;
-                                let cr_end = cb_end + num_chroma * 32;
-                                encode_plane_packed(
-                                    &qblocks_flat[q_blocks_base..luma_end],
-                                    luma_bx,
-                                    luma_by,
-                                    out_buf,
-                                );
-                                encode_plane_packed(
-                                    &qblocks_flat[luma_end..cb_end],
-                                    chroma_bx,
-                                    chroma_by,
-                                    out_buf,
-                                );
-                                encode_plane_packed(
-                                    &qblocks_flat[cb_end..cr_end],
-                                    chroma_bx,
-                                    chroma_by,
-                                    out_buf,
-                                );
-                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
-                                    q: STAGE1_DCT_QUALITY,
-                                    scc: is_scc_dct || is_scc_hint,
-                                };
-                            } else {
-                                let ex_base = (cmd.extract_idx as usize) * 32768;
-                                let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
-                                let mut ref_local = [0u8; 16384];
-                                ref_local.copy_from_slice(
-                                    &extract_bytes[ex_base + 16384..ex_base + 32768],
-                                );
-                                write_fullres_dct_refinement_tile(
-                                    &mut ref_local,
-                                    cur_tile,
-                                    64,
-                                    0,
-                                    0,
-                                    tw,
-                                    th,
-                                    is_scc_hint,
-                                    false,
-                                    &luma_q,
-                                    &chroma_q,
-                                    out_buf,
-                                );
-                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
-                                    q: STAGE1_DCT_QUALITY,
-                                    scc: is_scc_hint,
-                                };
-                                alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
-                                alpha_scatter_pixels.extend_from_slice(&ref_local);
-                            }
-                        }
-                    },
-                )?;
-            }
-
-            if !alpha_scatter_rects.is_empty() {
-                vram_state.scatter_recon_tiles(&alpha_scatter_rects, &alpha_scatter_pixels);
-            }
-
-            let payload = compress_packet_adaptive(&self.scratch_packet, true);
-            self.vram_stage1_bytes_per_tile = (payload.len() / refresh_count.max(1)).max(96);
-            return Some(SmartTilePacket {
-                is_keyframe: false,
-                used_lossy: true,
-                had_copy_rect: false,
-                dirty_tiles: refresh_count,
-                payload,
-            });
-        }
-
-        let candidates =
-            self.collect_refresh_candidates(cols, rows, RefreshStage::FastDct, tile_limit);
-        if candidates.is_empty() {
+        if num_tiles == 0 {
             return None;
         }
-
-        self.scratch_packet.clear();
-        self.scratch_packet.push(PACKET_VERSION);
-        self.scratch_packet.push(0);
-        self.scratch_packet.push(STAGE1_DCT_QUALITY);
-        self.scratch_packet.push(0);
-        self.scratch_packet.extend_from_slice(&0u32.to_le_bytes());
-
-        let mut refresh_count = 0usize;
-        let mut next_check_raw_len = byte_budget;
-        let mut ready_payload: Option<Vec<u8>> = None;
-
-        for &(tx, ty, x0, y0, tw, th, tidx) in &candidates {
-            mark_stale(&mut self.prev_ref_stale, tidx);
-            self.scratch_packet
-                .extend_from_slice(&(tx as u16).to_le_bytes());
-            self.scratch_packet
-                .extend_from_slice(&(ty as u16).to_le_bytes());
-            if let Some(spec) = self.spectral_pending.remove(&tidx) {
-                emit_and_reconstruct_spectral_hf_tile(
-                    &spec,
-                    tw,
-                    th,
-                    &mut self.ref_bgra,
-                    self.width,
-                    x0,
-                    y0,
-                    &mut self.scratch_packet,
-                );
-                self.tiles[tidx].fidelity = TileFidelity::FullDct {
-                    q: spec.quality.max(74),
-                    scc: spec.is_scc,
-                };
-            } else {
-                let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
-                write_fullres_dct_refinement_tile(
-                    &mut self.ref_bgra,
-                    &self.source_bgra,
-                    self.width,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    is_scc,
-                    false,
-                    &luma_q,
-                    &chroma_q,
-                    &mut self.scratch_packet,
-                );
-                self.tiles[tidx].fidelity = TileFidelity::FullDct {
-                    q: STAGE1_DCT_QUALITY,
-                    scc: is_scc,
-                };
-            }
-            refresh_count += 1;
-
-            if self.scratch_packet.len() >= next_check_raw_len {
-                self.scratch_packet[4..8].copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                let compressed = compress_packet_adaptive(&self.scratch_packet, true);
-                if compressed.len() >= byte_budget {
-                    ready_payload = Some(compressed);
-                    break;
-                }
-                let remaining_comp = byte_budget - compressed.len();
-                let raw_per_comp =
-                    (self.scratch_packet.len() / compressed.len().max(1)).clamp(1, 32);
-                let extra_raw = (remaining_comp * raw_per_comp).max(16 * 1024);
-                next_check_raw_len = self.scratch_packet.len() + extra_raw;
-            }
-        }
-        if refresh_count == 0 {
-            return None;
-        }
-
-        let payload = match ready_payload {
-            Some(p) => p,
-            None => {
-                self.scratch_packet[4..8].copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                compress_packet_adaptive(&self.scratch_packet, true)
-            }
-        };
+        let payload = payload.unwrap_or_else(|| {
+            self.patch_tile_count(num_tiles);
+            compress_packet_adaptive(&self.scratch_packet, used_lossy)
+        });
         Some(SmartTilePacket {
             is_keyframe: false,
-            used_lossy: true,
+            used_lossy,
             had_copy_rect: false,
-            dirty_tiles: refresh_count,
+            dirty_tiles: num_tiles,
             payload,
         })
     }
 
-    fn encode_stage2_lossless_refresh(
-        &mut self,
-        cols: usize,
-        rows: usize,
-        tile_limit: usize,
-        byte_budget: usize,
-    ) -> Option<SmartTilePacket> {
-        let candidates =
-            self.collect_refresh_candidates(cols, rows, RefreshStage::Lossless, tile_limit);
-        if candidates.is_empty() {
-            return None;
-        }
-
-        #[cfg(feature = "gpu-encoder")]
-        if self.vram_resident {
-            let vram_state = self.vram_state.as_mut()?;
-            let rects: Vec<vram::TileRect> = candidates
-                .iter()
-                .map(|&(_tx, _ty, x0, y0, tw, th, _tidx)| vram::TileRect { x0, y0, tw, th })
-                .collect();
-
-            self.scratch_packet.clear();
-            self.scratch_packet.push(PACKET_VERSION);
-            self.scratch_packet.push(0);
-            self.scratch_packet.push(80);
-            self.scratch_packet.push(0);
-            self.scratch_packet.extend_from_slice(&0u32.to_le_bytes());
-
-            let scratch_packet = &mut self.scratch_packet;
-            let tiles_slice = &mut self.tiles;
-            let tile_cache = &mut self.tile_cache;
-            let mut refresh_count = 0usize;
-            let mut ready_payload: Option<Vec<u8>> = None;
-
-            vram_state.gather_refresh_tiles(&rects, |extract_bytes| {
-                let mut next_check_raw_len = byte_budget;
-                let mut residual_samples =
-                    Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
-                let mut ref_local = [0u8; 16384];
-                let mut row_cache = RowColorCache::new();
-
-                for (idx, &(tx, ty, _x0, _y0, tw, th, tidx)) in candidates.iter().enumerate() {
-                    row_cache.advance_tile(tx as u32, ty as u32);
-                    let ex_base = idx * 32768;
-                    let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
-                    ref_local.copy_from_slice(&extract_bytes[ex_base + 16384..ex_base + 32768]);
-
-                    scratch_packet.extend_from_slice(&(tx as u16).to_le_bytes());
-                    scratch_packet.extend_from_slice(&(ty as u16).to_le_bytes());
-                    if tw == TILE_SIZE && th == TILE_SIZE {
-                        if let Some(slot) = tile_cache.lookup_tile64(cur_tile) {
-                            scratch_packet.push(MODE_MV_SKIP | MODE_FLAG_CACHE_HIT);
-                            scratch_packet.extend_from_slice(&slot.to_le_bytes());
-                            tiles_slice[tidx].fidelity = TileFidelity::Lossless;
-                            tiles_slice[tidx].motion_streak = 0;
-                            refresh_count += 1;
-                            continue;
-                        }
-                    }
-                    let mode_pos = scratch_packet.len();
-                    write_lossless_refinement_tile(
-                        &mut ref_local,
-                        cur_tile,
-                        64,
-                        0,
-                        0,
-                        tw,
-                        th,
-                        &mut row_cache,
-                        &mut residual_samples,
-                        scratch_packet,
-                    );
-                    if tw == TILE_SIZE
-                        && th == TILE_SIZE
-                        && is_cacheable_lossless_mode(scratch_packet[mode_pos])
-                    {
-                        tile_cache.insert_tile64(cur_tile, true);
-                    }
-                    tiles_slice[tidx].fidelity = TileFidelity::Lossless;
-                    tiles_slice[tidx].motion_streak = 0;
-                    self.spectral_pending.remove(&tidx);
-                    refresh_count += 1;
-
-                    if scratch_packet.len() >= next_check_raw_len {
-                        scratch_packet[4..8].copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                        let compressed = lz4_flex::compress_prepend_size(scratch_packet);
-                        if compressed.len() >= byte_budget {
-                            let final_pkt = rans::compress_lz4_body_with_rans(
-                                scratch_packet.len(),
-                                &compressed,
-                            )
-                            .unwrap_or(compressed);
-                            ready_payload = Some(final_pkt);
-                            break;
-                        }
-                        let remaining_comp = byte_budget - compressed.len();
-                        let raw_per_comp =
-                            (scratch_packet.len() / compressed.len().max(1)).clamp(1, 32);
-                        let extra_raw = (remaining_comp * raw_per_comp).max(16 * 1024);
-                        next_check_raw_len = scratch_packet.len() + extra_raw;
-                    }
-                }
-            })?;
-
-            if refresh_count == 0 {
-                return None;
-            }
-            vram_state.commit_cur_to_ref_tiles(&rects[..refresh_count]);
-            if !self.has_pending_lossless_refresh() {
-                self.scaling = Scaling::default();
-                self.no_scroll_streak = 0;
-                self.vram_stage1_bytes_per_tile = 0;
-            }
-            let payload = match ready_payload {
-                Some(p) => p,
-                None => {
-                    self.scratch_packet[4..8]
-                        .copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                    compress_packet_adaptive(&self.scratch_packet, false)
-                }
-            };
-            return Some(SmartTilePacket {
-                is_keyframe: false,
-                used_lossy: false,
-                had_copy_rect: false,
-                dirty_tiles: refresh_count,
-                payload,
-            });
-        }
-
-        self.scratch_packet.clear();
-        self.scratch_packet.push(PACKET_VERSION);
-        self.scratch_packet.push(0); // not keyframe
-        self.scratch_packet.push(80);
-        self.scratch_packet.push(0); // 0 copy rects
-        self.scratch_packet.extend_from_slice(&0u32.to_le_bytes()); // patched once tile count is known
-
-        let mut refresh_count = 0usize;
-        let mut next_check_raw_len = byte_budget;
-        let mut ready_payload: Option<Vec<u8>> = None;
-        let mut residual_samples =
-            Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
-        let mut row_cache = RowColorCache::new();
-
-        let mut cache_scratch = [0u8; 16384];
-        for &(tx, ty, x0, y0, tw, th, tidx) in &candidates {
+    /// Send `tiles` at full resolution, in ordinary memory.
+    fn sharpen(&mut self, tiles: &[DirtyTile], mut budget: Budget) -> Option<SmartTilePacket> {
+        let quant = (
+            &build_quant_table(&BASE_LUMA_QUANT, STAGE1_DCT_QUALITY),
+            &build_quant_table(&BASE_CHROMA_QUANT, STAGE1_DCT_QUALITY),
+        );
+        self.start_refresh(0);
+        let mut num_tiles = 0;
+        for &(tx, ty, x0, y0, tw, th, tidx) in tiles {
             mark_stale(&mut self.prev_ref_stale, tidx);
-            row_cache.advance_tile(tx as u32, ty as u32);
-            self.scratch_packet
-                .extend_from_slice(&(tx as u16).to_le_bytes());
-            self.scratch_packet
-                .extend_from_slice(&(ty as u16).to_le_bytes());
-            if tw == TILE_SIZE && th == TILE_SIZE {
-                if let Some(slot) = self.tile_cache.lookup_fb(
-                    &self.source_bgra,
-                    self.width,
-                    x0,
-                    y0,
-                    &mut cache_scratch,
-                ) {
-                    self.scratch_packet.push(MODE_MV_SKIP | MODE_FLAG_CACHE_HIT);
-                    self.scratch_packet.extend_from_slice(&slot.to_le_bytes());
-                    let _ = self.tile_cache.copy_slot_to_fb(
-                        slot,
-                        &mut self.ref_bgra,
-                        self.width,
-                        x0,
-                        y0,
-                    );
-                    self.tiles[tidx].fidelity = TileFidelity::Lossless;
-                    self.tiles[tidx].motion_streak = 0;
-                    refresh_count += 1;
-                    continue;
-                }
-            }
-            let mode_pos = self.scratch_packet.len();
-            write_lossless_refinement_tile(
+            self.begin_refresh_tile(tx, ty);
+            let track = &mut self.tiles[tidx];
+            track.fidelity = write_sharpened_tile(
+                self.spectral_pending.remove(&tidx),
+                track.fidelity.is_scc_hint(),
+                false,
+                STAGE1_DCT_QUALITY,
+                quant,
                 &mut self.ref_bgra,
                 &self.source_bgra,
                 self.width,
+                (x0, y0, tw, th),
+                &mut self.scratch_packet,
+            );
+            num_tiles += 1;
+            if budget.is_spent(&mut self.scratch_packet, num_tiles, true) {
+                break;
+            }
+        }
+        self.end_refresh(num_tiles, true, budget.payload)
+    }
+
+    /// Send the most important of `tiles` at full resolution, in video memory.
+    #[cfg(feature = "gpu-encoder")]
+    fn sharpen_in_vram(
+        &mut self,
+        tiles: &[DirtyTile],
+        byte_budget: usize,
+    ) -> Option<SmartTilePacket> {
+        // They are all encoded at once, so their size can only be guessed from the last ones.
+        let batch = match self.vram_stage1_bytes_per_tile {
+            0 => 32,
+            bytes => (byte_budget / bytes.max(96)).max(16),
+        };
+        let tiles = &tiles[..tiles.len().min(batch)];
+        if tiles.is_empty() {
+            return None;
+        }
+        self.start_refresh(tiles.len());
+        let mut scatter_rects = Vec::new();
+        let mut scatter_pixels = Vec::new();
+        let mut to_encode = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            let &(tx, ty, x0, y0, tw, th, tidx) = tile;
+            let Some(late) = self.spectral_pending.remove(&tidx) else {
+                to_encode.push(*tile);
+                continue;
+            };
+            // What these lack needs no GPU.
+            self.begin_refresh_tile(tx, ty);
+            let mut shown = [0u8; 16384];
+            let (to, out) = (&mut shown, &mut self.scratch_packet);
+            emit_and_reconstruct_spectral_hf_tile(&late, tw, th, to, 64, 0, 0, out);
+            self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                q: late.quality.max(74),
+                scc: late.is_scc,
+            };
+            scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+            scatter_pixels.extend_from_slice(&shown);
+        }
+        if !to_encode.is_empty() {
+            self.sharpen_on_gpu(&to_encode, &mut scatter_rects, &mut scatter_pixels)?;
+        }
+        if !scatter_rects.is_empty() {
+            let vram_state = self.vram_state.as_mut()?;
+            vram_state.scatter_recon_tiles(&scatter_rects, &scatter_pixels);
+        }
+        let packet = self.end_refresh(tiles.len(), true, None)?;
+        self.vram_stage1_bytes_per_tile = (packet.payload.len() / tiles.len()).max(96);
+        Some(packet)
+    }
+
+    /// Encode `tiles` at full resolution on the GPU, and those with alpha on the CPU.
+    #[cfg(feature = "gpu-encoder")]
+    fn sharpen_on_gpu(
+        &mut self,
+        tiles: &[DirtyTile],
+        scatter_rects: &mut Vec<vram::TileRect>,
+        scatter_pixels: &mut Vec<u8>,
+    ) -> Option<()> {
+        let quant = (
+            &build_quant_table(&BASE_LUMA_QUANT, STAGE1_DCT_QUALITY),
+            &build_quant_table(&BASE_CHROMA_QUANT, STAGE1_DCT_QUALITY),
+        );
+        let vram_state = self.vram_state.as_mut()?;
+        let (mut num_transformed, mut num_read_back) = (0, 0);
+        let mut cmds = Vec::with_capacity(tiles.len());
+        for &(_, _, x0, y0, tw, th, tidx) in tiles {
+            let scan = vram_state.scan_flags(tidx);
+            let is_scc =
+                self.tiles[tidx].fidelity.is_scc_hint() || (scan & vram::SCAN_FLAG_SCC) != 0;
+            let mut cmd = vram::VramTileCmd {
                 x0,
                 y0,
                 tw,
                 th,
-                &mut row_cache,
-                &mut residual_samples,
-                &mut self.scratch_packet,
-            );
-            if tw == TILE_SIZE
-                && th == TILE_SIZE
-                && is_cacheable_lossless_mode(self.scratch_packet[mode_pos])
-            {
-                self.tile_cache
-                    .insert_fb(&self.ref_bgra, self.width, x0, y0, true);
+                flags: vram::CMD_FLAG_WANTS_LOSSY,
+                batch_idx: u32::MAX,
+                extract_idx: u32::MAX,
+                q_word_offset: 0,
+            };
+            if is_scc {
+                cmd.flags |= vram::CMD_FLAG_SCC;
             }
-            self.tiles[tidx].fidelity = TileFidelity::Lossless;
-            self.tiles[tidx].motion_streak = 0;
-            self.spectral_pending.remove(&tidx);
-            refresh_count += 1;
-
-            if self.scratch_packet.len() >= next_check_raw_len {
-                self.scratch_packet[4..8].copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                let compressed = lz4_flex::compress_prepend_size(&self.scratch_packet);
-                if compressed.len() >= byte_budget {
-                    let final_pkt =
-                        rans::compress_lz4_body_with_rans(self.scratch_packet.len(), &compressed)
-                            .unwrap_or(compressed);
-                    ready_payload = Some(final_pkt);
-                    break;
+            if (scan & vram::SCAN_FLAG_OPAQUE) != 0 {
+                cmd.flags |= vram::CMD_FLAG_OPAQUE;
+                cmd.batch_idx = num_transformed;
+                cmd.q_word_offset = num_transformed * vram::qblocks_words_per_tile(1) as u32;
+                num_transformed += 1;
+            } else {
+                cmd.extract_idx = num_read_back;
+                num_read_back += 1;
+            }
+            cmds.push(cmd);
+        }
+        vram_state.execute_encode_pass(
+            &cmds,
+            num_transformed as usize,
+            num_read_back as usize,
+            1,
+            false,
+            false,
+            STAGE1_DCT_QUALITY,
+            None,
+            false,
+            quant.0,
+            quant.1,
+            |_, qblocks_flat, extract_bytes| {
+                let out = &mut self.scratch_packet;
+                for (&(tx, ty, x0, y0, tw, th, tidx), cmd) in tiles.iter().zip(&cmds) {
+                    out.extend_from_slice(&(tx as u16).to_le_bytes());
+                    out.extend_from_slice(&(ty as u16).to_le_bytes());
+                    let is_scc = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
+                    let fidelity = &mut self.tiles[tidx].fidelity;
+                    if (cmd.flags & vram::CMD_FLAG_OPAQUE) != 0 {
+                        let tile = GpuTile {
+                            words: &qblocks_flat[cmd.q_word_offset as usize..],
+                            size: (tw, th),
+                            mv_flag: 0,
+                            local_mv: (0, 0),
+                            scc_hint: is_scc,
+                            full_res: true,
+                        };
+                        let policy = GpuTilePolicy {
+                            quality: STAGE1_DCT_QUALITY,
+                            scale: 1,
+                            allow_aq: false,
+                            allow_spectral: false,
+                        };
+                        *fidelity = tile.write(policy, out).fidelity;
+                        continue;
+                    }
+                    let pixels = &extract_bytes[cmd.extract_idx as usize * 32768..][..32768];
+                    let (cur, reference) = pixels.split_at(16384);
+                    let mut shown = [0u8; 16384];
+                    shown.copy_from_slice(reference);
+                    *fidelity = write_sharpened_tile(
+                        None,
+                        is_scc,
+                        false,
+                        STAGE1_DCT_QUALITY,
+                        quant,
+                        &mut shown,
+                        cur,
+                        64,
+                        (0, 0, tw, th),
+                        out,
+                    );
+                    scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                    scatter_pixels.extend_from_slice(&shown);
                 }
-                let remaining_comp = byte_budget - compressed.len();
-                let raw_per_comp =
-                    (self.scratch_packet.len() / compressed.len().max(1)).clamp(1, 32);
-                let extra_raw = (remaining_comp * raw_per_comp).max(16 * 1024);
-                next_check_raw_len = self.scratch_packet.len() + extra_raw;
+            },
+        )
+    }
+
+    /// Make `tiles` exact, in ordinary memory.
+    fn finish(&mut self, tiles: &[DirtyTile], mut budget: Budget) -> Option<SmartTilePacket> {
+        self.start_refresh(0);
+        let mut num_tiles = 0;
+        let mut residuals = Vec::new();
+        let mut row_cache = RowColorCache::new();
+        let mut pixels = [0u8; 16384];
+        for &(tx, ty, x0, y0, tw, th, tidx) in tiles {
+            mark_stale(&mut self.prev_ref_stale, tidx);
+            row_cache.advance_tile(tx as u32, ty as u32);
+            self.begin_refresh_tile(tx, ty);
+            let (cur, width) = (&self.source_bgra, self.width);
+            let (reference, cache) = (&mut self.ref_bgra, &mut self.tile_cache);
+            let out = &mut self.scratch_packet;
+            let track = &mut self.tiles[tidx];
+            track.fidelity = TileFidelity::Lossless;
+            track.motion_streak = 0;
+            num_tiles += 1;
+            let is_full = (tw, th) == (TILE_SIZE, TILE_SIZE);
+            let slot = is_full.then(|| cache.lookup_fb(cur, width, x0, y0, &mut pixels));
+            if let Some(slot) = slot.flatten() {
+                out.push(MODE_MV_SKIP | MODE_FLAG_CACHE_HIT);
+                out.extend_from_slice(&slot.to_le_bytes());
+                let _ = cache.copy_slot_to_fb(slot, reference, width, x0, y0);
+                continue;
+            }
+            let mode_pos = out.len();
+            let row_cache = &mut row_cache;
+            write_lossless_refinement_tile(
+                reference,
+                cur,
+                width,
+                x0,
+                y0,
+                tw,
+                th,
+                row_cache,
+                &mut residuals,
+                out,
+            );
+            if is_full && is_cacheable_lossless_mode(out[mode_pos]) {
+                cache.insert_fb(reference, width, x0, y0, true);
+            }
+            self.spectral_pending.remove(&tidx);
+            if budget.is_spent(out, num_tiles, false) {
+                break;
             }
         }
-        if refresh_count == 0 {
-            return None;
-        }
-
-        if !self.has_pending_lossless_refresh() {
+        if num_tiles > 0 && !self.has_pending_lossless_refresh() {
             self.scaling = Scaling::default();
             self.no_scroll_streak = 0;
             self.source_live = false;
         }
+        self.end_refresh(num_tiles, false, budget.payload)
+    }
 
-        let payload = match ready_payload {
-            Some(p) => p,
-            None => {
-                self.scratch_packet[4..8].copy_from_slice(&(refresh_count as u32).to_le_bytes());
-                compress_packet_adaptive(&self.scratch_packet, false)
+    /// Make `tiles` exact, in video memory.
+    #[cfg(feature = "gpu-encoder")]
+    fn finish_in_vram(
+        &mut self,
+        tiles: &[DirtyTile],
+        mut budget: Budget,
+    ) -> Option<SmartTilePacket> {
+        if tiles.is_empty() {
+            return None;
+        }
+        self.start_refresh(0);
+        let rects: Vec<vram::TileRect> = tiles
+            .iter()
+            .map(|&(_, _, x0, y0, tw, th, _)| vram::TileRect { x0, y0, tw, th })
+            .collect();
+        let vram_state = self.vram_state.as_mut()?;
+        let mut num_tiles = 0;
+        vram_state.gather_refresh_tiles(&rects, |extract_bytes| {
+            let out = &mut self.scratch_packet;
+            let cache = &mut self.tile_cache;
+            let mut residuals = Vec::new();
+            let mut shown = [0u8; 16384];
+            let mut row_cache = RowColorCache::new();
+            for (&(tx, ty, _, _, tw, th, tidx), pixels) in
+                tiles.iter().zip(extract_bytes.as_chunks::<32768>().0)
+            {
+                let (cur, reference) = pixels.split_at(16384);
+                row_cache.advance_tile(tx as u32, ty as u32);
+                out.extend_from_slice(&(tx as u16).to_le_bytes());
+                out.extend_from_slice(&(ty as u16).to_le_bytes());
+                let track = &mut self.tiles[tidx];
+                track.fidelity = TileFidelity::Lossless;
+                track.motion_streak = 0;
+                num_tiles += 1;
+                let is_full = (tw, th) == (TILE_SIZE, TILE_SIZE);
+                if let Some(slot) = is_full.then(|| cache.lookup_tile64(cur)).flatten() {
+                    out.push(MODE_MV_SKIP | MODE_FLAG_CACHE_HIT);
+                    out.extend_from_slice(&slot.to_le_bytes());
+                    continue;
+                }
+                let mode_pos = out.len();
+                shown.copy_from_slice(reference);
+                let (to, row_cache) = (&mut shown, &mut row_cache);
+                write_lossless_refinement_tile(
+                    to,
+                    cur,
+                    64,
+                    0,
+                    0,
+                    tw,
+                    th,
+                    row_cache,
+                    &mut residuals,
+                    out,
+                );
+                if is_full && is_cacheable_lossless_mode(out[mode_pos]) {
+                    cache.insert_tile64(cur, true);
+                }
+                self.spectral_pending.remove(&tidx);
+                if budget.is_spent(out, num_tiles, false) {
+                    break;
+                }
             }
-        };
-        Some(SmartTilePacket {
-            is_keyframe: false,
-            used_lossy: false,
-            had_copy_rect: false,
-            dirty_tiles: refresh_count,
-            payload,
-        })
+        })?;
+        vram_state.commit_cur_to_ref_tiles(&rects[..num_tiles]);
+        if num_tiles > 0 && !self.has_pending_lossless_refresh() {
+            self.scaling = Scaling::default();
+            self.no_scroll_streak = 0;
+            self.vram_stage1_bytes_per_tile = 0;
+        }
+        self.end_refresh(num_tiles, false, budget.payload)
     }
 }
 
-/// Encode a single Full-Res `Q80` Stage-1 DCT refinement tile (`MODE_DCT(_SCC)_INTER` or `INTRA`)
-/// from `cur_bgra` against `ref_bgra`, updating `ref_bgra` bit-identically to `SmartTileDecoder`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_fullres_dct_refinement_tile(
-    ref_bgra: &mut [u8],
-    cur_bgra: &[u8],
-    fb_w: u32,
-    x0: u32,
-    y0: u32,
-    tw: u32,
-    th: u32,
-    is_scc: bool,
-    emit_aq_zero: bool,
-    luma_q: &[i32; 64],
-    chroma_q: &[i32; 64],
-    out: &mut Vec<u8>,
-) {
-    let has_alpha = !tile_is_opaque(cur_bgra, fb_w, x0, y0, tw, th);
-    let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
-    let mut cur_y = [0i32; 64 * 64];
-    let mut cur_cb = [0i32; 32 * 32];
-    let mut cur_cr = [0i32; 32 * 32];
-    let mut ref_y = [0i32; 64 * 64];
-    let mut ref_cb = [0i32; 32 * 32];
-    let mut ref_cr = [0i32; 32 * 32];
-    let mut recon_y = [0i32; 64 * 64];
-    let mut recon_cb = [0i32; 32 * 32];
-    let mut recon_cr = [0i32; 32 * 32];
-    let mut cur_a = [0i32; 64 * 64];
-    let mut ref_a = [0i32; 64 * 64];
-    let mut recon_a = [0i32; 64 * 64];
+/// Ends a packet once its compressed size comes to `bytes`. To compress it after every tile would
+/// take too long, so the next time is guessed from the last.
+struct Budget {
+    bytes: usize,
+    /// The size before compression to look again at.
+    next_check: usize,
+    /// The packet, once the budget is spent.
+    payload: Option<Vec<u8>>,
+}
 
-    bgra_tile_to_ycbcr420(
-        cur_bgra,
-        fb_w,
-        x0,
-        y0,
-        tw,
-        th,
-        &mut cur_y,
-        &mut cur_cb,
-        &mut cur_cr,
-    );
-    bgra_tile_to_ycbcr420(
-        ref_bgra,
-        fb_w,
-        x0,
-        y0,
-        tw,
-        th,
-        &mut ref_y,
-        &mut ref_cb,
-        &mut ref_cr,
-    );
-    if has_alpha {
-        bgra_tile_to_alpha(cur_bgra, fb_w, x0, y0, tw, th, &mut cur_a);
-        bgra_tile_to_alpha(ref_bgra, fb_w, x0, y0, tw, th, &mut ref_a);
-    }
-
-    let use_inter = should_use_inter_tile(&cur_y, &ref_y);
-    let luma_bx = (tw as usize).div_ceil(8);
-    let luma_by = (th as usize).div_ceil(8);
-    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
-    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
-    let apply_loop_filter = !is_scc;
-    let mut cfl_patch_pos: Option<usize> = None;
-
-    if use_inter {
-        let m = if is_scc {
-            MODE_DCT_SCC_INTER
-        } else {
-            MODE_DCT_INTER
-        };
-        out.push(m | alpha_flag);
-        if emit_aq_zero && !is_scc {
-            out.push(0);
-        }
-        if is_scc {
-            cfl_patch_pos = Some(out.len());
-            out.extend_from_slice(&[0, 0]);
-        }
-        encode_and_reconstruct_plane_ext(
-            &cur_y,
-            Some(&ref_y),
-            &mut recon_y,
-            64,
-            luma_bx,
-            luma_by,
-            luma_q,
-            apply_loop_filter,
-            out,
-        );
-        encode_and_reconstruct_plane_ext(
-            &cur_cb,
-            Some(&ref_cb),
-            &mut recon_cb,
-            32,
-            chroma_bx,
-            chroma_by,
-            chroma_q,
-            apply_loop_filter,
-            out,
-        );
-        encode_and_reconstruct_plane_ext(
-            &cur_cr,
-            Some(&ref_cr),
-            &mut recon_cr,
-            32,
-            chroma_bx,
-            chroma_by,
-            chroma_q,
-            apply_loop_filter,
-            out,
-        );
-        if has_alpha {
-            encode_and_reconstruct_plane_ext(
-                &cur_a,
-                Some(&ref_a),
-                &mut recon_a,
-                64,
-                luma_bx,
-                luma_by,
-                luma_q,
-                apply_loop_filter,
-                out,
-            );
-        }
-    } else {
-        let m = if is_scc {
-            MODE_DCT_SCC_INTRA
-        } else {
-            MODE_DCT_INTRA
-        };
-        out.push(m | alpha_flag);
-        if emit_aq_zero && !is_scc {
-            out.push(0);
-        }
-        if is_scc {
-            cfl_patch_pos = Some(out.len());
-            out.extend_from_slice(&[0, 0]);
-        }
-        encode_and_reconstruct_plane_ext(
-            &cur_y,
-            None,
-            &mut recon_y,
-            64,
-            luma_bx,
-            luma_by,
-            luma_q,
-            apply_loop_filter,
-            out,
-        );
-        encode_and_reconstruct_plane_ext(
-            &cur_cb,
-            None,
-            &mut recon_cb,
-            32,
-            chroma_bx,
-            chroma_by,
-            chroma_q,
-            apply_loop_filter,
-            out,
-        );
-        encode_and_reconstruct_plane_ext(
-            &cur_cr,
-            None,
-            &mut recon_cr,
-            32,
-            chroma_bx,
-            chroma_by,
-            chroma_q,
-            apply_loop_filter,
-            out,
-        );
-        if has_alpha {
-            encode_and_reconstruct_plane_ext(
-                &cur_a,
-                None,
-                &mut recon_a,
-                64,
-                luma_bx,
-                luma_by,
-                luma_q,
-                apply_loop_filter,
-                out,
-            );
+impl Budget {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes,
+            next_check: bytes,
+            payload: None,
         }
     }
 
-    if let Some(patch_pos) = cfl_patch_pos {
-        let (alpha_cb, alpha_cr) = fit_cfl_alphas_cpu(
-            cur_bgra, fb_w, x0, y0, tw, th, &recon_y, &recon_cb, &recon_cr,
-        );
-        out[patch_pos] = alpha_cb as u8;
-        out[patch_pos + 1] = alpha_cr as u8;
-        ycbcr420_cfl_to_bgra_tile(
-            &recon_y,
-            &recon_cb,
-            &recon_cr,
-            if has_alpha { Some(&recon_a) } else { None },
-            alpha_cb,
-            alpha_cr,
-            ref_bgra,
-            fb_w,
-            x0,
-            y0,
-            tw,
-            th,
-        );
-    } else {
-        ycbcr420_to_bgra_tile(
-            &recon_y,
-            &recon_cb,
-            &recon_cr,
-            if has_alpha { Some(&recon_a) } else { None },
-            ref_bgra,
-            fb_w,
-            x0,
-            y0,
-            tw,
-            th,
-        );
+    fn is_spent(&mut self, packet: &mut [u8], num_tiles: usize, used_lossy: bool) -> bool {
+        if packet.len() < self.next_check {
+            return false;
+        }
+        packet[4..8].copy_from_slice(&(num_tiles as u32).to_le_bytes());
+        let compressed = if used_lossy {
+            compress_packet_adaptive(packet, true)
+        } else {
+            lz4_flex::compress_prepend_size(packet)
+        };
+        if compressed.len() < self.bytes {
+            let ratio = (packet.len() / compressed.len().max(1)).clamp(1, 32);
+            let more = (self.bytes - compressed.len()) * ratio;
+            self.next_check = packet.len() + more.max(16 * 1024);
+            return false;
+        }
+        self.payload = Some(if used_lossy {
+            compressed
+        } else {
+            rans::compress_lz4_body_with_rans(packet.len(), &compressed).unwrap_or(compressed)
+        });
+        true
     }
 }

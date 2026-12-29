@@ -18,9 +18,10 @@ use crate::smart_tile::encode::plane::{
     encode_and_reconstruct_plane_masked, encode_and_reconstruct_plane_rect,
     encode_and_reconstruct_plane_tx16, encode_plane_packed,
 };
+use crate::smart_tile::encode::screen::tile_is_opaque;
 use crate::smart_tile::encode::spectral::{
-    encode_intra_plane_spectral_pass1, encode_plane_packed_spectral_base, packed_blocks_have_hf,
-    EncoderSpectralTile,
+    emit_and_reconstruct_spectral_hf_tile, encode_intra_plane_spectral_pass1,
+    encode_plane_packed_spectral_base, packed_blocks_have_hf, EncoderSpectralTile,
 };
 use crate::smart_tile::encode::tile::{Predictor, TileAt, TileBand, TileCoder, TileOutput};
 use crate::smart_tile::encode::track::TileFidelity;
@@ -99,6 +100,83 @@ pub(super) fn write_subblock_masked_dct_inter_tile(
     let alpha = has_alpha.then_some(&recon.a);
     let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
     ycbcr420_to_bgra_tile_masked(y, cb, cr, alpha, ref_bgra, fb_w, x0, y0, tw, th, dirty_mask);
+}
+
+/// Send a tile that is on the client with something lacking again, or what it lacks if that is known
+/// (`late`): `reference` gets what the client shows then. Returns how good that is.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_sharpened_tile(
+    late: Option<EncoderSpectralTile>,
+    is_scc: bool,
+    allow_aq: bool,
+    quality: u8,
+    quant: Quant,
+    reference: &mut [u8],
+    cur: &[u8],
+    fb_w: u32,
+    (x0, y0, tw, th): (u32, u32, u32, u32),
+    out: &mut Vec<u8>,
+) -> TileFidelity {
+    if let Some(late) = late {
+        emit_and_reconstruct_spectral_hf_tile(&late, tw, th, reference, fb_w, x0, y0, out);
+        return TileFidelity::FullDct {
+            q: late.quality.max(74),
+            scc: late.is_scc,
+        };
+    }
+    let has_alpha = !tile_is_opaque(cur, fb_w, x0, y0, tw, th);
+    let mut sets = PlaneSets::<FullPlanes>::default();
+    for (planes, bgra) in [(&mut sets.cur, cur), (&mut sets.pred, &*reference)] {
+        let (y, cb, cr) = (&mut planes.y, &mut planes.cb, &mut planes.cr);
+        bgra_tile_to_ycbcr420(bgra, fb_w, x0, y0, tw, th, y, cb, cr);
+        if has_alpha {
+            bgra_tile_to_alpha(bgra, fb_w, x0, y0, tw, th, &mut planes.a);
+        }
+    }
+    let PlaneSets {
+        cur: tile,
+        pred,
+        recon,
+    } = &mut sets;
+    let is_inter = should_use_inter_tile(&tile.y, &pred.y);
+    let mode = match (is_scc, is_inter) {
+        (true, true) => MODE_DCT_SCC_INTER,
+        (true, false) => MODE_DCT_SCC_INTRA,
+        (false, true) => MODE_DCT_INTER,
+        (false, false) => MODE_DCT_INTRA,
+    };
+    out.push(mode | if has_alpha { MODE_FLAG_ALPHA } else { 0 });
+    let after_mode = out.len();
+    if is_scc {
+        // Known only once the planes are coded.
+        out.extend([0, 0]);
+    } else if allow_aq {
+        out.push(0);
+    }
+    let (grid, pred) = (Grid::new(tw, th, 1), is_inter.then_some(&*pred));
+    code_planes(
+        0..plane_count(has_alpha),
+        grid,
+        quant,
+        tile,
+        pred,
+        recon,
+        !is_scc,
+        out,
+    );
+    let alpha = has_alpha.then_some(&recon.a);
+    let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
+    if is_scc {
+        let (acb, acr) = fit_cfl_alphas_cpu(cur, fb_w, x0, y0, tw, th, y, cb, cr);
+        out[after_mode..after_mode + 2].copy_from_slice(&[acb as u8, acr as u8]);
+        ycbcr420_cfl_to_bgra_tile(y, cb, cr, alpha, acb, acr, reference, fb_w, x0, y0, tw, th);
+    } else {
+        ycbcr420_to_bgra_tile(y, cb, cr, alpha, reference, fb_w, x0, y0, tw, th);
+    }
+    TileFidelity::FullDct {
+        q: quality,
+        scc: is_scc,
+    }
 }
 
 /// Code the planes `range` of Y, Cb, Cr and alpha, on top of `pred` if there is one.

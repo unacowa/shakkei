@@ -297,7 +297,7 @@ impl SmartTileEncoder {
 
     /// Bring the VRAM reference up to date with the H.264 pictures sent. Left until something
     /// needs the reference, so that it delays neither a picture nor the next one. If that fails,
-    /// `picture_lost` is set, and nothing may be predicted from the reference any more.
+    /// `lost` is set, and nothing may be predicted from the reference any more.
     pub(crate) fn flush_h264_reference(&mut self) {
         if let Err(e) = self.finish_h264_picture() {
             tracing::error!("H.264 picture lost: {e:#}");

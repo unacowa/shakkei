@@ -5,16 +5,14 @@ use std::time::Instant;
 use crate::smart_tile::caches::RowColorCache;
 use crate::smart_tile::compression::compress_packet_adaptive;
 use crate::smart_tile::encode::choose::tile_has_strong_motion;
+use crate::smart_tile::encode::dct::write_sharpened_tile;
 use crate::smart_tile::encode::frame::{all_tiles, tile_at, FrameStart, PacketHeader};
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
 use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 use crate::smart_tile::encode::motion::tile_equals;
-use crate::smart_tile::encode::refresh::{
-    write_fullres_dct_refinement_tile, SETTLED_REFINE_MAX_RAW_BYTES,
-};
+use crate::smart_tile::encode::refresh::SETTLED_REFINE_MAX_RAW_BYTES;
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
-use crate::smart_tile::encode::spectral::emit_and_reconstruct_spectral_hf_tile;
 use crate::smart_tile::encode::tile::{encode_tiles, DirtyTile, TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::track::{
     damaged_tile_mask, remap_tiles_preserve_overlap, TileFidelity, TileTrack,
@@ -507,33 +505,18 @@ impl SmartTileEncoder {
         let (reference, width) = (&mut self.ref_bgra, self.width);
         let out = &mut self.scratch_packet;
         tail.begin_tile(tx, ty, out);
-        track.fidelity = if let Some(late) = self.spectral_pending.remove(&tidx) {
-            emit_and_reconstruct_spectral_hf_tile(&late, tw, th, reference, width, x0, y0, out);
-            TileFidelity::FullDct {
-                q: late.quality.max(74),
-                scc: late.is_scc,
-            }
-        } else {
-            let scc = track.fidelity.is_scc_hint();
-            write_fullres_dct_refinement_tile(
-                reference,
-                bgra,
-                width,
-                x0,
-                y0,
-                tw,
-                th,
-                scc,
-                policy.allow_aq,
-                policy.quant.0,
-                policy.quant.1,
-                out,
-            );
-            TileFidelity::FullDct {
-                q: policy.quality,
-                scc,
-            }
-        };
+        track.fidelity = write_sharpened_tile(
+            self.spectral_pending.remove(&tidx),
+            track.fidelity.is_scc_hint(),
+            policy.allow_aq,
+            policy.quality,
+            policy.quant,
+            reference,
+            bgra,
+            width,
+            (x0, y0, tw, th),
+            out,
+        );
         track.motion_streak = 0;
         tail.used_lossy = true;
     }
