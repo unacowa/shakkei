@@ -1,6 +1,6 @@
 //! Integer transforms, forward and inverse, with the order their coefficients are sent in.
 
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 // Orthonormal 8-point DCT basis constants scaled by 16384 (1 << 14):
 // C4 = round(1/sqrt(8) * 16384) = round(0.5 * cos(4*pi/16) * 16384) = 5793
@@ -91,37 +91,15 @@ pub(super) fn idct_1d(x: [i32; 8], shift: u32) -> [i32; 8] {
 
 /// Forward 2D 8x8 integer DCT. Input values are in `[-255, 255]`.
 pub fn dct_8x8(input: &[i32; 64]) -> [i32; 64] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { simd::avx2::dct_8x8(input) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            return unsafe { simd::neon::dct_8x8(input) };
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(dct_8x8(input));
+    try_neon!(dct_8x8(input));
     simd::dct_8x8_scalar(input)
 }
 
 /// Inverse 2D 8x8 integer DCT.
 pub fn idct_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { simd::avx2::idct_8x8(coeffs) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            return unsafe { simd::neon::idct_8x8(coeffs) };
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(idct_8x8(coeffs));
+    try_neon!(idct_8x8(coeffs));
     simd::idct_8x8_scalar(coeffs)
 }
 

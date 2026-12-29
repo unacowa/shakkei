@@ -6,16 +6,38 @@
 //! Because `SmartTile` relies on zero encoder/decoder reference drift across `x86_64` and `aarch64`,
 //! these kernels use exact 32-bit fixed-point arithmetic matching the scalar definitions.
 
-#![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-
 use super::color::{rgb_to_ycbcr, ycbcr_to_rgb};
 use super::dct::{dct_1d, idct_1d, C1, C2, C3, C4, C5, C6, C7};
+
+/// `return` what the AVX2 kernel does, if the CPU can run it.
+macro_rules! try_avx2 {
+    ($kernel:ident($($arg:expr),* $(,)?)) => {
+        #[cfg(target_arch = "x86_64")]
+        if crate::smart_tile::use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2, and nothing else is needed.
+            return unsafe { crate::smart_tile::simd::avx2::$kernel($($arg),*) };
+        }
+    };
+}
+
+/// `return` what the NEON kernel does, on aarch64.
+macro_rules! try_neon {
+    ($kernel:ident($($arg:expr),* $(,)?)) => {
+        #[cfg(target_arch = "aarch64")]
+        if crate::smart_tile::use_simd() {
+            // SAFETY: every aarch64 CPU that Linux runs on has NEON.
+            return unsafe { crate::smart_tile::simd::neon::$kernel($($arg),*) };
+        }
+    };
+}
+
+pub(super) use {try_avx2, try_neon};
 
 // ---------------------------------------------------------------------------
 // Scalar reference implementations (exposed for fallback & bit-exactness tests)
 // ---------------------------------------------------------------------------
 
-pub fn dct_8x8_scalar(input: &[i32; 64]) -> [i32; 64] {
+pub(crate) fn dct_8x8_scalar(input: &[i32; 64]) -> [i32; 64] {
     let mut tmp = [0i32; 64];
     for r in 0..8 {
         let off = r * 8;
@@ -56,7 +78,7 @@ pub fn dct_8x8_scalar(input: &[i32; 64]) -> [i32; 64] {
     out
 }
 
-pub fn idct_8x8_scalar(coeffs: &[i32; 64]) -> [i32; 64] {
+pub(crate) fn idct_8x8_scalar(coeffs: &[i32; 64]) -> [i32; 64] {
     let mut tmp = [0i32; 64];
     for c in 0..8 {
         let col = idct_1d(
@@ -97,8 +119,7 @@ pub fn idct_8x8_scalar(coeffs: &[i32; 64]) -> [i32; 64] {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn bgra_tile_to_ycbcr420_scalar(
+pub(crate) fn bgra_tile_to_ycbcr420_scalar(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -149,8 +170,7 @@ pub fn bgra_tile_to_ycbcr420_scalar(
 /// Extract a motion-predicted tile from `bgra` at half-pixel coordinates `(x0_hpel, y0_hpel)`
 /// (where `x0_hpel = 2 * sx + hx`, `y0_hpel = 2 * sy + hy`, `hx, hy in {0, 1}`) into padded
 /// 64x64 Y and 32x32 Cb/Cr planes using bit-exact integer bilinear interpolation.
-#[allow(clippy::too_many_arguments)]
-pub fn bgra_tile_to_ycbcr420_hpel_scalar(
+pub(crate) fn bgra_tile_to_ycbcr420_hpel_scalar(
     bgra: &[u8],
     fb_w: u32,
     x0_hpel: u32,
@@ -242,8 +262,7 @@ pub fn bgra_tile_to_ycbcr420_hpel_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ycbcr420_to_bgra_tile_scalar(
+pub(crate) fn ycbcr420_to_bgra_tile_scalar(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
     cr_plane: &[i32; 32 * 32],
@@ -283,8 +302,7 @@ pub fn ycbcr420_to_bgra_tile_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ycbcr420_cfl_to_bgra_tile_scalar(
+pub(crate) fn ycbcr420_cfl_to_bgra_tile_scalar(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
     cr_plane: &[i32; 32 * 32],
@@ -348,8 +366,7 @@ pub fn ycbcr420_cfl_to_bgra_tile_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn bgra_tile_to_ycbcr420_half_scalar(
+pub(crate) fn bgra_tile_to_ycbcr420_half_scalar(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -416,8 +433,7 @@ pub fn bgra_tile_to_ycbcr420_half_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ycbcr420_half_to_bgra_tile_scalar(
+pub(crate) fn ycbcr420_half_to_bgra_tile_scalar(
     y_plane: &[i32; 32 * 32],
     cb_plane: &[i32; 16 * 16],
     cr_plane: &[i32; 16 * 16],
@@ -475,8 +491,7 @@ pub fn ycbcr420_half_to_bgra_tile_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn bgra_tile_to_ycbcr420_quarter_scalar(
+pub(crate) fn bgra_tile_to_ycbcr420_quarter_scalar(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -538,8 +553,7 @@ pub fn bgra_tile_to_ycbcr420_quarter_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ycbcr420_quarter_to_bgra_tile_scalar(
+pub(crate) fn ycbcr420_quarter_to_bgra_tile_scalar(
     y_plane: &[i32; 16 * 16],
     cb_plane: &[i32; 8 * 8],
     cr_plane: &[i32; 8 * 8],
@@ -594,28 +608,7 @@ pub fn ycbcr420_quarter_to_bgra_tile_scalar(
     }
 }
 
-pub fn tile_equals_scalar(
-    a: &[u8],
-    b: &[u8],
-    fb_w: u32,
-    x0: u32,
-    y0: u32,
-    tw: u32,
-    th: u32,
-) -> bool {
-    let stride = fb_w as usize * 4;
-    let row_bytes = tw as usize * 4;
-    for py in 0..(th as usize) {
-        let off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        if a[off..off + row_bytes] != b[off..off + row_bytes] {
-            return false;
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn tile_equals_shifted_scalar(
+pub(crate) fn tile_equals_shifted_scalar(
     src_fb: &[u8],
     dst_fb: &[u8],
     fb_w: u32,
@@ -638,7 +631,14 @@ pub fn tile_equals_shifted_scalar(
     true
 }
 
-pub fn tile_is_opaque_scalar(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> bool {
+pub(crate) fn tile_is_opaque_scalar(
+    bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> bool {
     let stride = fb_w as usize * 4;
     for py in 0..(th as usize) {
         let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
@@ -651,7 +651,7 @@ pub fn tile_is_opaque_scalar(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, 
     true
 }
 
-pub fn count_identical_pixels_scalar(
+pub(crate) fn count_identical_pixels_scalar(
     ref_bgra: &[u8],
     cur_bgra: &[u8],
     fb_w: u32,
@@ -674,7 +674,8 @@ pub fn count_identical_pixels_scalar(
     same
 }
 
-pub fn xor_encode_row_scalar(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
+#[inline(always)]
+pub(crate) fn xor_encode_row_scalar(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + cur_row.len(), 0);
     let dst = &mut out[start..start + cur_row.len()];
@@ -684,13 +685,14 @@ pub fn xor_encode_row_scalar(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u
     }
 }
 
-pub fn xor_decode_row_scalar(dst_row: &mut [u8], src_row: &[u8]) {
+#[inline(always)]
+pub(crate) fn xor_decode_row_scalar(dst_row: &mut [u8], src_row: &[u8]) {
     for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
         *d ^= s;
     }
 }
 
-pub fn deblock_and_sao_plane_scalar(
+pub(crate) fn deblock_and_sao_plane_scalar(
     plane: &mut [i32],
     plane_dim: usize,
     blocks_x: usize,
@@ -791,7 +793,7 @@ pub fn deblock_and_sao_plane_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-pub mod avx2;
+pub(crate) mod avx2;
 
 #[cfg(target_arch = "aarch64")]
-pub mod neon;
+pub(crate) mod neon;

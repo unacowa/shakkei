@@ -8,7 +8,7 @@ use crate::smart_tile::format::{
 };
 use crate::smart_tile::pixels::xor_encode_row;
 use crate::smart_tile::predict::med_predict;
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::screen::{try_write_palette_tile, try_write_text_ramp_core};
@@ -22,23 +22,12 @@ pub(crate) fn count_identical_pixels(
     tw: u32,
     th: u32,
 ) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe {
-                simd::avx2::count_identical_pixels(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th)
-            };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            return unsafe {
-                simd::neon::count_identical_pixels(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th)
-            };
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(count_identical_pixels(
+        ref_bgra, cur_bgra, fb_w, x0, y0, tw, th
+    ));
+    try_neon!(count_identical_pixels(
+        ref_bgra, cur_bgra, fb_w, x0, y0, tw, th
+    ));
     simd::count_identical_pixels_scalar(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th)
 }
 
@@ -93,7 +82,7 @@ fn med_residuals(row: &[u8], above: &[u8], out: &mut [u8]) {
         fn with_avx2(row: &[u8], above: &[u8], out: &mut [u8]) {
             med_residuals_any(row, above, out);
         }
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+        if crate::smart_tile::use_simd() && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2.
             return unsafe { with_avx2(row, above, out) };
         }

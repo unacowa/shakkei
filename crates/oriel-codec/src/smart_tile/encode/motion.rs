@@ -1,6 +1,6 @@
 //! Comparing tiles with moved ones, and searching their motion.
 
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 /// Fast 4-quadrant `32x32` sub-tile motion search for a 64x64 tile when a single tile MV leaves
 /// high residual error (e.g. moving foreground object crossing static background).
@@ -106,23 +106,12 @@ pub(crate) fn tile_equals_shifted(
     tw: u32,
     th: u32,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe {
-                simd::avx2::tile_equals_shifted(src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th)
-            };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            return unsafe {
-                simd::neon::tile_equals_shifted(src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th)
-            };
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(tile_equals_shifted(
+        src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th
+    ));
+    try_neon!(tile_equals_shifted(
+        src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th
+    ));
     simd::tile_equals_shifted_scalar(src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th)
 }
 

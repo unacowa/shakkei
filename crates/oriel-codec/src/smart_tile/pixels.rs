@@ -2,7 +2,7 @@
 
 use crate::pool;
 use crate::smart_tile::format::TILE_SIZE;
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2};
 
 /// In-place rectangular pixel copy (used for lossless scroll acceleration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,48 +191,12 @@ pub(super) fn copy_tile_from_prev(
 }
 
 pub fn xor_encode_row(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::xor_encode_row(ref_row, cur_row, out);
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            unsafe {
-                simd::neon::xor_encode_row(ref_row, cur_row, out);
-            }
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(xor_encode_row(ref_row, cur_row, out));
     simd::xor_encode_row_scalar(ref_row, cur_row, out);
 }
 
 pub fn xor_decode_row(dst_row: &mut [u8], src_row: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::xor_decode_row(dst_row, src_row);
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            unsafe {
-                simd::neon::xor_decode_row(dst_row, src_row);
-            }
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(xor_decode_row(dst_row, src_row));
     simd::xor_decode_row_scalar(dst_row, src_row);
 }
 

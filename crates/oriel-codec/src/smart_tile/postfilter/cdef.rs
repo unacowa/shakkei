@@ -44,7 +44,7 @@ pub(crate) fn build_cdef_lut(strength: i32, damping: i32) -> [i16; 511] {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn cdef_constrain_16_avx2(
+fn cdef_constrain_16_avx2(
     diff: std::arch::x86_64::__m256i,
     thresh_v: std::arch::x86_64::__m256i,
     shift_v: std::arch::x86_64::__m128i,
@@ -61,12 +61,10 @@ unsafe fn cdef_constrain_16_avx2(
 }
 
 /// Process 4 opaque BGRA pixels (`ci..ci+16`) using AVX2, bit-exact with the scalar CDEF loop.
-/// Caller must ensure `ci`, `ci±poff`, `ci±soff` each have 16 readable bytes in `tile_copy`
-/// and `dst` has 16 writable bytes in `bgra`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn cdef_filter_4px_avx2(
+fn cdef_filter_4px_avx2(
     tile_copy: &[u8],
     ci: usize,
     poff: isize,
@@ -81,20 +79,16 @@ unsafe fn cdef_filter_4px_avx2(
     eight: std::arch::x86_64::__m256i,
 ) {
     use std::arch::x86_64::*;
-    let ptr = tile_copy.as_ptr();
-    let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(ptr.add(ci) as *const __m128i));
-    let p1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-        ptr.offset(ci as isize + poff) as *const __m128i
-    ));
-    let p2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-        ptr.offset(ci as isize - poff) as *const __m128i
-    ));
-    let s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-        ptr.offset(ci as isize + soff) as *const __m128i
-    ));
-    let s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-        ptr.offset(ci as isize - soff) as *const __m128i
-    ));
+    let load = |at: usize| {
+        let v = &tile_copy[at..at + 16];
+        // SAFETY: `v` is 16 bytes to read, and the load needs no alignment.
+        _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(v.as_ptr().cast()) })
+    };
+    let c = load(ci);
+    let p1 = load(ci.wrapping_add_signed(poff));
+    let p2 = load(ci.wrapping_sub_signed(poff));
+    let s1 = load(ci.wrapping_add_signed(soff));
+    let s2 = load(ci.wrapping_sub_signed(soff));
 
     let cp1 = cdef_constrain_16_avx2(_mm256_sub_epi16(p1, c), pri_t_v, pri_s_v, zero);
     let cp2 = cdef_constrain_16_avx2(_mm256_sub_epi16(p2, c), pri_t_v, pri_s_v, zero);
@@ -113,12 +107,14 @@ unsafe fn cdef_filter_4px_avx2(
         _mm256_castsi256_si128(out16),
         _mm256_extracti128_si256::<1>(out16),
     );
-    _mm_storeu_si128(bgra.as_mut_ptr().add(dst) as *mut __m128i, packed);
+    let out = &mut bgra[dst..dst + 16];
+    // SAFETY: `out` is 16 bytes to write, and the store needs no alignment.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), packed) };
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn apply_cdef_band_avx2(
+pub(crate) fn apply_cdef_band_avx2(
     bgra: &mut [u8],
     w: usize,
     h: usize,
@@ -356,6 +352,7 @@ pub(crate) fn apply_cdef_band(
     #[cfg(target_arch = "x86_64")]
     {
         if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
             unsafe {
                 apply_cdef_band_avx2(
                     bgra,

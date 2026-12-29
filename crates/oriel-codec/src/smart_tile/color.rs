@@ -1,6 +1,6 @@
 //! BGRA to YCbCr and back, for tiles of full, half and quarter size, with half-pixel motion.
 
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 /// Predicts a 64x64 tile's 4:2:0 YCbCr reference planes from `prev_bgra` using 4 independent
 /// `32x32` quadrant half-pel motion vectors `quad_mvs = [TL, TR, BL, BR]`.
@@ -209,29 +209,12 @@ pub(super) fn bgra_tile_to_ycbcr420(
     cb_plane: &mut [i32; 32 * 32],
     cr_plane: &mut [i32; 32 * 32],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::bgra_tile_to_ycbcr420(
-                    bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
-                );
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            unsafe {
-                simd::neon::bgra_tile_to_ycbcr420(
-                    bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
-                );
-            }
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(bgra_tile_to_ycbcr420(
+        bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane
+    ));
+    try_neon!(bgra_tile_to_ycbcr420(
+        bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane
+    ));
     simd::bgra_tile_to_ycbcr420_scalar(bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane);
 }
 
@@ -249,17 +232,9 @@ pub(super) fn bgra_tile_to_ycbcr420_hpel(
     cb_plane: &mut [i32; 32 * 32],
     cr_plane: &mut [i32; 32 * 32],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::bgra_tile_to_ycbcr420_hpel(
-                    bgra, fb_w, x0_hpel, y0_hpel, tw, th, y_plane, cb_plane, cr_plane,
-                );
-            }
-            return;
-        }
-    }
+    try_avx2!(bgra_tile_to_ycbcr420_hpel(
+        bgra, fb_w, x0_hpel, y0_hpel, tw, th, y_plane, cb_plane, cr_plane
+    ));
     simd::bgra_tile_to_ycbcr420_hpel_scalar(
         bgra, fb_w, x0_hpel, y0_hpel, tw, th, y_plane, cb_plane, cr_plane,
     );
@@ -280,29 +255,12 @@ pub(super) fn ycbcr420_to_bgra_tile(
     tw: u32,
     th: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::ycbcr420_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
-                );
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            unsafe {
-                simd::neon::ycbcr420_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
-                );
-            }
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(ycbcr420_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th
+    ));
+    try_neon!(ycbcr420_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th
+    ));
     simd::ycbcr420_to_bgra_tile_scalar(
         y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
     );
@@ -323,31 +281,12 @@ pub(super) fn ycbcr420_cfl_to_bgra_tile(
     tw: u32,
     th: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::ycbcr420_cfl_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0,
-                    tw, th,
-                );
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            unsafe {
-                simd::neon::ycbcr420_cfl_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0,
-                    tw, th,
-                );
-            }
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(ycbcr420_cfl_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw, th
+    ));
+    try_neon!(ycbcr420_cfl_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw, th
+    ));
     simd::ycbcr420_cfl_to_bgra_tile_scalar(
         y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw, th,
     );
@@ -432,17 +371,9 @@ pub(super) fn bgra_tile_to_ycbcr420_half(
     cb_plane: &mut [i32; 16 * 16],
     cr_plane: &mut [i32; 16 * 16],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::bgra_tile_to_ycbcr420_half(
-                    bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
-                );
-            }
-            return;
-        }
-    }
+    try_avx2!(bgra_tile_to_ycbcr420_half(
+        bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane
+    ));
     simd::bgra_tile_to_ycbcr420_half_scalar(
         bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
     );
@@ -463,17 +394,9 @@ pub(super) fn ycbcr420_half_to_bgra_tile(
     tw: u32,
     th: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::ycbcr420_half_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
-                );
-            }
-            return;
-        }
-    }
+    try_avx2!(ycbcr420_half_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th
+    ));
     simd::ycbcr420_half_to_bgra_tile_scalar(
         y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
     );
@@ -523,17 +446,9 @@ pub(super) fn bgra_tile_to_ycbcr420_quarter(
     cb_plane: &mut [i32; 8 * 8],
     cr_plane: &mut [i32; 8 * 8],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::bgra_tile_to_ycbcr420_quarter(
-                    bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
-                );
-            }
-            return;
-        }
-    }
+    try_avx2!(bgra_tile_to_ycbcr420_quarter(
+        bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane
+    ));
     simd::bgra_tile_to_ycbcr420_quarter_scalar(
         bgra, fb_w, x0, y0, tw, th, y_plane, cb_plane, cr_plane,
     );
@@ -554,17 +469,9 @@ pub(super) fn ycbcr420_quarter_to_bgra_tile(
     tw: u32,
     th: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::ycbcr420_quarter_to_bgra_tile(
-                    y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
-                );
-            }
-            return;
-        }
-    }
+    try_avx2!(ycbcr420_quarter_to_bgra_tile(
+        y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th
+    ));
     simd::ycbcr420_quarter_to_bgra_tile_scalar(
         y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
     );

@@ -219,6 +219,7 @@ fn cdef_avx2_matches_scalar_lut_bit_exact() {
         let base_pri = (((70i32 - quality as i32) * 12) / 50).clamp(2, 12);
         let mut avx = base.clone();
         let mut scalar = base.clone();
+        // SAFETY: the CPU has AVX2, as checked above.
         unsafe {
             apply_cdef_band_avx2(&mut avx, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
         }

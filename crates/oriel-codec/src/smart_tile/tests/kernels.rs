@@ -296,7 +296,7 @@ fn simd_kernels_match_scalar_bit_for_bit() {
         assert!(tile_equals(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th));
         assert_eq!(
             tile_equals(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th),
-            simd::tile_equals_scalar(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th)
+            simd::tile_equals_shifted_scalar(&src_bgra, &other_bgra, fb_w, 4, 4, 4, 4, tw, th)
         );
         assert_eq!(
             count_identical_pixels(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th),
@@ -313,7 +313,7 @@ fn simd_kernels_match_scalar_bit_for_bit() {
     for &(tw, th) in &[(64u32, 64u32), (61, 47), (15, 9)] {
         assert_eq!(
             tile_equals(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th),
-            simd::tile_equals_scalar(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th)
+            simd::tile_equals_shifted_scalar(&src_bgra, &other_bgra, fb_w, 4, 4, 4, 4, tw, th)
         );
         assert_eq!(
             count_identical_pixels(&src_bgra, &other_bgra, fb_w, 4, 4, tw, th),

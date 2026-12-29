@@ -1,9 +1,60 @@
 use super::*;
 use std::arch::x86_64::*;
 
+/// The 8 values of `v` from `at`.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn transpose_8x8_epi32(
+fn load(v: &[i32], at: usize) -> __m256i {
+    let v = &v[at..at + 8];
+    // SAFETY: `v` is 32 bytes to read, and the load needs no alignment.
+    unsafe { _mm256_loadu_si256(v.as_ptr().cast()) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store(v: &mut [i32], at: usize, x: __m256i) {
+    let v = &mut v[at..at + 8];
+    // SAFETY: `v` is 32 bytes to write, and the store needs no alignment.
+    unsafe { _mm256_storeu_si256(v.as_mut_ptr().cast(), x) }
+}
+
+/// The 4 values of `v` from `at`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load4(v: &[i32], at: usize) -> __m128i {
+    let v = &v[at..at + 4];
+    // SAFETY: `v` is 16 bytes to read, and the load needs no alignment.
+    unsafe { _mm_loadu_si128(v.as_ptr().cast()) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store4(v: &mut [i32], at: usize, x: __m128i) {
+    let v = &mut v[at..at + 4];
+    // SAFETY: `v` is 16 bytes to write, and the store needs no alignment.
+    unsafe { _mm_storeu_si128(v.as_mut_ptr().cast(), x) }
+}
+
+/// The 32 bytes of `v` from `at`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_bytes(v: &[u8], at: usize) -> __m256i {
+    let v = &v[at..at + 32];
+    // SAFETY: `v` is 32 bytes to read, and the load needs no alignment.
+    unsafe { _mm256_loadu_si256(v.as_ptr().cast()) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store_bytes(v: &mut [u8], at: usize, x: __m256i) {
+    let v = &mut v[at..at + 32];
+    // SAFETY: `v` is 32 bytes to write, and the store needs no alignment.
+    unsafe { _mm256_storeu_si256(v.as_mut_ptr().cast(), x) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn transpose_8x8_epi32(
     r0: &mut __m256i,
     r1: &mut __m256i,
     r2: &mut __m256i,
@@ -43,7 +94,7 @@ unsafe fn transpose_8x8_epi32(
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn dct_1d_8cols(
+fn dct_1d_8cols(
     r0: &mut __m256i,
     r1: &mut __m256i,
     r2: &mut __m256i,
@@ -150,7 +201,7 @@ unsafe fn dct_1d_8cols(
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn idct_1d_8cols(
+fn idct_1d_8cols(
     r0: &mut __m256i,
     r1: &mut __m256i,
     r2: &mut __m256i,
@@ -228,16 +279,15 @@ unsafe fn idct_1d_8cols(
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn dct_8x8(input: &[i32; 64]) -> [i32; 64] {
-    let p = input.as_ptr();
-    let mut r0 = _mm256_loadu_si256(p as *const __m256i);
-    let mut r1 = _mm256_loadu_si256(p.add(8) as *const __m256i);
-    let mut r2 = _mm256_loadu_si256(p.add(16) as *const __m256i);
-    let mut r3 = _mm256_loadu_si256(p.add(24) as *const __m256i);
-    let mut r4 = _mm256_loadu_si256(p.add(32) as *const __m256i);
-    let mut r5 = _mm256_loadu_si256(p.add(40) as *const __m256i);
-    let mut r6 = _mm256_loadu_si256(p.add(48) as *const __m256i);
-    let mut r7 = _mm256_loadu_si256(p.add(56) as *const __m256i);
+pub(crate) fn dct_8x8(input: &[i32; 64]) -> [i32; 64] {
+    let mut r0 = load(input, 0);
+    let mut r1 = load(input, 8);
+    let mut r2 = load(input, 16);
+    let mut r3 = load(input, 24);
+    let mut r4 = load(input, 32);
+    let mut r5 = load(input, 40);
+    let mut r6 = load(input, 48);
+    let mut r7 = load(input, 56);
 
     // Transpose rows -> columns so 8-lane vertical butterfly computes all 8 1D row DCTs at once.
     transpose_8x8_epi32(
@@ -256,29 +306,27 @@ pub unsafe fn dct_8x8(input: &[i32; 64]) -> [i32; 64] {
     );
 
     let mut out = [0i32; 64];
-    let op = out.as_mut_ptr();
-    _mm256_storeu_si256(op as *mut __m256i, r0);
-    _mm256_storeu_si256(op.add(8) as *mut __m256i, r1);
-    _mm256_storeu_si256(op.add(16) as *mut __m256i, r2);
-    _mm256_storeu_si256(op.add(24) as *mut __m256i, r3);
-    _mm256_storeu_si256(op.add(32) as *mut __m256i, r4);
-    _mm256_storeu_si256(op.add(40) as *mut __m256i, r5);
-    _mm256_storeu_si256(op.add(48) as *mut __m256i, r6);
-    _mm256_storeu_si256(op.add(56) as *mut __m256i, r7);
+    store(&mut out, 0, r0);
+    store(&mut out, 8, r1);
+    store(&mut out, 16, r2);
+    store(&mut out, 24, r3);
+    store(&mut out, 32, r4);
+    store(&mut out, 40, r5);
+    store(&mut out, 48, r6);
+    store(&mut out, 56, r7);
     out
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn idct_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
-    let p = coeffs.as_ptr();
-    let mut r0 = _mm256_loadu_si256(p as *const __m256i);
-    let mut r1 = _mm256_loadu_si256(p.add(8) as *const __m256i);
-    let mut r2 = _mm256_loadu_si256(p.add(16) as *const __m256i);
-    let mut r3 = _mm256_loadu_si256(p.add(24) as *const __m256i);
-    let mut r4 = _mm256_loadu_si256(p.add(32) as *const __m256i);
-    let mut r5 = _mm256_loadu_si256(p.add(40) as *const __m256i);
-    let mut r6 = _mm256_loadu_si256(p.add(48) as *const __m256i);
-    let mut r7 = _mm256_loadu_si256(p.add(56) as *const __m256i);
+pub(crate) fn idct_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
+    let mut r0 = load(coeffs, 0);
+    let mut r1 = load(coeffs, 8);
+    let mut r2 = load(coeffs, 16);
+    let mut r3 = load(coeffs, 24);
+    let mut r4 = load(coeffs, 32);
+    let mut r5 = load(coeffs, 40);
+    let mut r6 = load(coeffs, 48);
+    let mut r7 = load(coeffs, 56);
 
     // 1. 1D IDCT along columns (shift = 11)
     idct_1d_8cols(
@@ -297,21 +345,20 @@ pub unsafe fn idct_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
     );
 
     let mut out = [0i32; 64];
-    let op = out.as_mut_ptr();
-    _mm256_storeu_si256(op as *mut __m256i, r0);
-    _mm256_storeu_si256(op.add(8) as *mut __m256i, r1);
-    _mm256_storeu_si256(op.add(16) as *mut __m256i, r2);
-    _mm256_storeu_si256(op.add(24) as *mut __m256i, r3);
-    _mm256_storeu_si256(op.add(32) as *mut __m256i, r4);
-    _mm256_storeu_si256(op.add(40) as *mut __m256i, r5);
-    _mm256_storeu_si256(op.add(48) as *mut __m256i, r6);
-    _mm256_storeu_si256(op.add(56) as *mut __m256i, r7);
+    store(&mut out, 0, r0);
+    store(&mut out, 8, r1);
+    store(&mut out, 16, r2);
+    store(&mut out, 24, r3);
+    store(&mut out, 32, r4);
+    store(&mut out, 40, r5);
+    store(&mut out, 48, r6);
+    store(&mut out, 56, r7);
     out
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn rgb_to_ycbcr_8px(b: __m256i, g: __m256i, r: __m256i) -> (__m256i, __m256i, __m256i) {
+fn rgb_to_ycbcr_8px(b: __m256i, g: __m256i, r: __m256i) -> (__m256i, __m256i, __m256i) {
     let zero = _mm256_setzero_si256();
     let max255 = _mm256_set1_epi32(255);
     let c128 = _mm256_set1_epi32(128);
@@ -356,8 +403,7 @@ unsafe fn rgb_to_ycbcr_8px(b: __m256i, g: __m256i, r: __m256i) -> (__m256i, __m2
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn bgra_tile_to_ycbcr420(
+pub(crate) fn bgra_tile_to_ycbcr420(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -380,19 +426,19 @@ pub unsafe fn bgra_tile_to_ycbcr420(
 
     for py in 0..64usize {
         let sy = (y0 as usize) + py.min(th as usize - 1);
-        let row_ptr = bgra.as_ptr().add(sy * stride + (x0 as usize) * 4);
+        let row = &bgra[sy * stride + (x0 as usize) * 4..][..256];
         let out_row = py * 64;
         for chunk in 0..8usize {
             let px = chunk * 8;
-            let pix = _mm256_loadu_si256(row_ptr.add(px * 4) as *const __m256i);
+            let pix = load_bytes(row, px * 4);
             let b = _mm256_and_si256(pix, mask_ff);
             let g = _mm256_and_si256(_mm256_srli_epi32(pix, 8), mask_ff);
             let r = _mm256_and_si256(_mm256_srli_epi32(pix, 16), mask_ff);
             let (y, cb, cr) = rgb_to_ycbcr_8px(b, g, r);
             let dst_off = out_row + px;
-            _mm256_storeu_si256(y_plane.as_mut_ptr().add(dst_off) as *mut __m256i, y);
-            _mm256_storeu_si256(cb_full.as_mut_ptr().add(dst_off) as *mut __m256i, cb);
-            _mm256_storeu_si256(cr_full.as_mut_ptr().add(dst_off) as *mut __m256i, cr);
+            store(y_plane, dst_off, y);
+            store(&mut cb_full, dst_off, cb);
+            store(&mut cr_full, dst_off, cr);
         }
     }
 
@@ -407,38 +453,31 @@ pub unsafe fn bgra_tile_to_ycbcr420(
             let src_off1 = r1 + cx * 2;
 
             // Load 16 horizontal samples as two 8-lane vectors and sum adjacent pairs via hadd + permute.
-            let cb_0a = _mm256_loadu_si256(cb_full.as_ptr().add(src_off0) as *const __m256i);
-            let cb_0b = _mm256_loadu_si256(cb_full.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cb_1a = _mm256_loadu_si256(cb_full.as_ptr().add(src_off1) as *const __m256i);
-            let cb_1b = _mm256_loadu_si256(cb_full.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cb_0a = load(&cb_full, src_off0);
+            let cb_0b = load(&cb_full, src_off0 + 8);
+            let cb_1a = load(&cb_full, src_off1);
+            let cb_1b = load(&cb_full, src_off1 + 8);
             let cb_v0 = _mm256_add_epi32(cb_0a, cb_1a);
             let cb_v1 = _mm256_add_epi32(cb_0b, cb_1b);
             let cb_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cb_v0, cb_v1), 0xD8);
             let cb_avg = _mm256_srai_epi32(_mm256_add_epi32(cb_h, two), 2);
-            _mm256_storeu_si256(
-                cb_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cb_avg,
-            );
+            store(cb_plane, out_base + cx, cb_avg);
 
-            let cr_0a = _mm256_loadu_si256(cr_full.as_ptr().add(src_off0) as *const __m256i);
-            let cr_0b = _mm256_loadu_si256(cr_full.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cr_1a = _mm256_loadu_si256(cr_full.as_ptr().add(src_off1) as *const __m256i);
-            let cr_1b = _mm256_loadu_si256(cr_full.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cr_0a = load(&cr_full, src_off0);
+            let cr_0b = load(&cr_full, src_off0 + 8);
+            let cr_1a = load(&cr_full, src_off1);
+            let cr_1b = load(&cr_full, src_off1 + 8);
             let cr_v0 = _mm256_add_epi32(cr_0a, cr_1a);
             let cr_v1 = _mm256_add_epi32(cr_0b, cr_1b);
             let cr_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cr_v0, cr_v1), 0xD8);
             let cr_avg = _mm256_srai_epi32(_mm256_add_epi32(cr_h, two), 2);
-            _mm256_storeu_si256(
-                cr_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cr_avg,
-            );
+            store(cr_plane, out_base + cx, cr_avg);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn bgra_tile_to_ycbcr420_hpel(
+pub(crate) fn bgra_tile_to_ycbcr420_hpel(
     bgra: &[u8],
     fb_w: u32,
     x0_hpel: u32,
@@ -472,23 +511,19 @@ pub unsafe fn bgra_tile_to_ycbcr420_hpel(
 
     for py in 0..64usize {
         let cy1 = (py + hy).min(63);
-        let row0_ptr = bgra
-            .as_ptr()
-            .add((sy as usize + py) * stride + (sx as usize) * 4);
-        let row1_ptr = bgra
-            .as_ptr()
-            .add((sy as usize + cy1) * stride + (sx as usize) * 4);
+        let row0 = &bgra[(sy as usize + py) * stride + (sx as usize) * 4..][..256];
+        let row1 = &bgra[(sy as usize + cy1) * stride + (sx as usize) * 4..][..256];
         let out_row = py * 64;
         for chunk in 0..8usize {
             let px = chunk * 8;
-            let pix00 = _mm256_loadu_si256(row0_ptr.add(px * 4) as *const __m256i);
+            let pix00 = load_bytes(row0, px * 4);
             let b00 = _mm256_and_si256(pix00, mask_ff);
             let g00 = _mm256_and_si256(_mm256_srli_epi32(pix00, 8), mask_ff);
             let r00 = _mm256_and_si256(_mm256_srli_epi32(pix00, 16), mask_ff);
 
             let (b, g, r) = if hx == 1 && hy == 0 {
                 let pix01 = if chunk < 7 {
-                    _mm256_loadu_si256(row0_ptr.add((px + 1) * 4) as *const __m256i)
+                    load_bytes(row0, (px + 1) * 4)
                 } else {
                     let perm = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
                     _mm256_permutevar8x32_epi32(pix00, perm)
@@ -502,7 +537,7 @@ pub unsafe fn bgra_tile_to_ycbcr420_hpel(
                     _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(r00, r01), one), 1),
                 )
             } else if hx == 0 && hy == 1 {
-                let pix10 = _mm256_loadu_si256(row1_ptr.add(px * 4) as *const __m256i);
+                let pix10 = load_bytes(row1, px * 4);
                 let b10 = _mm256_and_si256(pix10, mask_ff);
                 let g10 = _mm256_and_si256(_mm256_srli_epi32(pix10, 8), mask_ff);
                 let r10 = _mm256_and_si256(_mm256_srli_epi32(pix10, 16), mask_ff);
@@ -512,11 +547,11 @@ pub unsafe fn bgra_tile_to_ycbcr420_hpel(
                     _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(r00, r10), one), 1),
                 )
             } else {
-                let pix10 = _mm256_loadu_si256(row1_ptr.add(px * 4) as *const __m256i);
+                let pix10 = load_bytes(row1, px * 4);
                 let (pix01, pix11) = if chunk < 7 {
                     (
-                        _mm256_loadu_si256(row0_ptr.add((px + 1) * 4) as *const __m256i),
-                        _mm256_loadu_si256(row1_ptr.add((px + 1) * 4) as *const __m256i),
+                        load_bytes(row0, (px + 1) * 4),
+                        load_bytes(row1, (px + 1) * 4),
                     )
                 } else {
                     let perm = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
@@ -560,9 +595,9 @@ pub unsafe fn bgra_tile_to_ycbcr420_hpel(
             };
             let (y, cb, cr) = rgb_to_ycbcr_8px(b, g, r);
             let dst_off = out_row + px;
-            _mm256_storeu_si256(y_plane.as_mut_ptr().add(dst_off) as *mut __m256i, y);
-            _mm256_storeu_si256(cb_full.as_mut_ptr().add(dst_off) as *mut __m256i, cb);
-            _mm256_storeu_si256(cr_full.as_mut_ptr().add(dst_off) as *mut __m256i, cr);
+            store(y_plane, dst_off, y);
+            store(&mut cb_full, dst_off, cb);
+            store(&mut cr_full, dst_off, cr);
         }
     }
 
@@ -575,38 +610,31 @@ pub unsafe fn bgra_tile_to_ycbcr420_hpel(
             let src_off0 = r0 + cx * 2;
             let src_off1 = r1 + cx * 2;
 
-            let cb_0a = _mm256_loadu_si256(cb_full.as_ptr().add(src_off0) as *const __m256i);
-            let cb_0b = _mm256_loadu_si256(cb_full.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cb_1a = _mm256_loadu_si256(cb_full.as_ptr().add(src_off1) as *const __m256i);
-            let cb_1b = _mm256_loadu_si256(cb_full.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cb_0a = load(&cb_full, src_off0);
+            let cb_0b = load(&cb_full, src_off0 + 8);
+            let cb_1a = load(&cb_full, src_off1);
+            let cb_1b = load(&cb_full, src_off1 + 8);
             let cb_v0 = _mm256_add_epi32(cb_0a, cb_1a);
             let cb_v1 = _mm256_add_epi32(cb_0b, cb_1b);
             let cb_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cb_v0, cb_v1), 0xD8);
             let cb_avg = _mm256_srai_epi32(_mm256_add_epi32(cb_h, two), 2);
-            _mm256_storeu_si256(
-                cb_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cb_avg,
-            );
+            store(cb_plane, out_base + cx, cb_avg);
 
-            let cr_0a = _mm256_loadu_si256(cr_full.as_ptr().add(src_off0) as *const __m256i);
-            let cr_0b = _mm256_loadu_si256(cr_full.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cr_1a = _mm256_loadu_si256(cr_full.as_ptr().add(src_off1) as *const __m256i);
-            let cr_1b = _mm256_loadu_si256(cr_full.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cr_0a = load(&cr_full, src_off0);
+            let cr_0b = load(&cr_full, src_off0 + 8);
+            let cr_1a = load(&cr_full, src_off1);
+            let cr_1b = load(&cr_full, src_off1 + 8);
             let cr_v0 = _mm256_add_epi32(cr_0a, cr_1a);
             let cr_v1 = _mm256_add_epi32(cr_0b, cr_1b);
             let cr_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cr_v0, cr_v1), 0xD8);
             let cr_avg = _mm256_srai_epi32(_mm256_add_epi32(cr_h, two), 2);
-            _mm256_storeu_si256(
-                cr_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cr_avg,
-            );
+            store(cr_plane, out_base + cx, cr_avg);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn ycbcr420_to_bgra_tile(
+pub(crate) fn ycbcr420_to_bgra_tile(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
     cr_plane: &[i32; 32 * 32],
@@ -636,18 +664,16 @@ pub unsafe fn ycbcr420_to_bgra_tile(
     let dup_idx = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
 
     for py in 0..(th as usize) {
-        let dst_row = bgra
-            .as_mut_ptr()
-            .add((y0 as usize + py) * stride + (x0 as usize) * 4);
-        let y_row = y_plane.as_ptr().add(py * 64);
+        let dst_row = &mut bgra[(y0 as usize + py) * stride + (x0 as usize) * 4..][..256];
+        let y_row = &y_plane[py * 64..][..64];
         let c_row = (py >> 1) * 32;
         for chunk in 0..8usize {
             let px = chunk * 8;
-            let y = _mm256_loadu_si256(y_row.add(px) as *const __m256i);
+            let y = load(y_row, px);
 
             // Load 4 chroma samples and duplicate each horizontally -> [c0, c0, c1, c1, c2, c2, c3, c3]
-            let cb4 = _mm_loadu_si128(cb_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
-            let cr4 = _mm_loadu_si128(cr_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
+            let cb4 = load4(cb_plane, c_row + (px >> 1));
+            let cr4 = load4(cr_plane, c_row + (px >> 1));
             let cb = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cb4), dup_idx);
             let cr = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cr4), dup_idx);
 
@@ -679,8 +705,7 @@ pub unsafe fn ycbcr420_to_bgra_tile(
 
             let a_shifted = match a_plane {
                 Some(ap) => {
-                    let a_load =
-                        _mm256_loadu_si256(ap.as_ptr().add(py * 64 + px) as *const __m256i);
+                    let a_load = load(ap, py * 64 + px);
                     let av = _mm256_min_epi32(_mm256_max_epi32(a_load, zero), max255);
                     r = _mm256_min_epi32(r, av);
                     g = _mm256_min_epi32(g, av);
@@ -694,14 +719,13 @@ pub unsafe fn ycbcr420_to_bgra_tile(
                 _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
                 _mm256_or_si256(_mm256_slli_epi32(r, 16), a_shifted),
             );
-            _mm256_storeu_si256(dst_row.add(px * 4) as *mut __m256i, bgra_px);
+            store_bytes(dst_row, px * 4, bgra_px);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn ycbcr420_cfl_to_bgra_tile(
+pub(crate) fn ycbcr420_cfl_to_bgra_tile(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
     cr_plane: &[i32; 32 * 32],
@@ -738,24 +762,22 @@ pub unsafe fn ycbcr420_cfl_to_bgra_tile(
     let dup_idx = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
 
     for py in 0..(th as usize) {
-        let dst_row = bgra
-            .as_mut_ptr()
-            .add((y0 as usize + py) * stride + (x0 as usize) * 4);
+        let dst_row = &mut bgra[(y0 as usize + py) * stride + (x0 as usize) * 4..][..256];
         let partner_py = (py ^ 1).min(max_y);
-        let y_row = y_plane.as_ptr().add(py * 64);
-        let y_pair_row = y_plane.as_ptr().add(partner_py * 64);
+        let y_row = &y_plane[py * 64..][..64];
+        let y_pair_row = &y_plane[partner_py * 64..][..64];
         let c_row = (py >> 1) * 32;
         for chunk in 0..8usize {
             let px = chunk * 8;
-            let y = _mm256_loadu_si256(y_row.add(px) as *const __m256i);
-            let y_pair = _mm256_loadu_si256(y_pair_row.add(px) as *const __m256i);
+            let y = load(y_row, px);
+            let y_pair = load(y_pair_row, px);
             let vsum = _mm256_add_epi32(y, y_pair);
             let vswap = _mm256_shuffle_epi32(vsum, 0xB1);
             let y_avg = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(vsum, vswap), two), 2);
             let y_ac = _mm256_sub_epi32(y, y_avg);
 
-            let cb4 = _mm_loadu_si128(cb_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
-            let cr4 = _mm_loadu_si128(cr_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
+            let cb4 = load4(cb_plane, c_row + (px >> 1));
+            let cr4 = load4(cr_plane, c_row + (px >> 1));
             let cb_base = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cb4), dup_idx);
             let cr_base = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cr4), dup_idx);
 
@@ -798,8 +820,7 @@ pub unsafe fn ycbcr420_cfl_to_bgra_tile(
 
             let a_shifted = match a_plane {
                 Some(ap) => {
-                    let a_load =
-                        _mm256_loadu_si256(ap.as_ptr().add(py * 64 + px) as *const __m256i);
+                    let a_load = load(ap, py * 64 + px);
                     let av = _mm256_min_epi32(_mm256_max_epi32(a_load, zero), max255);
                     r = _mm256_min_epi32(r, av);
                     g = _mm256_min_epi32(g, av);
@@ -813,14 +834,13 @@ pub unsafe fn ycbcr420_cfl_to_bgra_tile(
                 _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
                 _mm256_or_si256(_mm256_slli_epi32(r, 16), a_shifted),
             );
-            _mm256_storeu_si256(dst_row.add(px * 4) as *mut __m256i, bgra_px);
+            store_bytes(dst_row, px * 4, bgra_px);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn bgra_tile_to_ycbcr420_half(
+pub(crate) fn bgra_tile_to_ycbcr420_half(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -845,17 +865,17 @@ pub unsafe fn bgra_tile_to_ycbcr420_half(
     for hy in 0..32usize {
         let sy0 = (y0 as usize) + (hy * 2).min(max_y);
         let sy1 = (y0 as usize) + (hy * 2 + 1).min(max_y);
-        let row0 = bgra.as_ptr().add(sy0 * stride + (x0 as usize) * 4);
-        let row1 = bgra.as_ptr().add(sy1 * stride + (x0 as usize) * 4);
+        let row0 = &bgra[sy0 * stride + (x0 as usize) * 4..][..256];
+        let row1 = &bgra[sy1 * stride + (x0 as usize) * 4..][..256];
         let out_row = hy * 32;
 
         for chunk in 0..4usize {
             let hx = chunk * 8;
             // Load 16 source pixels from row0 and row1 (64 bytes each)
-            let p0_a = _mm256_loadu_si256(row0.add(hx * 8) as *const __m256i);
-            let p0_b = _mm256_loadu_si256(row0.add(hx * 8 + 32) as *const __m256i);
-            let p1_a = _mm256_loadu_si256(row1.add(hx * 8) as *const __m256i);
-            let p1_b = _mm256_loadu_si256(row1.add(hx * 8 + 32) as *const __m256i);
+            let p0_a = load_bytes(row0, hx * 8);
+            let p0_b = load_bytes(row0, hx * 8 + 32);
+            let p1_a = load_bytes(row1, hx * 8);
+            let p1_b = load_bytes(row1, hx * 8 + 32);
 
             let b0_a = _mm256_and_si256(p0_a, mask_ff);
             let b0_b = _mm256_and_si256(p0_b, mask_ff);
@@ -886,9 +906,9 @@ pub unsafe fn bgra_tile_to_ycbcr420_half(
 
             let (y, cb, cr) = rgb_to_ycbcr_8px(b, g, r);
             let dst_off = out_row + hx;
-            _mm256_storeu_si256(y_plane.as_mut_ptr().add(dst_off) as *mut __m256i, y);
-            _mm256_storeu_si256(cb_half.as_mut_ptr().add(dst_off) as *mut __m256i, cb);
-            _mm256_storeu_si256(cr_half.as_mut_ptr().add(dst_off) as *mut __m256i, cr);
+            store(y_plane, dst_off, y);
+            store(&mut cb_half, dst_off, cb);
+            store(&mut cr_half, dst_off, cr);
         }
     }
 
@@ -902,38 +922,31 @@ pub unsafe fn bgra_tile_to_ycbcr420_half(
             let src_off0 = r0 + cx * 2;
             let src_off1 = r1 + cx * 2;
 
-            let cb_0a = _mm256_loadu_si256(cb_half.as_ptr().add(src_off0) as *const __m256i);
-            let cb_0b = _mm256_loadu_si256(cb_half.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cb_1a = _mm256_loadu_si256(cb_half.as_ptr().add(src_off1) as *const __m256i);
-            let cb_1b = _mm256_loadu_si256(cb_half.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cb_0a = load(&cb_half, src_off0);
+            let cb_0b = load(&cb_half, src_off0 + 8);
+            let cb_1a = load(&cb_half, src_off1);
+            let cb_1b = load(&cb_half, src_off1 + 8);
             let cb_v0 = _mm256_add_epi32(cb_0a, cb_1a);
             let cb_v1 = _mm256_add_epi32(cb_0b, cb_1b);
             let cb_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cb_v0, cb_v1), 0xD8);
             let cb_avg = _mm256_srai_epi32(_mm256_add_epi32(cb_h, two), 2);
-            _mm256_storeu_si256(
-                cb_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cb_avg,
-            );
+            store(cb_plane, out_base + cx, cb_avg);
 
-            let cr_0a = _mm256_loadu_si256(cr_half.as_ptr().add(src_off0) as *const __m256i);
-            let cr_0b = _mm256_loadu_si256(cr_half.as_ptr().add(src_off0 + 8) as *const __m256i);
-            let cr_1a = _mm256_loadu_si256(cr_half.as_ptr().add(src_off1) as *const __m256i);
-            let cr_1b = _mm256_loadu_si256(cr_half.as_ptr().add(src_off1 + 8) as *const __m256i);
+            let cr_0a = load(&cr_half, src_off0);
+            let cr_0b = load(&cr_half, src_off0 + 8);
+            let cr_1a = load(&cr_half, src_off1);
+            let cr_1b = load(&cr_half, src_off1 + 8);
             let cr_v0 = _mm256_add_epi32(cr_0a, cr_1a);
             let cr_v1 = _mm256_add_epi32(cr_0b, cr_1b);
             let cr_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cr_v0, cr_v1), 0xD8);
             let cr_avg = _mm256_srai_epi32(_mm256_add_epi32(cr_h, two), 2);
-            _mm256_storeu_si256(
-                cr_plane.as_mut_ptr().add(out_base + cx) as *mut __m256i,
-                cr_avg,
-            );
+            store(cr_plane, out_base + cx, cr_avg);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn ycbcr420_half_to_bgra_tile(
+pub(crate) fn ycbcr420_half_to_bgra_tile(
     y_plane: &[i32; 32 * 32],
     cb_plane: &[i32; 16 * 16],
     cr_plane: &[i32; 16 * 16],
@@ -976,9 +989,7 @@ pub unsafe fn ycbcr420_half_to_bgra_tile(
 
     let max_hy = (th as usize).div_ceil(2).saturating_sub(1);
     for py in 0..(th as usize) {
-        let dst_row = bgra
-            .as_mut_ptr()
-            .add((y0 as usize + py) * stride + (x0 as usize) * 4);
+        let dst_row = &mut bgra[(y0 as usize + py) * stride + (x0 as usize) * 4..][..256];
         let hy0 = py >> 1;
         let hy1 = if (py & 1) == 0 {
             hy0
@@ -997,10 +1008,8 @@ pub unsafe fn ycbcr420_half_to_bgra_tile(
                 (24usize, perm_hx0_last, perm_hx1_last)
             };
 
-            let y_r0_src =
-                _mm256_loadu_si256(y_plane.as_ptr().add(r0 + load_off) as *const __m256i);
-            let y_r1_src =
-                _mm256_loadu_si256(y_plane.as_ptr().add(r1 + load_off) as *const __m256i);
+            let y_r0_src = load(y_plane, r0 + load_off);
+            let y_r1_src = load(y_plane, r1 + load_off);
 
             let y00 = _mm256_permutevar8x32_epi32(y_r0_src, p_hx0);
             let y01 = _mm256_permutevar8x32_epi32(y_r0_src, p_hx1);
@@ -1047,10 +1056,8 @@ pub unsafe fn ycbcr420_half_to_bgra_tile(
 
             let a_shifted = match a_plane {
                 Some(ap) => {
-                    let a_r0_src =
-                        _mm256_loadu_si256(ap.as_ptr().add(r0 + load_off) as *const __m256i);
-                    let a_r1_src =
-                        _mm256_loadu_si256(ap.as_ptr().add(r1 + load_off) as *const __m256i);
+                    let a_r0_src = load(ap, r0 + load_off);
+                    let a_r1_src = load(ap, r1 + load_off);
                     let a00 = _mm256_permutevar8x32_epi32(a_r0_src, p_hx0);
                     let a01 = _mm256_permutevar8x32_epi32(a_r0_src, p_hx1);
                     let a10 = _mm256_permutevar8x32_epi32(a_r1_src, p_hx0);
@@ -1075,14 +1082,13 @@ pub unsafe fn ycbcr420_half_to_bgra_tile(
                 _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
                 _mm256_or_si256(_mm256_slli_epi32(r, 16), a_shifted),
             );
-            _mm256_storeu_si256(dst_row.add(px * 4) as *mut __m256i, bgra_px);
+            store_bytes(dst_row, px * 4, bgra_px);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn bgra_tile_to_ycbcr420_quarter(
+pub(crate) fn bgra_tile_to_ycbcr420_quarter(
     bgra: &[u8],
     fb_w: u32,
     x0: u32,
@@ -1110,7 +1116,7 @@ pub unsafe fn bgra_tile_to_ycbcr420_quarter(
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn hsum_4x4(
+    fn hsum_4x4(
         s0: __m256i,
         s1: __m256i,
         s2: __m256i,
@@ -1131,10 +1137,10 @@ pub unsafe fn bgra_tile_to_ycbcr420_quarter(
         let sy1 = (y0 as usize) + (base_y + 1).min(max_y);
         let sy2 = (y0 as usize) + (base_y + 2).min(max_y);
         let sy3 = (y0 as usize) + (base_y + 3).min(max_y);
-        let r0 = bgra.as_ptr().add(sy0 * stride + (x0 as usize) * 4);
-        let r1 = bgra.as_ptr().add(sy1 * stride + (x0 as usize) * 4);
-        let r2 = bgra.as_ptr().add(sy2 * stride + (x0 as usize) * 4);
-        let r3 = bgra.as_ptr().add(sy3 * stride + (x0 as usize) * 4);
+        let r0 = &bgra[sy0 * stride + (x0 as usize) * 4..][..256];
+        let r1 = &bgra[sy1 * stride + (x0 as usize) * 4..][..256];
+        let r2 = &bgra[sy2 * stride + (x0 as usize) * 4..][..256];
+        let r3 = &bgra[sy3 * stride + (x0 as usize) * 4..][..256];
         let out_row = qy * 16;
 
         for chunk in 0..2usize {
@@ -1144,10 +1150,10 @@ pub unsafe fn bgra_tile_to_ycbcr420_quarter(
             let mut sr = [_mm256_setzero_si256(); 4];
             for k in 0..4usize {
                 let off = byte_base + k * 32;
-                let p0 = _mm256_loadu_si256(r0.add(off) as *const __m256i);
-                let p1 = _mm256_loadu_si256(r1.add(off) as *const __m256i);
-                let p2 = _mm256_loadu_si256(r2.add(off) as *const __m256i);
-                let p3 = _mm256_loadu_si256(r3.add(off) as *const __m256i);
+                let p0 = load_bytes(r0, off);
+                let p1 = load_bytes(r1, off);
+                let p2 = load_bytes(r2, off);
+                let p3 = load_bytes(r3, off);
 
                 let b01 =
                     _mm256_add_epi32(_mm256_and_si256(p0, mask_ff), _mm256_and_si256(p1, mask_ff));
@@ -1181,9 +1187,9 @@ pub unsafe fn bgra_tile_to_ycbcr420_quarter(
             let r = hsum_4x4(sr[0], sr[1], sr[2], sr[3], perm_quad, eight);
             let (y, cb, cr) = rgb_to_ycbcr_8px(b, g, r);
             let dst_off = out_row + chunk * 8;
-            _mm256_storeu_si256(y_plane.as_mut_ptr().add(dst_off) as *mut __m256i, y);
-            _mm256_storeu_si256(cb_quarter.as_mut_ptr().add(dst_off) as *mut __m256i, cb);
-            _mm256_storeu_si256(cr_quarter.as_mut_ptr().add(dst_off) as *mut __m256i, cr);
+            store(y_plane, dst_off, y);
+            store(&mut cb_quarter, dst_off, cb);
+            store(&mut cr_quarter, dst_off, cr);
         }
     }
 
@@ -1193,31 +1199,30 @@ pub unsafe fn bgra_tile_to_ycbcr420_quarter(
         let r1 = r0 + 16;
         let out_base = cy * 8;
 
-        let cb_0a = _mm256_loadu_si256(cb_quarter.as_ptr().add(r0) as *const __m256i);
-        let cb_0b = _mm256_loadu_si256(cb_quarter.as_ptr().add(r0 + 8) as *const __m256i);
-        let cb_1a = _mm256_loadu_si256(cb_quarter.as_ptr().add(r1) as *const __m256i);
-        let cb_1b = _mm256_loadu_si256(cb_quarter.as_ptr().add(r1 + 8) as *const __m256i);
+        let cb_0a = load(&cb_quarter, r0);
+        let cb_0b = load(&cb_quarter, r0 + 8);
+        let cb_1a = load(&cb_quarter, r1);
+        let cb_1b = load(&cb_quarter, r1 + 8);
         let cb_v0 = _mm256_add_epi32(cb_0a, cb_1a);
         let cb_v1 = _mm256_add_epi32(cb_0b, cb_1b);
         let cb_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cb_v0, cb_v1), 0xD8);
         let cb_avg = _mm256_srai_epi32(_mm256_add_epi32(cb_h, two), 2);
-        _mm256_storeu_si256(cb_plane.as_mut_ptr().add(out_base) as *mut __m256i, cb_avg);
+        store(cb_plane, out_base, cb_avg);
 
-        let cr_0a = _mm256_loadu_si256(cr_quarter.as_ptr().add(r0) as *const __m256i);
-        let cr_0b = _mm256_loadu_si256(cr_quarter.as_ptr().add(r0 + 8) as *const __m256i);
-        let cr_1a = _mm256_loadu_si256(cr_quarter.as_ptr().add(r1) as *const __m256i);
-        let cr_1b = _mm256_loadu_si256(cr_quarter.as_ptr().add(r1 + 8) as *const __m256i);
+        let cr_0a = load(&cr_quarter, r0);
+        let cr_0b = load(&cr_quarter, r0 + 8);
+        let cr_1a = load(&cr_quarter, r1);
+        let cr_1b = load(&cr_quarter, r1 + 8);
         let cr_v0 = _mm256_add_epi32(cr_0a, cr_1a);
         let cr_v1 = _mm256_add_epi32(cr_0b, cr_1b);
         let cr_h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(cr_v0, cr_v1), 0xD8);
         let cr_avg = _mm256_srai_epi32(_mm256_add_epi32(cr_h, two), 2);
-        _mm256_storeu_si256(cr_plane.as_mut_ptr().add(out_base) as *mut __m256i, cr_avg);
+        store(cr_plane, out_base, cr_avg);
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn ycbcr420_quarter_to_bgra_tile(
+pub(crate) fn ycbcr420_quarter_to_bgra_tile(
     y_plane: &[i32; 16 * 16],
     cb_plane: &[i32; 8 * 8],
     cr_plane: &[i32; 8 * 8],
@@ -1251,9 +1256,7 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
 
     let max_qy = (th as usize).div_ceil(4).saturating_sub(1);
     for py in 0..(th as usize) {
-        let dst_row = bgra
-            .as_mut_ptr()
-            .add((y0 as usize + py) * stride + (x0 as usize) * 4);
+        let dst_row = &mut bgra[(y0 as usize + py) * stride + (x0 as usize) * 4..][..256];
         let qy0 = py >> 2;
         let qy1 = (qy0 + 1).min(max_qy);
         let wy = (py & 3) as i32;
@@ -1265,10 +1268,10 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
         let c_row = (qy0 >> 1) * 8;
 
         // Pre-blend the 16 horizontal luma samples vertically (`y_r0 * wy0 + y_r1 * wy`).
-        let y0_lo = _mm256_loadu_si256(y_plane.as_ptr().add(r0) as *const __m256i);
-        let y0_hi = _mm256_loadu_si256(y_plane.as_ptr().add(r0 + 8) as *const __m256i);
-        let y1_lo = _mm256_loadu_si256(y_plane.as_ptr().add(r1) as *const __m256i);
-        let y1_hi = _mm256_loadu_si256(y_plane.as_ptr().add(r1 + 8) as *const __m256i);
+        let y0_lo = load(y_plane, r0);
+        let y0_hi = load(y_plane, r0 + 8);
+        let y1_lo = load(y_plane, r1);
+        let y1_hi = load(y_plane, r1 + 8);
         let yb_lo = _mm256_add_epi32(
             _mm256_mullo_epi32(y0_lo, v_wy0),
             _mm256_mullo_epi32(y1_lo, v_wy),
@@ -1277,15 +1280,15 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
             _mm256_mullo_epi32(y0_hi, v_wy0),
             _mm256_mullo_epi32(y1_hi, v_wy),
         );
-        _mm256_storeu_si256(yb.as_mut_ptr() as *mut __m256i, yb_lo);
-        _mm256_storeu_si256(yb.as_mut_ptr().add(8) as *mut __m256i, yb_hi);
+        store(&mut yb, 0, yb_lo);
+        store(&mut yb, 8, yb_hi);
         yb[16] = yb[15];
 
         if let Some(ap) = a_plane {
-            let a0_lo = _mm256_loadu_si256(ap.as_ptr().add(r0) as *const __m256i);
-            let a0_hi = _mm256_loadu_si256(ap.as_ptr().add(r0 + 8) as *const __m256i);
-            let a1_lo = _mm256_loadu_si256(ap.as_ptr().add(r1) as *const __m256i);
-            let a1_hi = _mm256_loadu_si256(ap.as_ptr().add(r1 + 8) as *const __m256i);
+            let a0_lo = load(ap, r0);
+            let a0_hi = load(ap, r0 + 8);
+            let a1_lo = load(ap, r1);
+            let a1_hi = load(ap, r1 + 8);
             let ab_lo = _mm256_add_epi32(
                 _mm256_mullo_epi32(a0_lo, v_wy0),
                 _mm256_mullo_epi32(a1_lo, v_wy),
@@ -1294,15 +1297,15 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
                 _mm256_mullo_epi32(a0_hi, v_wy0),
                 _mm256_mullo_epi32(a1_hi, v_wy),
             );
-            _mm256_storeu_si256(ab.as_mut_ptr() as *mut __m256i, ab_lo);
-            _mm256_storeu_si256(ab.as_mut_ptr().add(8) as *mut __m256i, ab_hi);
+            store(&mut ab, 0, ab_lo);
+            store(&mut ab, 8, ab_hi);
             ab[16] = ab[15];
         }
 
         for chunk in 0..8usize {
             let px = chunk * 8;
             let load_off = chunk * 2;
-            let y_src = _mm256_loadu_si256(yb.as_ptr().add(load_off) as *const __m256i);
+            let y_src = load(&yb, load_off);
             let y_q0 = _mm256_permutevar8x32_epi32(y_src, perm_qx0);
             let y_q1 = _mm256_permutevar8x32_epi32(y_src, perm_qx1);
             let y = _mm256_srai_epi32(
@@ -1332,7 +1335,7 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
                 _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(y, b_off), zero), max255);
 
             let a_shifted = if a_plane.is_some() {
-                let a_src = _mm256_loadu_si256(ab.as_ptr().add(load_off) as *const __m256i);
+                let a_src = load(&ab, load_off);
                 let a_q0 = _mm256_permutevar8x32_epi32(a_src, perm_qx0);
                 let a_q1 = _mm256_permutevar8x32_epi32(a_src, perm_qx1);
                 let a_val = _mm256_srai_epi32(
@@ -1358,14 +1361,13 @@ pub unsafe fn ycbcr420_quarter_to_bgra_tile(
                 _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
                 _mm256_or_si256(_mm256_slli_epi32(r, 16), a_shifted),
             );
-            _mm256_storeu_si256(dst_row.add(px * 4) as *mut __m256i, bgra_px);
+            store_bytes(dst_row, px * 4, bgra_px);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn tile_equals_shifted(
+pub(crate) fn tile_equals_shifted(
     src_fb: &[u8],
     dst_fb: &[u8],
     fb_w: u32,
@@ -1382,11 +1384,11 @@ pub unsafe fn tile_equals_shifted(
     for py in 0..(th as usize) {
         let s_off = (sy as usize + py) * stride + (sx as usize) * 4;
         let d_off = (dy as usize + py) * stride + (dx as usize) * 4;
-        let sp = src_fb.as_ptr().add(s_off);
-        let dp = dst_fb.as_ptr().add(d_off);
+        let sp = &src_fb[s_off..][..row_bytes];
+        let dp = &dst_fb[d_off..][..row_bytes];
         for c in 0..chunks32 {
-            let va = _mm256_loadu_si256(sp.add(c * 32) as *const __m256i);
-            let vb = _mm256_loadu_si256(dp.add(c * 32) as *const __m256i);
+            let va = load_bytes(sp, c * 32);
+            let vb = load_bytes(dp, c * 32);
             let eq = _mm256_cmpeq_epi8(va, vb);
             if _mm256_movemask_epi8(eq) != -1 {
                 return false;
@@ -1404,16 +1406,16 @@ pub unsafe fn tile_equals_shifted(
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn tile_is_opaque(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> bool {
+pub(crate) fn tile_is_opaque(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> bool {
     let stride = fb_w as usize * 4;
     let pixels = tw as usize;
     let chunks8 = pixels / 8;
     let alpha_mask = _mm256_set1_epi32(-16777216i32); // 0xFF00_0000
     for py in 0..(th as usize) {
         let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        let rp = bgra.as_ptr().add(row_base);
+        let row = &bgra[row_base..][..pixels * 4];
         for c in 0..chunks8 {
-            let v = _mm256_loadu_si256(rp.add(c * 32) as *const __m256i);
+            let v = load_bytes(row, c * 32);
             let masked = _mm256_and_si256(v, alpha_mask);
             let eq = _mm256_cmpeq_epi32(masked, alpha_mask);
             if _mm256_movemask_epi8(eq) != -1 {
@@ -1430,7 +1432,7 @@ pub unsafe fn tile_is_opaque(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, 
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn count_identical_pixels(
+pub(crate) fn count_identical_pixels(
     ref_bgra: &[u8],
     cur_bgra: &[u8],
     fb_w: u32,
@@ -1445,11 +1447,11 @@ pub unsafe fn count_identical_pixels(
     let mut same = 0usize;
     for py in 0..(th as usize) {
         let off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        let rp = ref_bgra.as_ptr().add(off);
-        let cp = cur_bgra.as_ptr().add(off);
+        let rp = &ref_bgra[off..][..pixels * 4];
+        let cp = &cur_bgra[off..][..pixels * 4];
         for c in 0..chunks8 {
-            let vr = _mm256_loadu_si256(rp.add(c * 32) as *const __m256i);
-            let vc = _mm256_loadu_si256(cp.add(c * 32) as *const __m256i);
+            let vr = load_bytes(rp, c * 32);
+            let vc = load_bytes(cp, c * 32);
             let eq = _mm256_cmpeq_epi32(vr, vc);
             let mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
             same += mask.count_ones() as usize;
@@ -1465,56 +1467,18 @@ pub unsafe fn count_identical_pixels(
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn xor_encode_row(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
-    let len = cur_row.len();
-    let start = out.len();
-    out.resize(start + len, 0);
-    let dst = &mut out[start..start + len];
-    let chunks32 = len / 32;
-    let rp = ref_row.as_mut_ptr();
-    let cp = cur_row.as_ptr();
-    let dp = dst.as_mut_ptr();
-
-    for c in 0..chunks32 {
-        let off = c * 32;
-        let vr = _mm256_loadu_si256(rp.add(off) as *const __m256i);
-        let vc = _mm256_loadu_si256(cp.add(off) as *const __m256i);
-        let vx = _mm256_xor_si256(vc, vr);
-        _mm256_storeu_si256(dp.add(off) as *mut __m256i, vx);
-        _mm256_storeu_si256(rp.add(off) as *mut __m256i, vc);
-    }
-    for i in (chunks32 * 32)..len {
-        let c = cur_row[i];
-        dst[i] = c ^ ref_row[i];
-        ref_row[i] = c;
-    }
+pub(crate) fn xor_encode_row(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
+    xor_encode_row_scalar(ref_row, cur_row, out);
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn xor_decode_row(dst_row: &mut [u8], src_row: &[u8]) {
-    let len = dst_row.len();
-    let chunks32 = len / 32;
-    let dp = dst_row.as_mut_ptr();
-    let sp = src_row.as_ptr();
-    for c in 0..chunks32 {
-        let off = c * 32;
-        let vd = _mm256_loadu_si256(dp.add(off) as *const __m256i);
-        let vs = _mm256_loadu_si256(sp.add(off) as *const __m256i);
-        _mm256_storeu_si256(dp.add(off) as *mut __m256i, _mm256_xor_si256(vd, vs));
-    }
-    for i in (chunks32 * 32)..len {
-        dst_row[i] ^= src_row[i];
-    }
+pub(crate) fn xor_decode_row(dst_row: &mut [u8], src_row: &[u8]) {
+    xor_decode_row_scalar(dst_row, src_row);
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn transpose_2x4x4_epi32(
-    r0: &mut __m256i,
-    r1: &mut __m256i,
-    r2: &mut __m256i,
-    r3: &mut __m256i,
-) {
+fn transpose_2x4x4_epi32(r0: &mut __m256i, r1: &mut __m256i, r2: &mut __m256i, r3: &mut __m256i) {
     let t0 = _mm256_unpacklo_epi32(*r0, *r1);
     let t1 = _mm256_unpackhi_epi32(*r0, *r1);
     let t2 = _mm256_unpacklo_epi32(*r2, *r3);
@@ -1527,7 +1491,7 @@ unsafe fn transpose_2x4x4_epi32(
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn deblock_8_lanes_avx2(
+fn deblock_8_lanes_avx2(
     vp1: &mut __m256i,
     vp0: &mut __m256i,
     vq0: &mut __m256i,
@@ -1586,7 +1550,7 @@ unsafe fn deblock_8_lanes_avx2(
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn deblock_and_sao_plane(
+pub(crate) fn deblock_and_sao_plane(
     plane: &mut [i32],
     plane_dim: usize,
     blocks_x: usize,
@@ -1612,23 +1576,21 @@ pub unsafe fn deblock_and_sao_plane(
     let v_tc_half = _mm256_set1_epi32(tc >> 1);
     let v_neg_tc_half = _mm256_set1_epi32(-(tc >> 1));
 
-    let base_ptr = plane.as_mut_ptr();
-
     // 1. Vertical 8x8 block boundaries (8 rows processed simultaneously per boundary via 2x4x4 transpose)
     if blocks_x > 1 {
         for by in 0..blocks_y {
             let y0 = by * 8;
             for bx in 1..blocks_x {
                 let x = bx * 8;
-                let p = base_ptr.add(y0 * plane_dim + x - 2);
-                let r0 = _mm_loadu_si128(p as *const __m128i);
-                let r1 = _mm_loadu_si128(p.add(plane_dim) as *const __m128i);
-                let r2 = _mm_loadu_si128(p.add(plane_dim * 2) as *const __m128i);
-                let r3 = _mm_loadu_si128(p.add(plane_dim * 3) as *const __m128i);
-                let r4 = _mm_loadu_si128(p.add(plane_dim * 4) as *const __m128i);
-                let r5 = _mm_loadu_si128(p.add(plane_dim * 5) as *const __m128i);
-                let r6 = _mm_loadu_si128(p.add(plane_dim * 6) as *const __m128i);
-                let r7 = _mm_loadu_si128(p.add(plane_dim * 7) as *const __m128i);
+                let p = y0 * plane_dim + x - 2;
+                let r0 = load4(plane, p);
+                let r1 = load4(plane, p + plane_dim);
+                let r2 = load4(plane, p + plane_dim * 2);
+                let r3 = load4(plane, p + plane_dim * 3);
+                let r4 = load4(plane, p + plane_dim * 4);
+                let r5 = load4(plane, p + plane_dim * 5);
+                let r6 = load4(plane, p + plane_dim * 6);
+                let r7 = load4(plane, p + plane_dim * 7);
 
                 let mut vp1 = _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r4, 1);
                 let mut vp0 = _mm256_inserti128_si256(_mm256_castsi128_si256(r1), r5, 1);
@@ -1650,35 +1612,14 @@ pub unsafe fn deblock_and_sao_plane(
                 );
                 transpose_2x4x4_epi32(&mut vp1, &mut vp0, &mut vq0, &mut vq1);
 
-                _mm_storeu_si128(p as *mut __m128i, _mm256_castsi256_si128(vp1));
-                _mm_storeu_si128(
-                    p.add(plane_dim) as *mut __m128i,
-                    _mm256_castsi256_si128(vp0),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 2) as *mut __m128i,
-                    _mm256_castsi256_si128(vq0),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 3) as *mut __m128i,
-                    _mm256_castsi256_si128(vq1),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 4) as *mut __m128i,
-                    _mm256_extracti128_si256(vp1, 1),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 5) as *mut __m128i,
-                    _mm256_extracti128_si256(vp0, 1),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 6) as *mut __m128i,
-                    _mm256_extracti128_si256(vq0, 1),
-                );
-                _mm_storeu_si128(
-                    p.add(plane_dim * 7) as *mut __m128i,
-                    _mm256_extracti128_si256(vq1, 1),
-                );
+                store4(plane, p, _mm256_castsi256_si128(vp1));
+                store4(plane, p + plane_dim, _mm256_castsi256_si128(vp0));
+                store4(plane, p + plane_dim * 2, _mm256_castsi256_si128(vq0));
+                store4(plane, p + plane_dim * 3, _mm256_castsi256_si128(vq1));
+                store4(plane, p + plane_dim * 4, _mm256_extracti128_si256(vp1, 1));
+                store4(plane, p + plane_dim * 5, _mm256_extracti128_si256(vp0, 1));
+                store4(plane, p + plane_dim * 6, _mm256_extracti128_si256(vq0, 1));
+                store4(plane, p + plane_dim * 7, _mm256_extracti128_si256(vq1, 1));
             }
         }
     }
@@ -1689,15 +1630,15 @@ pub unsafe fn deblock_and_sao_plane(
             let y = by * 8;
             for bx in 0..blocks_x {
                 let x = bx * 8;
-                let p_p1 = base_ptr.add((y - 2) * plane_dim + x);
-                let p_p0 = base_ptr.add((y - 1) * plane_dim + x);
-                let p_q0 = base_ptr.add(y * plane_dim + x);
-                let p_q1 = base_ptr.add((y + 1) * plane_dim + x);
+                let p_p1 = (y - 2) * plane_dim + x;
+                let p_p0 = (y - 1) * plane_dim + x;
+                let p_q0 = y * plane_dim + x;
+                let p_q1 = (y + 1) * plane_dim + x;
 
-                let mut vp1 = _mm256_loadu_si256(p_p1 as *const __m256i);
-                let mut vp0 = _mm256_loadu_si256(p_p0 as *const __m256i);
-                let mut vq0 = _mm256_loadu_si256(p_q0 as *const __m256i);
-                let mut vq1 = _mm256_loadu_si256(p_q1 as *const __m256i);
+                let mut vp1 = load(plane, p_p1);
+                let mut vp0 = load(plane, p_p0);
+                let mut vq0 = load(plane, p_q0);
+                let mut vq1 = load(plane, p_q1);
 
                 deblock_8_lanes_avx2(
                     &mut vp1,
@@ -1712,10 +1653,10 @@ pub unsafe fn deblock_and_sao_plane(
                     v_neg_tc_half,
                 );
 
-                _mm256_storeu_si256(p_p1 as *mut __m256i, vp1);
-                _mm256_storeu_si256(p_p0 as *mut __m256i, vp0);
-                _mm256_storeu_si256(p_q0 as *mut __m256i, vq0);
-                _mm256_storeu_si256(p_q1 as *mut __m256i, vq1);
+                store(plane, p_p1, vp1);
+                store(plane, p_p0, vp0);
+                store(plane, p_q0, vq0);
+                store(plane, p_q1, vq1);
             }
         }
     }
@@ -1732,10 +1673,9 @@ pub unsafe fn deblock_and_sao_plane(
 
     let active_rows = blocks_y * 8;
     for y in 0..active_rows {
-        let row_ptr = base_ptr.add(y * plane_dim);
         for bx in 0..blocks_x {
-            let ptr = row_ptr.add(bx * 8);
-            let v_cur = _mm256_loadu_si256(ptr as *const __m256i);
+            let at = y * plane_dim + bx * 8;
+            let v_cur = load(plane, at);
             let v_prev = _mm256_permutevar8x32_epi32(v_cur, idx_prev);
             let v_next = _mm256_permutevar8x32_epi32(v_cur, idx_next);
 
@@ -1780,7 +1720,7 @@ pub unsafe fn deblock_and_sao_plane(
                 max_val,
             );
             let res = _mm256_blendv_epi8(_mm256_blendv_epi8(v_cur, sub_val, m_pos), add_val, m_neg);
-            _mm256_storeu_si256(ptr as *mut __m256i, res);
+            store(plane, at, res);
         }
     }
 }

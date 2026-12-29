@@ -8,7 +8,7 @@ use crate::smart_tile::encode::lossless::write_lossless_tile;
 use crate::smart_tile::format::{MODE_FLAG_ALPHA, MODE_PALETTE, MODE_SOLID, MODE_TEXT_RAMP};
 use crate::smart_tile::pixels::fill_bgra_tile_u32;
 use crate::smart_tile::predict::eval_text_ramp_lut;
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 pub(super) const CPU_SCAN_OPAQUE: u8 = 1 << 0;
 
@@ -17,19 +17,8 @@ pub(super) const CPU_SCAN_SOLID: u8 = 1 << 1;
 pub(super) const CPU_SCAN_SCC: u8 = 1 << 2;
 
 pub(crate) fn tile_is_opaque(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { simd::avx2::tile_is_opaque(bgra, fb_w, x0, y0, tw, th) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if use_simd() {
-            return unsafe { simd::neon::tile_is_opaque(bgra, fb_w, x0, y0, tw, th) };
-        }
-    }
-    #[allow(unreachable_code)]
+    try_avx2!(tile_is_opaque(bgra, fb_w, x0, y0, tw, th));
+    try_neon!(tile_is_opaque(bgra, fb_w, x0, y0, tw, th));
     simd::tile_is_opaque_scalar(bgra, fb_w, x0, y0, tw, th)
 }
 
@@ -50,7 +39,7 @@ fn scan_row(row: &[[u8; 4]]) -> RowScan {
         fn with_avx2(row: &[[u8; 4]]) -> RowScan {
             scan_row_any(row)
         }
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+        if crate::smart_tile::use_simd() && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2.
             return unsafe { with_avx2(row) };
         }

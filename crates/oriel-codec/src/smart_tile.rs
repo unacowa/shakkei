@@ -25,7 +25,7 @@ mod postfilter;
 mod predict;
 mod quant;
 pub mod rans;
-pub mod simd;
+mod simd;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "gpu-encoder")]

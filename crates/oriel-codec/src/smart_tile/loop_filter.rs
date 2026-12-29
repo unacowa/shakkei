@@ -1,8 +1,6 @@
 //! Smoothing of block edges inside a tile. Part of the reference: both sides must agree.
 
-use crate::smart_tile::simd;
-#[cfg(target_arch = "x86_64")]
-use crate::smart_tile::use_simd;
+use crate::smart_tile::simd::{self, try_avx2};
 
 /// In-loop 4-tap deblocking across the 16x16 transform boundaries (`x = 16, 32, 48` and `y = 16, 32, 48`).
 pub(super) fn deblock_16x16_plane(plane: &mut [i32], q0: i32) {
@@ -106,14 +104,8 @@ pub(super) fn deblock_and_sao_plane(
     blocks_y: usize,
     q_dc: i32,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
-            unsafe {
-                simd::avx2::deblock_and_sao_plane(plane, plane_dim, blocks_x, blocks_y, q_dc);
-            }
-            return;
-        }
-    }
+    try_avx2!(deblock_and_sao_plane(
+        plane, plane_dim, blocks_x, blocks_y, q_dc
+    ));
     simd::deblock_and_sao_plane_scalar(plane, plane_dim, blocks_x, blocks_y, q_dc);
 }
