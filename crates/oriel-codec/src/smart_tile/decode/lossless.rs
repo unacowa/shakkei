@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::smart_tile::format::RICE_MAX_UNARY;
+use crate::smart_tile::format::{RICE_MAX_UNARY, TILE_SIZE};
 use crate::smart_tile::predict::med_predict;
 
 #[allow(clippy::too_many_arguments)]
@@ -23,32 +23,20 @@ pub(crate) fn decode_lossless_med_tile(
     if *pos + needed > raw.len() {
         bail!("unexpected EOF reading lossless MED tile");
     }
-    for py in 0..th_u {
-        let row = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        let prev_row = if py > 0 { row - stride } else { 0 };
-        for px in 0..tw_u {
-            let p = row + px * 4;
-            let d0 = raw[*pos];
-            let d1 = raw[*pos + 1];
-            let d2 = raw[*pos + 2];
-            let d3 = raw[*pos + 3];
-            *pos += 4;
-            let res = [d0.wrapping_add(d1), d1, d2.wrapping_add(d1), d3];
-            for c in 0..4 {
-                let l = if px > 0 { bgra_mut[p - 4 + c] } else { 0 };
-                let t = if py > 0 {
-                    bgra_mut[prev_row + px * 4 + c]
-                } else {
-                    0
-                };
-                let tl = if px > 0 && py > 0 {
-                    bgra_mut[prev_row + (px - 1) * 4 + c]
-                } else {
-                    0
-                };
-                bgra_mut[p + c] = med_predict(l, t, tl).wrapping_add(res[c]);
-            }
+    let residuals = &raw[*pos..*pos + needed];
+    *pos += needed;
+    let rows = bgra_mut[y0 as usize * stride + x0 as usize * 4..].chunks_mut(stride);
+    let mut above = [[0u8; 4]; TILE_SIZE as usize].as_slice();
+    for (row, residuals) in rows.zip(residuals.chunks_exact(tw_u * 4)) {
+        let (mut l, mut tl) = ([0u8; 4], [0u8; 4]);
+        let row = row[..tw_u * 4].as_chunks_mut::<4>().0;
+        for ((px, r), &t) in row.iter_mut().zip(residuals.as_chunks::<4>().0).zip(above) {
+            let r = [r[0].wrapping_add(r[1]), r[1], r[2].wrapping_add(r[1]), r[3]];
+            l = std::array::from_fn(|c| med_predict(l[c], t[c], tl[c]).wrapping_add(r[c]));
+            tl = t;
+            *px = l;
         }
+        above = row;
     }
     Ok(())
 }
