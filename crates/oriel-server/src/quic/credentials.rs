@@ -169,7 +169,7 @@ pub fn generate_ephemeral_credentials(
     // Raised once the peer authenticates (see `handle_connection`).
     transport.receive_window(PRE_AUTH_RECEIVE_WINDOW.into());
     // Keep QUIC's connection-wide send_window generous (4 MiB) so video frames (bounded
-    // by `MAX_IN_FLIGHT_FRAMES`) never block priority-100 Opus audio or priority-50 control
+    // by the limits in `video::pacing`) never block priority-100 Opus audio or priority-50 control
     // writes from entering Quinn's strict-priority packet scheduler.
     transport.send_window(4 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(256 * 1024));
