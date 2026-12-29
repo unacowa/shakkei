@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 
 use crate::pool;
-use crate::smart_tile::compression::decompress_single_lz4_or_rans;
+use crate::smart_tile::compression::decompress_chunk;
 use crate::smart_tile::decode::dct::DctDecodeScratch;
 use crate::smart_tile::decode::tile::{PacketTiles, TileAt, TileDone, TileMode, TileReader};
 use crate::smart_tile::format::{
@@ -89,15 +89,6 @@ pub(super) fn decode_bands(
         done.extend(slot.into_inner().unwrap().unwrap()?);
     }
     Ok(done)
-}
-
-pub(super) fn decompress_chunk(chunk: &ChunkCompSpan) -> Result<Vec<u8>> {
-    let raw = decompress_single_lz4_or_rans(chunk.comp, chunk.orig_len)?;
-    if raw.len() != chunk.orig_len {
-        let expected = chunk.orig_len;
-        bail!("chunk decoded to {} bytes, expected {expected}", raw.len());
-    }
-    Ok(raw)
 }
 
 /// Decode the tiles of `packet.raw`, all of them in `rows`, into `band`, which holds just those

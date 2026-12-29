@@ -2,9 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 
-use crate::pool;
-use crate::smart_tile::compression::{decompress_lz4_bounded, decompress_single_lz4_or_rans};
-use crate::smart_tile::decode::band::decompress_chunk;
+use crate::smart_tile::compression::{decompress_chunk, decompress_chunks, decompress_lz4_bounded};
 use crate::smart_tile::format::{
     FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_PREV_REF, FLAG_TILE_AQ, PACKET_VERSION,
 };
@@ -87,12 +85,8 @@ impl<'a> Contents<'a> {
         }
         let (_, chunks) = rans::parse_chunked_spans(payload, max_uncompressed)
             .context("failed to parse chunked SmartTile header")?;
-        let raw = decompress_single_lz4_or_rans(chunks[0].comp, chunks[0].orig_len)
+        let raw = decompress_chunk(&chunks[0])
             .context("failed to decompress chunked SmartTile chunk 0")?;
-        if raw.len() != chunks[0].orig_len {
-            let (len, expected) = (raw.len(), chunks[0].orig_len);
-            bail!("chunk 0 decoded to {len} bytes, expected {expected}");
-        }
         let header = Header::parse(&raw)?;
         let mut contents = Self { raw, chunks };
         let by_band = header.num_copy_rects == 0
@@ -110,31 +104,9 @@ impl<'a> Contents<'a> {
     /// Decompress the chunks that are left.
     pub(super) fn join(&mut self) -> Result<()> {
         let chunks = std::mem::take(&mut self.chunks);
-        let mut all = vec![0u8; chunks.iter().map(|c| c.orig_len).sum()];
-        let (first, mut rest) = all.split_at_mut(self.raw.len());
-        first.copy_from_slice(&self.raw);
-        let slots: Vec<_> = chunks
-            .iter()
-            .map(|_| std::sync::Mutex::new(Ok(())))
-            .collect();
-        let jobs = chunks[1..]
-            .iter()
-            .zip(&slots)
-            .map(|(chunk, slot)| {
-                let (dst, after) = std::mem::take(&mut rest).split_at_mut(chunk.orig_len);
-                rest = after;
-                move || {
-                    *slot.lock().unwrap() =
-                        decompress_chunk(chunk).map(|raw| dst.copy_from_slice(&raw));
-                }
-            })
-            .collect();
-        pool::par_run_scoped(jobs);
-        for slot in slots {
-            slot.into_inner().unwrap()?;
-        }
-        self.raw = all;
-        Ok(())
+        let first = self.raw.len();
+        self.raw.resize(chunks.iter().map(|c| c.orig_len).sum(), 0);
+        decompress_chunks(&chunks[1..], &mut self.raw[first..])
     }
 }
 

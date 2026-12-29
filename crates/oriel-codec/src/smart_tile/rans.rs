@@ -19,8 +19,6 @@
 
 use anyhow::{bail, Result};
 
-use crate::pool;
-
 /// High bit set on the 32-bit size prefix to distinguish an rANS-compressed payload from raw LZ4.
 pub const RANS_MAGIC_BIT: u32 = 0x8000_0000;
 
@@ -31,18 +29,8 @@ pub const RANS_MAGIC_BIT: u32 = 0x8000_0000;
 /// - `[0..4]`: `u32` LE = `total_raw_len | CHUNKED_MAGIC_BIT`
 /// - `[4]`: `num_chunks: u8` (`2..=8`)
 /// - `[5 .. 5 + num_chunks * 14]`: `(orig_len: u32, comp_len: u32, tile_count: u16, ty_start: u16, ty_end: u16)` per chunk
-/// - remaining bytes: concatenated compressed chunks (each decoded by `decompress_one`).
+/// - remaining bytes: concatenated compressed chunks (each LZ4 or rANS).
 pub const CHUNKED_MAGIC_BIT: u32 = 0x4000_0000;
-
-/// Metadata describing one independently compressed tile-row band inside a `CHUNKED_MAGIC_BIT` packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkBandMeta {
-    pub raw_offset: usize,
-    pub raw_len: usize,
-    pub tile_count: u16,
-    pub ty_start: u16,
-    pub ty_end: u16,
-}
 
 /// Assemble a `CHUNKED_MAGIC_BIT` packet from `(orig_len, comp_bytes, tile_count, ty_start, ty_end)` chunks.
 pub fn assemble_chunked_packet(
@@ -74,7 +62,6 @@ pub fn assemble_chunked_packet(
 pub struct ChunkCompSpan<'a> {
     pub comp: &'a [u8],
     pub orig_len: usize,
-    pub raw_offset: usize,
     pub tile_count: u16,
     pub ty_start: u16,
     pub ty_end: u16,
@@ -122,7 +109,6 @@ pub fn parse_chunked_spans(
         let tile_count = u16::from_le_bytes([payload[off + 8], payload[off + 9]]);
         let ty_start = u16::from_le_bytes([payload[off + 10], payload[off + 11]]);
         let ty_end = u16::from_le_bytes([payload[off + 12], payload[off + 13]]);
-        let raw_offset = orig_sum;
         orig_sum = orig_sum
             .checked_add(orig_len)
             .ok_or_else(|| anyhow::anyhow!("chunked orig_len overflow"))?;
@@ -135,7 +121,6 @@ pub fn parse_chunked_spans(
         spans.push(ChunkCompSpan {
             comp: &payload[data_off..end],
             orig_len,
-            raw_offset,
             tile_count,
             ty_start,
             ty_end,
@@ -152,77 +137,6 @@ pub fn parse_chunked_spans(
         );
     }
     Ok((raw_out_len, spans))
-}
-
-/// Decompress a `CHUNKED_MAGIC_BIT` packet in parallel while enforcing `max_uncompressed` BEFORE allocating.
-pub fn decompress_chunked_bounded(
-    payload: &[u8],
-    max_uncompressed: usize,
-    decompress_one: fn(&[u8], usize) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
-    let (raw, _) = decompress_chunked_with_meta(payload, max_uncompressed, decompress_one)?;
-    Ok(raw)
-}
-
-/// Like [`decompress_chunked_bounded`], also returning per-chunk `(raw_offset, raw_len, tile_count, ty_start, ty_end)`
-/// metadata so the decoder can decode disjoint tile-row bands in parallel without re-scanning.
-pub fn decompress_chunked_with_meta(
-    payload: &[u8],
-    max_uncompressed: usize,
-    decompress_one: fn(&[u8], usize) -> Result<Vec<u8>>,
-) -> Result<(Vec<u8>, Vec<ChunkBandMeta>)> {
-    let (raw_out_len, spans) = parse_chunked_spans(payload, max_uncompressed)?;
-    let num_chunks = spans.len();
-    let metas: Vec<ChunkBandMeta> = spans
-        .iter()
-        .map(|s| ChunkBandMeta {
-            raw_offset: s.raw_offset,
-            raw_len: s.orig_len,
-            tile_count: s.tile_count,
-            ty_start: s.ty_start,
-            ty_end: s.ty_end,
-        })
-        .collect();
-
-    let mut out = vec![0u8; raw_out_len];
-    let mut rem = out.as_mut_slice();
-    let mut dst_slices = Vec::with_capacity(num_chunks);
-    for s in &spans {
-        let (head, tail) = rem.split_at_mut(s.orig_len);
-        dst_slices.push(head);
-        rem = tail;
-    }
-
-    let results: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..num_chunks)
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
-    let jobs: Vec<_> = spans
-        .into_iter()
-        .zip(dst_slices)
-        .zip(results.iter())
-        .map(|((span, dst), slot)| {
-            move || {
-                let res = (|| {
-                    let dec = decompress_one(span.comp, span.orig_len)?;
-                    if dec.len() != span.orig_len {
-                        bail!(
-                            "chunk decoded to {} bytes, expected {}",
-                            dec.len(),
-                            span.orig_len
-                        );
-                    }
-                    dst.copy_from_slice(&dec);
-                    Ok(())
-                })();
-                *slot.lock().unwrap() = Some(res);
-            }
-        })
-        .collect();
-    pool::par_run_scoped(jobs);
-    for slot in results {
-        slot.into_inner().unwrap().unwrap()?;
-    }
-    Ok((out, metas))
 }
 
 const PROB_BITS: u32 = 12;
@@ -675,44 +589,60 @@ pub fn compress_lz4_body_with_rans(raw_len: usize, lz4_with_prefix: &[u8]) -> Op
 
 /// Decompress a `RANS_MAGIC_BIT`-prefixed 4-way interleaved rANS (or LZ4 + rANS) payload with strict `max_uncompressed` bounds.
 pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Result<Vec<u8>> {
-    if payload.len() < 9 {
-        bail!("rANS payload too short: {} bytes", payload.len());
-    }
-    let header_word = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let raw_out_len = (header_word & !RANS_MAGIC_BIT) as usize;
+    let raw_out_len = declared_len(payload)?;
     if raw_out_len > max_uncompressed {
         bail!("rANS declared size {raw_out_len} exceeds limit {max_uncompressed}");
     }
+    let mut out = vec![0u8; raw_out_len];
+    let len = decompress_rans_into(payload, &mut out)?;
+    out.truncate(len);
+    Ok(out)
+}
+
+fn declared_len(payload: &[u8]) -> Result<usize> {
+    let Some(word) = payload.first_chunk().filter(|_| payload.len() >= 9) else {
+        bail!("rANS payload too short: {} bytes", payload.len());
+    };
+    Ok((u32::from_le_bytes(*word) & !RANS_MAGIC_BIT) as usize)
+}
+
+/// Like [`decompress_rans_bounded`], into the start of `out`, returning the length.
+pub(super) fn decompress_rans_into(payload: &[u8], out: &mut [u8]) -> Result<usize> {
+    let raw_out_len = declared_len(payload)?;
+    let Some(out) = out.get_mut(..raw_out_len) else {
+        bail!("rANS declared size {raw_out_len} exceeds the space for it");
+    };
     let lz4_stage_len =
         u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    let out_len = if lz4_stage_len > 0 {
-        // Upper bound on valid LZ4 compressed stream size for `max_uncompressed`
-        let max_lz4 = max_uncompressed
-            .saturating_add(max_uncompressed / 255)
-            .saturating_add(64);
-        if lz4_stage_len > max_lz4 {
-            bail!("rANS LZ4 stage size {lz4_stage_len} exceeds limit {max_lz4}");
-        }
-        lz4_stage_len
-    } else {
-        raw_out_len
-    };
-    let mode = payload[8];
     if raw_out_len == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
+    if lz4_stage_len == 0 {
+        decode_symbols(payload, out)?;
+        return Ok(raw_out_len);
+    }
+    // Upper bound on the size of a valid LZ4 stream.
+    let max_lz4 = raw_out_len
+        .saturating_add(raw_out_len / 255)
+        .saturating_add(64);
+    if lz4_stage_len > max_lz4 {
+        bail!("rANS LZ4 stage size {lz4_stage_len} exceeds limit {max_lz4}");
+    }
+    let mut stage = vec![0u8; lz4_stage_len];
+    decode_symbols(payload, &mut stage)?;
+    lz4_flex::decompress_into(&stage, out)
+        .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after rANS: {e}"))
+}
 
+/// Decode as many symbols of a payload as `out` holds.
+fn decode_symbols(payload: &[u8], out: &mut [u8]) -> Result<()> {
+    let mode = payload[8];
     if mode == 2 {
         if payload.len() < 10 {
             bail!("rANS constant payload missing symbol byte");
         }
-        let stage_vec = vec![payload[9]; out_len];
-        return if lz4_stage_len > 0 {
-            lz4_flex::decompress(&stage_vec, raw_out_len)
-                .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after rANS: {e}"))
-        } else {
-            Ok(stage_vec)
-        };
+        out.fill(payload[9]);
+        return Ok(());
     }
 
     if mode == 3 {
@@ -747,11 +677,10 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
         }
         let word_bytes = &payload[pos..];
         let mut wpos = 0usize;
-        let mut stage_vec = vec![0u8; out_len];
         let mut prev = 0u8;
         const MASK: usize = PROB_SCALE - 1;
 
-        for (i, dst) in stage_vec.iter_mut().enumerate() {
+        for (i, dst) in out.iter_mut().enumerate() {
             let lane = i & 3;
             let ctx = byte_ctx(prev);
             let mut x = states[lane];
@@ -773,12 +702,7 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
             prev = sym;
         }
 
-        return if lz4_stage_len > 0 {
-            lz4_flex::decompress(&stage_vec, raw_out_len)
-                .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after ctx4 rANS: {e}"))
-        } else {
-            Ok(stage_vec)
-        };
+        return Ok(());
     }
 
     let mut freqs = [0u16; 256];
@@ -878,7 +802,7 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
         }
     }
 
-    let mut out = vec![0u8; out_len];
+    let out_len = out.len();
     let stream = &payload[pos..];
     let mut sp = 0usize;
     let mask = (PROB_SCALE as u32) - 1;
@@ -939,33 +863,18 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
         // No further symbols are decoded from `states[lane]` in the tail, so no renormalization needed.
     }
 
-    if lz4_stage_len > 0 {
-        lz4_flex::decompress(&out, raw_out_len)
-            .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after rANS: {e}"))
-    } else {
-        Ok(out)
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smart_tile::compression::decompress_lz4_bounded;
 
     fn test_lz4_pack(raw: &[u8]) -> Vec<u8> {
         let mut out = (raw.len() as u32).to_le_bytes().to_vec();
         out.extend_from_slice(&lz4_flex::compress(raw));
         out
-    }
-
-    fn test_lz4_unpack(payload: &[u8], max_len: usize) -> Result<Vec<u8>> {
-        if payload.len() < 4 {
-            bail!("short");
-        }
-        let n = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        if n > max_len {
-            bail!("too big");
-        }
-        lz4_flex::decompress(&payload[4..], n).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     #[test]
@@ -983,23 +892,12 @@ mod tests {
             ],
         );
 
-        let (decoded, metas) = decompress_chunked_with_meta(&pkt, total, test_lz4_unpack).unwrap();
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&a);
-        expected.extend_from_slice(&b);
-        expected.extend_from_slice(&c);
-        assert_eq!(decoded, expected);
-        assert_eq!(metas.len(), 3);
-        assert_eq!(
-            metas[1],
-            ChunkBandMeta {
-                raw_offset: a.len(),
-                raw_len: b.len(),
-                tile_count: 68,
-                ty_start: 1,
-                ty_end: 3,
-            }
-        );
+        let decoded = decompress_lz4_bounded(&pkt, total).unwrap();
+        assert_eq!(decoded, [a, b, c].concat());
+        let (len, spans) = parse_chunked_spans(&pkt, total).unwrap();
+        assert_eq!((len, spans.len()), (total, 3));
+        let span = &spans[1];
+        assert_eq!((span.tile_count, span.ty_start, span.ty_end), (68, 1, 3));
 
         // Enforce max_uncompressed before allocating.
         assert!(parse_chunked_spans(&pkt, total - 1).is_err());
