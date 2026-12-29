@@ -39,6 +39,7 @@ pub(super) struct RemoteWindow {
     pub(super) applied_icon: Option<AppliedWindowIcon>,
     pub(super) has_pixel_icon: bool,
     pub(super) configured: bool,
+    /// 0, like `height`, until the app has drawn in a size that was left to it.
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) maximized: bool,
@@ -159,6 +160,9 @@ impl RemoteWindow {
         };
         self.frame_size = (shape.logical_width, shape.logical_height);
         self.geometry = shape.geometry;
+        if self.width == 0 || self.height == 0 {
+            (self.width, self.height) = (shape.geometry.width, shape.geometry.height);
+        }
         apply_frame_rects(
             self.window.xdg_surface(),
             self.window.wl_surface(),

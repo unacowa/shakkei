@@ -618,7 +618,8 @@ pub enum ControlMessage {
         window_id: WindowId,
         server_side: bool,
     },
-    /// Server -> Client or Client -> Server: window size/state update.
+    /// Server -> Client or Client -> Server: window size/state update. A size of 0 leaves it to
+    /// the app, as in `xdg_toplevel.configure`.
     WindowConfigured {
         window_id: WindowId,
         width: u32,

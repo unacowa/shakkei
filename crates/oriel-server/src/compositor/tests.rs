@@ -141,6 +141,8 @@ struct Seen {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    /// The size and states each `xdg_toplevel.configure` gave, the last at the end.
+    configures: Vec<((i32, i32), Vec<u8>)>,
 }
 
 struct Window {
@@ -226,7 +228,6 @@ delegate_noop!(Seen: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Seen: ignore wl_buffer::WlBuffer);
 delegate_noop!(Seen: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Seen: ignore xdg_positioner::XdgPositioner);
-delegate_noop!(Seen: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(Seen: ignore xdg_popup::XdgPopup);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Seen {
@@ -265,6 +266,26 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Seen {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            seen.configures.push(((width, height), states));
         }
     }
 }
@@ -359,6 +380,38 @@ fn leaving_a_window_does_not_take_the_keyboard_from_the_next() {
     second_window.destroy();
     session.exchange(&mut app);
     assert_eq!(closed(&session.told()), [second]);
+}
+
+#[test]
+fn a_window_that_is_no_longer_maximized_gets_its_size_from_the_app() {
+    let mut session = Session::new();
+    let mut app = session.app();
+    let (window, window_id) = session.window(&mut app);
+    let configure = |(width, height), maximized| CompositorCommand::ConfigureWindow {
+        window_id,
+        width,
+        height,
+        scale_factor: 1.0,
+        maximized,
+        fullscreen: false,
+        activated: false,
+        tiled: false,
+        resizing: false,
+    };
+    session.command(configure((1920, 1044), true));
+    session.exchange(&mut app);
+    let (size, states) = app.seen.configures.last().unwrap();
+    assert_eq!(*size, (1920, 1044));
+    assert!(!states.is_empty());
+
+    // The app's own button: the answer is the desktop's, and not the size it has now.
+    app.seen.configures.clear();
+    window.toplevel.unset_maximized();
+    session.exchange(&mut app);
+    assert!(app.seen.configures.is_empty());
+    session.command(configure((0, 0), false));
+    session.exchange(&mut app);
+    assert_eq!(app.seen.configures, [((0, 0), Vec::new())]);
 }
 
 #[test]
