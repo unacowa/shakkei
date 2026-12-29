@@ -29,6 +29,7 @@ pub enum ClientUiEvent {
         height: u32,
         maximized: bool,
         fullscreen: bool,
+        server_side_decoration: bool,
     },
     /// See [`oriel_proto::desktop::IdleInhibit::Window`].
     IdleInhibit {
@@ -82,10 +83,6 @@ pub enum ClientUiEvent {
         window_id: WindowId,
         x: i32,
         y: i32,
-    },
-    SetDecorationMode {
-        window_id: WindowId,
-        server_side: bool,
     },
     /// See [`ControlMessage::TextField`].
     TextField {

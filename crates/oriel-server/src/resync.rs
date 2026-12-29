@@ -106,9 +106,12 @@ mod tests {
     }
 
     fn state(window_id: WindowId) -> CompositorEvent {
-        CompositorEvent::SetDecorationMode {
+        CompositorEvent::PopupRepositioned {
             window_id,
-            server_side: true,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
         }
     }
 

@@ -6,7 +6,11 @@ use oriel_proto::{ControlMessage, FrameRect, WindowId};
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::seat::pointer::CursorIcon;
 use smithay_client_toolkit::shell::{
-    xdg::{popup::Popup, window::Window, XdgSurface},
+    xdg::{
+        popup::Popup,
+        window::{DecorationMode, Window},
+        XdgSurface,
+    },
     WaylandSurface,
 };
 use tracing::warn;
@@ -29,6 +33,8 @@ use super::stats_overlay::StatsOverlay;
 
 pub(super) struct RemoteWindow {
     pub(super) window: Window,
+    /// Who was asked to draw the title bar.
+    pub(super) decoration: DecorationMode,
     pub(super) viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     pub(super) raw_scale: f64,
@@ -77,9 +83,11 @@ impl RemoteWindow {
         (raw_scale, effective_scale): (f64, f64),
         (title, app_id): (String, String),
         (width, height): (u32, u32),
+        decoration: DecorationMode,
     ) -> Self {
         Self {
             window,
+            decoration,
             viewport,
             fractional_scale,
             raw_scale,

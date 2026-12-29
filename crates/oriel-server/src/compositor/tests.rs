@@ -16,6 +16,9 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -141,6 +144,7 @@ struct Seen {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     /// The size and states each `xdg_toplevel.configure` gave, the last at the end.
     configures: Vec<((i32, i32), Vec<u8>)>,
 }
@@ -229,6 +233,8 @@ delegate_noop!(Seen: ignore wl_buffer::WlBuffer);
 delegate_noop!(Seen: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Seen: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(Seen: ignore xdg_popup::XdgPopup);
+delegate_noop!(Seen: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(Seen: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Seen {
     fn event(
@@ -251,6 +257,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Seen {
             seen.shm = Some(registry.bind(name, 1, qh, ()));
         } else if interface == xdg_wm_base::XdgWmBase::interface().name {
             seen.wm_base = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == zxdg_decoration_manager_v1::ZxdgDecorationManagerV1::interface().name
+        {
+            seen.decorations = Some(registry.bind(name, 1, qh, ()));
         }
     }
 }
@@ -346,6 +355,41 @@ fn a_window_is_told_with_its_first_picture_and_until_it_closes() {
     gone.sort();
     assert_eq!(gone, [*window_id, *popup_id]);
     assert!(session.snapshot().is_empty());
+}
+
+#[test]
+fn a_window_is_told_with_who_draws_its_title_bar() {
+    use zxdg_toplevel_decoration_v1::Mode;
+    let mut session = Session::new();
+    let mut app = session.app();
+    let told = |events: Vec<CompositorEvent>| -> Vec<bool> {
+        let decoration = |event| match event {
+            CompositorEvent::WindowCreated {
+                server_side_decoration,
+                ..
+            } => Some(server_side_decoration),
+            _ => None,
+        };
+        events.into_iter().filter_map(decoration).collect()
+    };
+    let window = app.toplevel();
+    let manager = app.seen.decorations.as_ref().unwrap();
+    let qh = app.queue.handle();
+    let decoration = manager.get_toplevel_decoration(&window.toplevel, &qh, ());
+    decoration.set_mode(Mode::ServerSide);
+    session.exchange(&mut app);
+    app.draw(&window.surface, 64);
+    session.exchange(&mut app);
+    assert_eq!(told(session.told()), [true]);
+
+    // The app switches while it runs.
+    decoration.set_mode(Mode::ClientSide);
+    session.exchange(&mut app);
+    assert_eq!(told(session.told()), [false]);
+    assert_eq!(told(session.snapshot()), [false]);
+    decoration.set_mode(Mode::ServerSide);
+    session.exchange(&mut app);
+    assert_eq!(told(session.told()), [true]);
 }
 
 #[test]

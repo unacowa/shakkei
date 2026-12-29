@@ -560,7 +560,8 @@ pub enum ControlMessage {
         selected_codec: VideoCodec,
     },
 
-    /// Server -> Client: a new `xdg_toplevel` window appeared, or its names changed.
+    /// Server -> Client: a new `xdg_toplevel` window appeared, or its names or
+    /// decoration changed.
     WindowCreated {
         window_id: WindowId,
         title: String,
@@ -570,6 +571,8 @@ pub enum ControlMessage {
         /// The state to open the window in. A window the client has already keeps its own.
         maximized: bool,
         fullscreen: bool,
+        /// Whether the client's desktop draws the title bar and borders, or the app does.
+        server_side_decoration: bool,
     },
     /// Server -> Client: a toplevel's dialog relationship: the window it is a dialog of
     /// (`xdg_toplevel.set_parent`, X11 `WM_TRANSIENT_FOR`), `None` for an ordinary window,
@@ -616,11 +619,6 @@ pub enum ControlMessage {
     },
     /// Server -> Client: remote app requested the compositor window menu (`xdg_toplevel.show_window_menu`).
     ShowWindowMenu { window_id: WindowId, x: i32, y: i32 },
-    /// Server -> Client: remote app requested server-side or client-side decorations (`zxdg_toplevel_decoration_v1`).
-    SetDecorationMode {
-        window_id: WindowId,
-        server_side: bool,
-    },
     /// Server -> Client or Client -> Server: window size/state update. A size of 0 leaves it to
     /// the app, as in `xdg_toplevel.configure`.
     WindowConfigured {
@@ -1573,6 +1571,7 @@ mod tests {
             height: 720,
             maximized: true,
             fullscreen: false,
+            server_side_decoration: true,
         };
 
         write_control_message(&mut tx, &original).await.unwrap();

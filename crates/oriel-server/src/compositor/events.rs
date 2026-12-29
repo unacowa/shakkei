@@ -25,6 +25,7 @@ pub enum CompositorEvent {
         height: u32,
         maximized: bool,
         fullscreen: bool,
+        server_side_decoration: bool,
     },
     /// See [`ControlMessage::WindowParent`].
     WindowParent {
@@ -69,10 +70,6 @@ pub enum CompositorEvent {
         window_id: WindowId,
         x: i32,
         y: i32,
-    },
-    SetDecorationMode {
-        window_id: WindowId,
-        server_side: bool,
     },
     /// See [`oriel_proto::ControlMessage::TextField`].
     TextField {
@@ -197,7 +194,6 @@ impl CompositorEvent {
             | Self::WindowParent { .. }
             | Self::PopupCreated { .. }
             | Self::PopupRepositioned { .. }
-            | Self::SetDecorationMode { .. }
             | Self::TextField { .. }
             | Self::WindowClosed { .. }
             | Self::CursorUpdate { .. }
@@ -246,6 +242,7 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 height,
                 maximized,
                 fullscreen,
+                server_side_decoration,
             } => Self::WindowCreated {
                 window_id: id,
                 title,
@@ -254,10 +251,7 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 height,
                 maximized,
                 fullscreen,
-            },
-            Event::Decoration { id, server_side } => Self::SetDecorationMode {
-                window_id: id,
-                server_side,
+                server_side_decoration,
             },
             Event::Parent { id, dialog_of } => Self::WindowParent {
                 window_id: id,

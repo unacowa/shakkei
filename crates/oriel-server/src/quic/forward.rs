@@ -325,6 +325,7 @@ mod tests {
             height: 1,
             maximized: false,
             fullscreen: false,
+            server_side_decoration: false,
         };
         let popup = CompositorEvent::PopupCreated {
             window_id: 3,

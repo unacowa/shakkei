@@ -57,7 +57,7 @@ pub(crate) enum Ask {
 /// What clients are told about windows and popups.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event<P> {
-    /// A window appeared, or its names changed.
+    /// A window appeared, or its names or decoration changed.
     Created {
         id: WindowId,
         title: String,
@@ -66,10 +66,7 @@ pub(crate) enum Event<P> {
         height: u32,
         maximized: bool,
         fullscreen: bool,
-    },
-    Decoration {
-        id: WindowId,
-        server_side: bool,
+        server_side_decoration: bool,
     },
     Parent {
         id: WindowId,
@@ -290,7 +287,7 @@ impl<P: Clone + PartialEq> Ledger<P> {
             return None;
         }
         toplevel.server_side_decoration = server_side;
-        announced.then_some(Event::Decoration { id, server_side })
+        announced.then(|| created(id, toplevel))
     }
 
     /// Before the window is announced this does nothing: whoever announces it calls again.
@@ -345,10 +342,6 @@ impl<P: Clone + PartialEq> Ledger<P> {
         if !entry.announced && width > 0 && height > 0 {
             entry.announced = true;
             events.push(created(id, toplevel));
-            events.push(Event::Decoration {
-                id,
-                server_side: toplevel.server_side_decoration,
-            });
             events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
         }
         entry.frame = Some(frame.clone());
@@ -413,10 +406,6 @@ impl<P: Clone + PartialEq> Ledger<P> {
         let mut events = Vec::new();
         for (id, toplevel) in self.announced_toplevels() {
             events.push(created(id, toplevel));
-            events.push(Event::Decoration {
-                id,
-                server_side: toplevel.server_side_decoration,
-            });
             events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
             events.extend(self.picture_of(id));
         }
@@ -462,6 +451,7 @@ fn created<P>(id: WindowId, toplevel: &Toplevel) -> Event<P> {
         height: toplevel.height,
         maximized: toplevel.asked_maximized.unwrap_or(toplevel.maximized),
         fullscreen: toplevel.asked_fullscreen.unwrap_or(toplevel.fullscreen),
+        server_side_decoration: toplevel.server_side_decoration,
     }
 }
 
@@ -505,7 +495,6 @@ mod tests {
             .iter()
             .map(|event| match event {
                 Event::Created { .. } => "created",
-                Event::Decoration { .. } => "decoration",
                 Event::Parent { .. } => "parent",
                 Event::Asked { .. } => "asked",
                 Event::Frame { .. } => "frame",
@@ -558,15 +547,14 @@ mod tests {
                         app_id,
                         width,
                         height,
+                        server_side_decoration,
                         ..
                     } => {
                         let window = self.windows.entry(id).or_default();
+                        window.server_side = server_side_decoration;
                         window.title = title;
                         window.app_id = app_id;
                         window.size = (width, height);
-                    }
-                    Event::Decoration { id, server_side } => {
-                        self.window(id).server_side = server_side;
                     }
                     Event::Parent { id, dialog_of } => {
                         if let Some(parent_id) = dialog_of.parent_id {
@@ -635,7 +623,7 @@ mod tests {
         assert_eq!(ledger.set_names(1, "a".into(), "app".into()), None);
         assert_eq!(ledger.snapshot(), vec![]);
         let events = commit(&mut ledger, 1, 7);
-        assert_eq!(kinds(&events), ["created", "decoration", "frame"]);
+        assert_eq!(kinds(&events), ["created", "frame"]);
         assert_eq!(
             events[0],
             Event::Created {
@@ -646,16 +634,14 @@ mod tests {
                 height: 60,
                 maximized: false,
                 fullscreen: false,
+                server_side_decoration: true,
             }
         );
         assert_eq!(kinds(&commit(&mut ledger, 1, 7)), [] as [&str; 0]);
         assert_eq!(kinds(&commit(&mut ledger, 1, 8)), ["frame"]);
         let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full);
         assert_eq!(kinds(&resized), ["frame"]);
-        assert_eq!(
-            kinds(&ledger.snapshot()),
-            ["created", "decoration", "frame", "parent"]
-        );
+        assert_eq!(kinds(&ledger.snapshot()), ["created", "frame", "parent"]);
     }
 
     #[test]
@@ -671,13 +657,14 @@ mod tests {
         assert_eq!(ledger.set_dialog_of(2, dialog), None);
         commit(&mut ledger, 1, 1);
         let announced = commit(&mut ledger, 2, 2);
-        assert_eq!(
-            announced[1],
-            Event::Decoration {
-                id: 2,
-                server_side: true
-            }
-        );
+        let drawn_by_the_desktop = |event: &Event<u32>| match event {
+            Event::Created {
+                server_side_decoration,
+                ..
+            } => *server_side_decoration,
+            other => panic!("expected a window, got {other:?}"),
+        };
+        assert!(drawn_by_the_desktop(&announced[0]));
         // The relationship was not kept: who announces the window tells it.
         let parent = Event::Parent {
             id: 2,
@@ -686,7 +673,8 @@ mod tests {
         assert_eq!(ledger.set_dialog_of(2, dialog), Some(parent.clone()));
         assert_eq!(ledger.set_dialog_of(2, dialog), None);
         assert_eq!(ledger.set_decoration(2, true), None);
-        assert!(ledger.set_decoration(2, false).is_some());
+        let switched = ledger.set_decoration(2, false).unwrap();
+        assert!(!drawn_by_the_desktop(&switched));
         assert!(ledger.set_names(2, "t".into(), String::new()).is_some());
         assert_eq!(ledger.set_names(2, "t".into(), String::new()), None);
         assert_eq!(ledger.snapshot().last(), Some(&parent));
@@ -702,7 +690,7 @@ mod tests {
             ask: Ask::Maximized(true),
         };
         let announced = commit(&mut ledger, 1, 1);
-        assert_eq!(announced[2], asked);
+        assert_eq!(announced[1], asked);
         assert!(ledger.snapshot().contains(&asked));
         ledger.answered(1, true, false);
         assert!(!ledger.snapshot().contains(&asked));
