@@ -146,6 +146,7 @@ use crate::gpu::{
 };
 use crate::shm_frames::{ShmFrames, ShmSource};
 use crate::text_input::{TextInputData, TextInputHandler, TextInputs};
+use crate::windows::{self, Ask, DialogOf, Ledger};
 use calloop::timer::{TimeoutAction, Timer};
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::sync::Fence as _;
@@ -299,7 +300,9 @@ pub enum CompositorEvent {
     DragFinished {
         offer_id: u64,
     },
+    /// The session's primary selection is `text`. `serial` tells one selection from the next.
     PrimarySelectionText {
+        serial: u64,
         text: String,
     },
     AppState {
@@ -324,6 +327,68 @@ pub enum CompositorEvent {
     },
 }
 
+/// How an event reaches a client that was not listening when it was sent: one that just
+/// connected, or one that fell behind. See [`crate::resync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// It tells how the session is. The snapshot tells that too, as far as it is still
+    /// true, so an event from before the snapshot is dropped.
+    State,
+    /// The newest picture of a window (`popup` false) or popup: state, but kept until the
+    /// snapshot, because a later picture can take the place of an unread one.
+    Picture { popup: bool, window_id: WindowId },
+    /// It asks for something once. No snapshot tells it, so it is never dropped, and is
+    /// sent after the snapshot that names its window.
+    Request,
+    /// Where in the stream snapshot `sync_id` was taken.
+    Marker(u64),
+}
+
+impl CompositorEvent {
+    /// Every event is classified here: what is `State` must be in
+    /// `AppState::snapshot_events`.
+    pub(crate) fn replay(&self) -> Replay {
+        match self {
+            Self::WindowCreated { .. }
+            | Self::WindowParent { .. }
+            | Self::PopupCreated { .. }
+            | Self::PopupRepositioned { .. }
+            | Self::SetDecorationMode { .. }
+            | Self::TextField { .. }
+            | Self::WindowConfigured { .. }
+            | Self::WindowClosed { .. }
+            | Self::CursorUpdate { .. }
+            | Self::CursorBitmap { .. }
+            | Self::TabletToolCursorUpdate { .. }
+            | Self::TabletToolCursorBitmap { .. }
+            | Self::ClipboardOffer { .. }
+            | Self::PrimarySelectionText { .. }
+            | Self::AppState { .. }
+            | Self::AppWindow { .. } => Replay::State,
+            Self::FrameCommitted { window_id, .. } => Replay::Picture {
+                popup: false,
+                window_id: *window_id,
+            },
+            Self::PopupFrame { window_id, .. } => Replay::Picture {
+                popup: true,
+                window_id: *window_id,
+            },
+            // The two an app can ask for before anyone listens are also repeated by the
+            // snapshot until a client answers: see `Ledger::ask`.
+            Self::SetMaximized { .. }
+            | Self::SetFullscreen { .. }
+            | Self::StartMove { .. }
+            | Self::StartResize { .. }
+            | Self::SetMinimized { .. }
+            | Self::ShowWindowMenu { .. }
+            | Self::DragOffer { .. }
+            | Self::DragFinished { .. }
+            | Self::ActivateWindow { .. } => Replay::Request,
+            Self::SnapshotTaken { sync_id } => Replay::Marker(*sync_id),
+        }
+    }
+}
+
 /// Fetches type `mime` of the client's selection `offer_id` into the pipe `fd`.
 #[derive(Clone)]
 pub struct SelectionFetcher(pub Arc<dyn Fn(u64, String, OwnedFd) + Send + Sync>);
@@ -337,6 +402,8 @@ impl std::fmt::Debug for SelectionFetcher {
 /// Commands sent from the QUIC server loop to the headless compositor.
 #[derive(Debug)]
 pub enum CompositorCommand {
+    /// A session app's selection was read, on another thread: the event that tells it.
+    SelectionRead(CompositorEvent),
     /// The session (its settings portal, its announcement to the services) is up, so the
     /// initial command can launch without racing the portals it reads settings from.
     SessionReady,
@@ -646,35 +713,124 @@ struct SurfaceDamageState {
     view: Option<SurfaceView>,
 }
 
-#[derive(Clone)]
-struct CachedFrame {
-    width: u32,
-    height: u32,
-    logical_width: u32,
-    logical_height: u32,
-    /// Window rectangle inside the frame (logical); the rest is the app's drop shadow.
-    geometry: FrameRect,
-    /// Bounding box of the app's input region inside the frame (logical).
-    input_bounds: FrameRect,
-    opaque: FrameRect,
-    pixels: FramePixels,
-}
+type CachedFrame = windows::Frame<FramePixels>;
 
-impl PartialEq for CachedFrame {
-    fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && self.logical_width == other.logical_width
-            && self.logical_height == other.logical_height
-            && self.geometry == other.geometry
-            && self.input_bounds == other.input_bounds
-            && self.opaque == other.opaque
-            && self.pixels == other.pixels
+impl From<windows::Event<FramePixels>> for CompositorEvent {
+    fn from(event: windows::Event<FramePixels>) -> Self {
+        use windows::{Ask, Event};
+        match event {
+            Event::Created {
+                id,
+                title,
+                app_id,
+                width,
+                height,
+            } => Self::WindowCreated {
+                window_id: id,
+                title,
+                app_id,
+                width,
+                height,
+            },
+            Event::Decoration { id, server_side } => Self::SetDecorationMode {
+                window_id: id,
+                server_side,
+            },
+            Event::Parent { id, dialog_of } => Self::WindowParent {
+                window_id: id,
+                parent_id: dialog_of.parent_id,
+                modal: dialog_of.modal,
+            },
+            Event::Resized {
+                id,
+                width,
+                height,
+                scale_factor,
+            } => Self::WindowConfigured {
+                window_id: id,
+                width,
+                height,
+                scale_factor,
+            },
+            Event::Asked { id, ask } => match ask {
+                Ask::Maximized(maximized) => Self::SetMaximized {
+                    window_id: id,
+                    maximized,
+                },
+                Ask::Fullscreen(fullscreen) => Self::SetFullscreen {
+                    window_id: id,
+                    fullscreen,
+                },
+            },
+            Event::Frame { id, frame, damage } => Self::FrameCommitted {
+                window_id: id,
+                width: frame.width,
+                height: frame.height,
+                logical_width: frame.logical_width,
+                logical_height: frame.logical_height,
+                geometry: frame.geometry,
+                input_bounds: frame.input_bounds,
+                opaque: frame.opaque,
+                pixels: frame.pixels,
+                damage,
+            },
+            Event::PopupCreated {
+                id,
+                parent_id,
+                x,
+                y,
+                width,
+                height,
+            } => Self::PopupCreated {
+                window_id: id,
+                parent_id,
+                x,
+                y,
+                width,
+                height,
+            },
+            Event::PopupMoved {
+                id,
+                x,
+                y,
+                width,
+                height,
+            } => Self::PopupRepositioned {
+                window_id: id,
+                x,
+                y,
+                width,
+                height,
+            },
+            Event::PopupFrame { id, frame } => Self::PopupFrame {
+                window_id: id,
+                width: frame.width,
+                height: frame.height,
+                logical_width: frame.logical_width,
+                logical_height: frame.logical_height,
+                geometry: frame.geometry,
+                input_bounds: frame.input_bounds,
+                opaque: frame.opaque,
+                bgra: Arc::unwrap_or_clone(frame.pixels.to_cpu_bgra()),
+            },
+            Event::Closed { id } => Self::WindowClosed { window_id: id },
+            Event::Program {
+                launch_id,
+                name,
+                state,
+            } => Self::AppState {
+                launch_id,
+                name,
+                state,
+            },
+            Event::ProgramWindow { launch_id, id } => Self::AppWindow {
+                launch_id,
+                window_id: id,
+            },
+        }
     }
 }
-impl Eq for CachedFrame {}
 
-/// The title and app ID a toplevel has now, empty if it set none.
 fn toplevel_names(surface: &WlSurface) -> (String, String) {
     with_states(surface, |states| {
         let data = states
@@ -701,20 +857,11 @@ pub struct WindowInfo {
     pub pid: Option<i32>,
 }
 
+/// The handles of a Wayland toplevel. What clients are told of it is in the ledger, as for
+/// the three kinds below.
 struct TrackedWindow {
-    window_id: WindowId,
     window: Window,
-    last_title: String,
-    last_app_id: String,
-    last_width: u32,
-    last_height: u32,
     scale_factor: f64,
-    server_side_decoration: bool,
-    announced: bool,
-    has_window_entry: bool,
-    /// The dialog relationship last sent to clients; see [`DialogOf`].
-    dialog_of: DialogOf,
-    latest_bgra: Option<CachedFrame>,
     last_sub_info: Vec<(bool, u32, u32, i32, i32)>,
     /// Inputs of the last composite; an equal signature means the composite would be identical.
     last_composite_sig: Option<CompositeSignature>,
@@ -723,49 +870,21 @@ struct TrackedWindow {
 }
 
 struct TrackedPopup {
-    window_id: WindowId,
-    parent_id: WindowId,
     surface: PopupSurface,
-    geo: Rectangle<i32, Logical>,
-    announced: bool,
-    latest_bgra: Option<CachedFrame>,
     last_composite_sig: Option<CompositeSignature>,
 }
 
 struct TrackedX11Window {
-    window_id: WindowId,
     surface: X11Surface,
     geo: Rectangle<i32, Logical>,
-    last_title: String,
-    last_app_id: String,
-    last_width: u32,
-    last_height: u32,
-    server_side_decoration: bool,
-    announced: bool,
-    has_window_entry: bool,
-    /// The dialog relationship last sent to clients; see [`DialogOf`].
-    dialog_of: DialogOf,
     /// Whether the window asked to be modal before it was mapped; see
     /// [`crate::x11_selection::X11Display::is_modal`].
     modal_at_map: bool,
-    latest_bgra: Option<CachedFrame>,
-}
-
-/// A toplevel's dialog relationship: the window it is a dialog of, and whether it is modal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct DialogOf {
-    parent_id: Option<WindowId>,
-    modal: bool,
 }
 
 struct TrackedX11Popup {
-    window_id: WindowId,
-    parent_id: WindowId,
     surface: X11Surface,
     geo: Rectangle<i32, Logical>,
-    rel_pos: (i32, i32),
-    announced: bool,
-    latest_bgra: Option<CachedFrame>,
 }
 
 /// Keyboard focus target supporting both native Wayland surfaces and XWayland `X11Surface`s.
@@ -1269,6 +1388,13 @@ struct AppState {
     text_inputs: TextInputs,
     /// The text field the client was last told of, and its window.
     sent_text_field: Option<(WindowId, TextField)>,
+    /// The pointer's cursor, the session's clipboard and its primary selection as clients
+    /// were last told, for those that connect later.
+    sent_cursor: Option<CompositorEvent>,
+    sent_clipboard: Option<CompositorEvent>,
+    sent_primary: Option<CompositorEvent>,
+    /// Counts the primary selections there have been.
+    primary_serial: u64,
     _pointer_constraints_state: PointerConstraintsState,
     /// Absent if apps are not to know when the user is away.
     idle_notifier_state: Option<IdleNotifierState<Self>>,
@@ -1355,6 +1481,8 @@ struct AppState {
     popup_windows: HashMap<WindowId, TrackedPopup>,
     x11_windows: HashMap<WindowId, TrackedX11Window>,
     x11_popups: HashMap<WindowId, TrackedX11Popup>,
+    /// What clients are told of each window and popup in the four maps above.
+    ledger: Ledger<FramePixels>,
     x11_id_by_win: HashMap<X11Window, WindowId>,
     launched_apps: BTreeMap<u64, LaunchedApp>,
     next_server_launch_id: u64,
@@ -1375,6 +1503,8 @@ struct ServerTabletTool {
     native_buttons: HashSet<u32>,
     cursor_surface: Option<WlSurface>,
     last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
+    /// Its cursor as clients were last told.
+    sent_cursor: Option<CompositorEvent>,
 }
 
 fn tablet_tool_type_to_smithay(tool_type: TabletToolType) -> SmithayTabletToolType {
@@ -1477,10 +1607,9 @@ impl AppState {
                 if let Some(tw) = self.windows.get(&wid) {
                     return tw.scale_factor;
                 }
-                if let Some(tp) = self.popup_windows.get(&wid) {
-                    if let Some(parent) = self.windows.get(&tp.parent_id) {
-                        return parent.scale_factor;
-                    }
+                let parent = self.ledger.parent_of(wid);
+                if let Some(parent) = parent.and_then(|id| self.windows.get(&id)) {
+                    return parent.scale_factor;
                 }
             }
             match get_parent(&cur) {
@@ -1583,40 +1712,65 @@ impl AppState {
         ) {
             return;
         }
-        let bgra_cloned = (*bgra).clone();
+        let (width, height) = (*w, *h);
+        let bgra = (*bgra).clone();
         self.last_cursor_bitmap = Some((
-            *w,
-            *h,
+            width,
+            height,
             logical_w,
             logical_h,
             hotspot_x,
             hotspot_y,
-            bgra_cloned.clone(),
+            bgra.clone(),
         ));
-        let _ = self.event_tx.send(CompositorEvent::CursorBitmap {
+        self.send_cursor(CompositorEvent::CursorBitmap {
             window_id: self.focused_window_id,
-            width: *w,
-            height: *h,
+            width,
+            height,
             logical_width: logical_w,
             logical_height: logical_h,
             hotspot_x,
             hotspot_y,
-            bgra: bgra_cloned.clone(),
+            bgra: bgra.clone(),
         });
-        for (&tool_id, tool) in &self.tablet_tools {
-            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
-                    tool_id,
-                    width: *w,
-                    height: *h,
-                    logical_width: logical_w,
-                    logical_height: logical_h,
-                    hotspot_x,
-                    hotspot_y,
-                    bgra: bgra_cloned.clone(),
-                });
-            }
+        for tool_id in self.emulating_tools() {
+            self.send_cursor(CompositorEvent::TabletToolCursorBitmap {
+                tool_id,
+                width,
+                height,
+                logical_width: logical_w,
+                logical_height: logical_h,
+                hotspot_x,
+                hotspot_y,
+                bgra: bgra.clone(),
+            });
         }
+    }
+
+    /// Tell clients the cursor of the pointer or of a tablet tool, and remember it for
+    /// those that connect later.
+    fn send_cursor(&mut self, event: CompositorEvent) {
+        let sent = match &event {
+            CompositorEvent::TabletToolCursorUpdate { tool_id, .. }
+            | CompositorEvent::TabletToolCursorBitmap { tool_id, .. } => self
+                .tablet_tools
+                .get_mut(tool_id)
+                .map(|tool| &mut tool.sent_cursor),
+            _ => Some(&mut self.sent_cursor),
+        };
+        if let Some(sent) = sent {
+            *sent = Some(event.clone());
+        }
+        let _ = self.event_tx.send(event);
+    }
+
+    /// The tablet tools that act as the pointer in the focused window.
+    fn emulating_tools(&self) -> Vec<u32> {
+        let focused = Some(self.focused_window_id);
+        let emulating =
+            |t: &ServerTabletTool| t.emulating_pointer && t.current_window_id == focused;
+        let tools = self.tablet_tools.iter().filter(|(_, t)| emulating(t));
+        tools.map(|(&tool_id, _)| tool_id).collect()
     }
 
     fn emit_tablet_cursor_surface_bitmap(&mut self, tool_id: u32, surf: &WlSurface) {
@@ -1652,37 +1806,36 @@ impl AppState {
         ) {
             return;
         }
-        let bgra_cloned = (*bgra).clone();
+        let (width, height) = (*w, *h);
+        let bgra = (*bgra).clone();
         tool.last_cursor_bitmap = Some((
-            *w,
-            *h,
+            width,
+            height,
             logical_w,
             logical_h,
             hotspot_x,
             hotspot_y,
-            bgra_cloned.clone(),
+            bgra.clone(),
         ));
-        let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
+        self.send_cursor(CompositorEvent::TabletToolCursorBitmap {
             tool_id,
-            width: *w,
-            height: *h,
+            width,
+            height,
             logical_width: logical_w,
             logical_height: logical_h,
             hotspot_x,
             hotspot_y,
-            bgra: bgra_cloned,
+            bgra,
         });
     }
 
-    fn emit_emulated_tablet_cursor_update(&self, visible: bool, shape_name: &str) {
-        for (&tool_id, tool) in &self.tablet_tools {
-            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
-                    tool_id,
-                    visible,
-                    shape_name: shape_name.to_string(),
-                });
-            }
+    fn emit_emulated_tablet_cursor_update(&mut self, visible: bool, shape_name: &str) {
+        for tool_id in self.emulating_tools() {
+            self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
+                tool_id,
+                visible,
+                shape_name: shape_name.to_string(),
+            });
         }
     }
 
@@ -2114,58 +2267,33 @@ impl AppState {
         }
     }
 
-    fn close_child_wayland_popups(&mut self, root_parent_id: WindowId) {
-        let mut parents = vec![root_parent_id];
-        while let Some(parent_id) = parents.pop() {
-            let children: Vec<WindowId> = self
-                .popup_windows
-                .values()
-                .filter(|p| p.parent_id == parent_id)
-                .map(|p| p.window_id)
-                .collect();
-            for popup_id in children {
-                if let Some(popup) = self.popup_windows.remove(&popup_id) {
-                    let surf_id = popup.surface.wl_surface().id();
-                    self.surface_to_window.remove(&surf_id);
-                    self.forget_surface_buffer(&surf_id);
-                    self.release_tools_for_window(popup_id);
-                    if popup.announced {
-                        let _ = self.event_tx.send(CompositorEvent::WindowClosed {
-                            window_id: popup_id,
-                        });
-                    }
-                    parents.push(popup_id);
-                }
-            }
+    /// Tell clients what the ledger says happened.
+    fn tell(&self, events: impl IntoIterator<Item = windows::Event<FramePixels>>) {
+        for event in events {
+            let _ = self.event_tx.send(event.into());
         }
     }
 
-    fn close_child_x11_popups(&mut self, root_parent_id: WindowId) {
-        let mut parents = vec![root_parent_id];
-        while let Some(parent_id) = parents.pop() {
-            let children: Vec<WindowId> = self
-                .x11_popups
-                .values()
-                .filter(|p| p.parent_id == parent_id)
-                .map(|p| p.window_id)
-                .collect();
-            for popup_id in children {
-                if let Some(xpop) = self.x11_popups.remove(&popup_id) {
-                    self.x11_id_by_win.retain(|_, id| *id != popup_id);
-                    if let Some(wl) = xpop.surface.wl_surface() {
-                        self.surface_to_window.remove(&wl.id());
-                        self.forget_surface_buffer(&wl.id());
-                    }
-                    self.release_tools_for_window(popup_id);
-                    if xpop.announced {
-                        let _ = self.event_tx.send(CompositorEvent::WindowClosed {
-                            window_id: popup_id,
-                        });
-                    }
-                    parents.push(popup_id);
+    /// Forget window or popup `window_id`, whose handle is already gone, and the popups on
+    /// it.
+    fn forget_window(&mut self, window_id: WindowId) {
+        let (popups, events) = self.ledger.remove(window_id);
+        self.tell(events);
+        for popup_id in popups {
+            if let Some(popup) = self.popup_windows.remove(&popup_id) {
+                let surf_id = popup.surface.wl_surface().id();
+                self.surface_to_window.remove(&surf_id);
+                self.forget_surface_buffer(&surf_id);
+            } else if let Some(xpop) = self.x11_popups.remove(&popup_id) {
+                self.x11_id_by_win.retain(|_, id| *id != popup_id);
+                if let Some(wl) = xpop.surface.wl_surface() {
+                    self.surface_to_window.remove(&wl.id());
+                    self.forget_surface_buffer(&wl.id());
                 }
             }
+            self.release_tools_for_window(popup_id);
         }
+        self.release_tools_for_window(window_id);
     }
 
     /// The largest rectangle of a window that one of its surfaces declared opaque, empty if
@@ -2363,6 +2491,7 @@ impl AppState {
         let scale = sanitize_scale(scale_factor);
         let mut scale_updated = false;
         let mut toplevel_surface: Option<WlSurface> = None;
+        self.ledger.answered(window_id);
         if let Some(tracked) = self.windows.get_mut(&window_id) {
             if (tracked.scale_factor - scale).abs() > 0.005 {
                 tracked.scale_factor = scale;
@@ -2428,7 +2557,7 @@ impl AppState {
             let min_h = geo.loc.y + geo.size.h + 64;
             xwin.geo = geo;
             let surf = xwin.surface.clone();
-            let has_child_popup = self.x11_popups.values().any(|p| p.parent_id == window_id);
+            let has_child_popup = self.ledger.popups_of(window_id).next().is_some();
             let _ = surf.set_maximized(maximized);
             let _ = surf.set_fullscreen(fullscreen);
             if activated || !has_child_popup {
@@ -2453,9 +2582,9 @@ impl AppState {
                 Self::apply_surface_tree_scale(&root, scale);
             }
             let child_popups: Vec<WlSurface> = self
-                .popup_windows
-                .values()
-                .filter(|p| p.parent_id == window_id)
+                .ledger
+                .popups_of(window_id)
+                .filter_map(|id| self.popup_windows.get(&id))
                 .map(|p| p.surface.wl_surface().clone())
                 .collect();
             for pop_surf in child_popups {
@@ -2495,7 +2624,7 @@ impl AppState {
             } else if let Some(xw) = self.x11_windows.get(&window_id) {
                 self.last_focused_x11_window_id = Some(window_id);
                 let x11_surf = xw.surface.clone();
-                let has_child_popup = self.x11_popups.values().any(|p| p.parent_id == window_id);
+                let has_child_popup = self.ledger.popups_of(window_id).next().is_some();
                 let target = KeyboardFocusTarget::X11(x11_surf.clone());
                 if keyboard.current_focus().as_ref() != Some(&target) {
                     keyboard.set_focus(self, Some(target), serial);
@@ -2653,39 +2782,8 @@ impl AppState {
                 state: LaunchState::Exited(code),
             });
             if let Some(wid) = app.linked_window_id {
-                if let Some(tracked) = self.windows.get_mut(&wid) {
-                    if !tracked.has_window_entry {
-                        tracked.has_window_entry = true;
-                        let win_name = if !app.name.is_empty() {
-                            app.name
-                        } else if !tracked.last_title.is_empty() {
-                            tracked.last_title.clone()
-                        } else {
-                            tracked.last_app_id.clone()
-                        };
-                        let _ = self.event_tx.send(CompositorEvent::AppState {
-                            launch_id: WINDOW_LAUNCH_ID_BASE | wid,
-                            name: win_name,
-                            state: LaunchState::Running,
-                        });
-                    }
-                } else if let Some(xwin) = self.x11_windows.get_mut(&wid) {
-                    if !xwin.has_window_entry {
-                        xwin.has_window_entry = true;
-                        let win_name = if !app.name.is_empty() {
-                            app.name
-                        } else if !xwin.last_title.is_empty() {
-                            xwin.last_title.clone()
-                        } else {
-                            xwin.last_app_id.clone()
-                        };
-                        let _ = self.event_tx.send(CompositorEvent::AppState {
-                            launch_id: WINDOW_LAUNCH_ID_BASE | wid,
-                            name: win_name,
-                            state: LaunchState::Running,
-                        });
-                    }
-                }
+                let entry = self.ledger.give_entry(wid, &app.name);
+                self.tell(entry);
             }
         }
     }
@@ -2990,6 +3088,16 @@ impl AppState {
             CompositorCommand::TextInputEdit { field_id, edit } => {
                 self.text_inputs.edit(field_id, edit);
             }
+            CompositorCommand::SelectionRead(event) => {
+                if self.is_current_selection(&event) {
+                    let sent = match &event {
+                        CompositorEvent::ClipboardOffer { .. } => &mut self.sent_clipboard,
+                        _ => &mut self.sent_primary,
+                    };
+                    *sent = Some(event.clone());
+                    let _ = self.event_tx.send(event);
+                }
+            }
             CompositorCommand::SetClipboard { clip, fetch } => {
                 self.set_host_clipboard(HostClipboard { clip, fetch });
             }
@@ -3021,6 +3129,7 @@ impl AppState {
             }
             CompositorCommand::SetPrimarySelection { clip, fetch } => {
                 let mimes = clip.mime_types();
+                self.primary_serial += 1;
                 self.primary_owner = SelectionOwner::RemoteHost;
                 self.primary_data = Some(HostClipboard { clip, fetch });
                 set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
@@ -3067,7 +3176,8 @@ impl AppState {
                 let _ = reply.send(events);
             }
             CompositorCommand::SnapshotWindow { window_id, reply } => {
-                let _ = reply.send(self.window_snapshot_events(window_id));
+                let events = self.ledger.snapshot_of(window_id);
+                let _ = reply.send(events.into_iter().map(Into::into).collect());
             }
             CompositorCommand::NotificationClicked {
                 pid,
@@ -3108,161 +3218,8 @@ impl AppState {
         }
     }
 
-    /// Events that re-create and paint a single announced toplevel window (Wayland or
-    /// X11) and any open popups attached to it, used when a client reattaches a detached
-    /// window. Of a popup, only its frame.
-    fn window_snapshot_events(&self, window_id: WindowId) -> Vec<CompositorEvent> {
-        let mut events = Vec::new();
-        if let Some(tracked) = self.windows.get(&window_id) {
-            if tracked.announced {
-                events.push(CompositorEvent::WindowCreated {
-                    window_id: tracked.window_id,
-                    title: tracked.last_title.clone(),
-                    app_id: tracked.last_app_id.clone(),
-                    width: tracked.last_width,
-                    height: tracked.last_height,
-                });
-                events.push(CompositorEvent::SetDecorationMode {
-                    window_id: tracked.window_id,
-                    server_side: tracked.server_side_decoration,
-                });
-                if tracked.dialog_of.parent_id.is_some() || tracked.dialog_of.modal {
-                    events.push(CompositorEvent::WindowParent {
-                        window_id: tracked.window_id,
-                        parent_id: tracked.dialog_of.parent_id,
-                        modal: tracked.dialog_of.modal,
-                    });
-                }
-                if let Some(frame) = &tracked.latest_bgra {
-                    events.push(CompositorEvent::FrameCommitted {
-                        window_id: tracked.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        pixels: frame.pixels.clone(),
-                        damage: FrameDamage::Full,
-                    });
-                }
-                for popup in self.popup_windows.values() {
-                    if popup.announced && popup.parent_id == window_id {
-                        if let Some(frame) = &popup.latest_bgra {
-                            events.push(CompositorEvent::PopupCreated {
-                                window_id: popup.window_id,
-                                parent_id: popup.parent_id,
-                                x: popup.geo.loc.x,
-                                y: popup.geo.loc.y,
-                                width: frame.logical_width,
-                                height: frame.logical_height,
-                            });
-                            events.push(CompositorEvent::PopupFrame {
-                                window_id: popup.window_id,
-                                width: frame.width,
-                                height: frame.height,
-                                logical_width: frame.logical_width,
-                                logical_height: frame.logical_height,
-                                geometry: frame.geometry,
-                                input_bounds: frame.input_bounds,
-                                opaque: frame.opaque,
-                                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        } else if let Some(xwin) = self.x11_windows.get(&window_id) {
-            if xwin.announced {
-                events.push(CompositorEvent::WindowCreated {
-                    window_id: xwin.window_id,
-                    title: xwin.last_title.clone(),
-                    app_id: xwin.last_app_id.clone(),
-                    width: xwin.last_width,
-                    height: xwin.last_height,
-                });
-                events.push(CompositorEvent::SetDecorationMode {
-                    window_id: xwin.window_id,
-                    server_side: xwin.server_side_decoration,
-                });
-                if xwin.dialog_of.parent_id.is_some() || xwin.dialog_of.modal {
-                    events.push(CompositorEvent::WindowParent {
-                        window_id: xwin.window_id,
-                        parent_id: xwin.dialog_of.parent_id,
-                        modal: xwin.dialog_of.modal,
-                    });
-                }
-                if let Some(frame) = &xwin.latest_bgra {
-                    events.push(CompositorEvent::FrameCommitted {
-                        window_id: xwin.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        pixels: frame.pixels.clone(),
-                        damage: FrameDamage::Full,
-                    });
-                }
-                for xpop in self.x11_popups.values() {
-                    if xpop.announced && xpop.parent_id == window_id {
-                        if let Some(frame) = &xpop.latest_bgra {
-                            events.push(CompositorEvent::PopupCreated {
-                                window_id: xpop.window_id,
-                                parent_id: xpop.parent_id,
-                                x: xpop.rel_pos.0,
-                                y: xpop.rel_pos.1,
-                                width: frame.logical_width,
-                                height: frame.logical_height,
-                            });
-                            events.push(CompositorEvent::PopupFrame {
-                                window_id: xpop.window_id,
-                                width: frame.width,
-                                height: frame.height,
-                                logical_width: frame.logical_width,
-                                logical_height: frame.logical_height,
-                                geometry: frame.geometry,
-                                input_bounds: frame.input_bounds,
-                                opaque: frame.opaque,
-                                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if events.is_empty() {
-            let popup = self.popup_windows.get(&window_id);
-            let x11_popup = self.x11_popups.get(&window_id);
-            let frame = popup
-                .filter(|p| p.announced)
-                .and_then(|p| p.latest_bgra.as_ref())
-                .or_else(|| {
-                    x11_popup
-                        .filter(|p| p.announced)
-                        .and_then(|p| p.latest_bgra.as_ref())
-                });
-            events.extend(frame.map(|frame| CompositorEvent::PopupFrame {
-                window_id,
-                width: frame.width,
-                height: frame.height,
-                logical_width: frame.logical_width,
-                logical_height: frame.logical_height,
-                geometry: frame.geometry,
-                input_bounds: frame.input_bounds,
-                opaque: frame.opaque,
-                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
-            }));
-        }
-        events
-    }
-
     /// Events that bring a freshly connected (or resyncing) client up to date: every
-    /// running app and window entry, and every announced window and popup with its
-    /// decoration mode and latest frame.
+    /// running app, and every window and popup.
     fn snapshot_events(&self) -> Vec<CompositorEvent> {
         let mut events = Vec::new();
         for app in self.launched_apps.values() {
@@ -3280,167 +3237,32 @@ impl AppState {
                 }
             }
         }
-        for tracked in self.windows.values() {
-            if tracked.announced && tracked.has_window_entry {
-                let win_name = if !tracked.last_title.is_empty() {
-                    tracked.last_title.clone()
-                } else if !tracked.last_app_id.is_empty() {
-                    tracked.last_app_id.clone()
-                } else {
-                    format!("Window #{}", tracked.window_id)
-                };
-                events.push(CompositorEvent::AppState {
-                    launch_id: WINDOW_LAUNCH_ID_BASE | tracked.window_id,
-                    name: win_name,
-                    state: LaunchState::Running,
-                });
-            }
-        }
-        for tracked in self.windows.values() {
-            if tracked.announced {
-                events.push(CompositorEvent::WindowCreated {
-                    window_id: tracked.window_id,
-                    title: tracked.last_title.clone(),
-                    app_id: tracked.last_app_id.clone(),
-                    width: tracked.last_width,
-                    height: tracked.last_height,
-                });
-                events.push(CompositorEvent::SetDecorationMode {
-                    window_id: tracked.window_id,
-                    server_side: tracked.server_side_decoration,
-                });
-                if let Some(frame) = &tracked.latest_bgra {
-                    events.push(CompositorEvent::FrameCommitted {
-                        window_id: tracked.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        pixels: frame.pixels.clone(),
-                        damage: FrameDamage::Full,
-                    });
-                }
-            }
-        }
-        for popup in self.popup_windows.values() {
-            if popup.announced {
-                if let Some(frame) = &popup.latest_bgra {
-                    events.push(CompositorEvent::PopupCreated {
-                        window_id: popup.window_id,
-                        parent_id: popup.parent_id,
-                        x: popup.geo.loc.x,
-                        y: popup.geo.loc.y,
-                        width: frame.logical_width,
-                        height: frame.logical_height,
-                    });
-                    events.push(CompositorEvent::PopupFrame {
-                        window_id: popup.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        bgra: (*frame.pixels.to_cpu_bgra()).clone(),
-                    });
-                }
-            }
-        }
-        for xwin in self.x11_windows.values() {
-            if xwin.announced {
-                if xwin.has_window_entry {
-                    let win_name = if !xwin.last_title.is_empty() {
-                        xwin.last_title.clone()
-                    } else if !xwin.last_app_id.is_empty() {
-                        xwin.last_app_id.clone()
-                    } else {
-                        format!("X11 Window #{}", xwin.window_id)
-                    };
-                    events.push(CompositorEvent::AppState {
-                        launch_id: WINDOW_LAUNCH_ID_BASE | xwin.window_id,
-                        name: win_name,
-                        state: LaunchState::Running,
-                    });
-                }
-                events.push(CompositorEvent::WindowCreated {
-                    window_id: xwin.window_id,
-                    title: xwin.last_title.clone(),
-                    app_id: xwin.last_app_id.clone(),
-                    width: xwin.last_width,
-                    height: xwin.last_height,
-                });
-                events.push(CompositorEvent::SetDecorationMode {
-                    window_id: xwin.window_id,
-                    server_side: xwin.server_side_decoration,
-                });
-                if let Some(frame) = &xwin.latest_bgra {
-                    events.push(CompositorEvent::FrameCommitted {
-                        window_id: xwin.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        pixels: frame.pixels.clone(),
-                        damage: FrameDamage::Full,
-                    });
-                }
-            }
-        }
-        for xpop in self.x11_popups.values() {
-            if xpop.announced {
-                if let Some(frame) = &xpop.latest_bgra {
-                    events.push(CompositorEvent::PopupCreated {
-                        window_id: xpop.window_id,
-                        parent_id: xpop.parent_id,
-                        x: xpop.rel_pos.0,
-                        y: xpop.rel_pos.1,
-                        width: frame.logical_width,
-                        height: frame.logical_height,
-                    });
-                    events.push(CompositorEvent::PopupFrame {
-                        window_id: xpop.window_id,
-                        width: frame.width,
-                        height: frame.height,
-                        logical_width: frame.logical_width,
-                        logical_height: frame.logical_height,
-                        geometry: frame.geometry,
-                        input_bounds: frame.input_bounds,
-                        opaque: frame.opaque,
-                        bgra: (*frame.pixels.to_cpu_bgra()).clone(),
-                    });
-                }
-            }
-        }
-        // After every window is announced, so each parent already exists on the client.
-        // Plain windows too: a resyncing client may have missed the message that unlinked
-        // one.
-        // A client that kept its windows also takes the first of these as the end of the list.
-        let dialogs = self
-            .windows
-            .values()
-            .filter(|t| t.announced)
-            .map(|t| (t.window_id, t.dialog_of))
-            .chain(
-                self.x11_windows
-                    .values()
-                    .filter(|x| x.announced)
-                    .map(|x| (x.window_id, x.dialog_of)),
-            );
-        for (window_id, dialog_of) in dialogs {
-            events.push(CompositorEvent::WindowParent {
-                window_id,
-                parent_id: dialog_of.parent_id,
-                modal: dialog_of.modal,
-            });
-        }
+        events.extend(self.ledger.snapshot().into_iter().map(Into::into));
+        events.extend(self.sent_cursor.clone());
+        let tools = self.tablet_tools.values();
+        events.extend(tools.filter_map(|tool| tool.sent_cursor.clone()));
+        // Also that there is none: the client may have missed that it went away.
+        let (window_id, field) = match &self.sent_text_field {
+            Some((window_id, field)) => (*window_id, Some(field.clone())),
+            None => (self.focused_window_id, None),
+        };
+        events.push(CompositorEvent::TextField { window_id, field });
+        let selections = [&self.sent_clipboard, &self.sent_primary];
+        let current = |event: &&CompositorEvent| self.is_current_selection(event);
+        events.extend(selections.into_iter().flatten().filter(current).cloned());
         events
+    }
+
+    /// Whether `event` tells a selection that a session app still holds. Not one that was
+    /// replaced since, least of all by the client's: that one is the newer.
+    fn is_current_selection(&self, event: &CompositorEvent) -> bool {
+        match event {
+            CompositorEvent::ClipboardOffer { offer_id, .. } => {
+                self.owned_clipboard_offer == Some(*offer_id)
+            }
+            CompositorEvent::PrimarySelectionText { serial, .. } => *serial == self.primary_serial,
+            _ => false,
+        }
     }
 
     /// The current dialog relationship of toplevel `window_id`, Wayland or X11.
@@ -3473,16 +3295,17 @@ impl AppState {
                 modal: xwin.modal_at_map,
             }
         };
-        // A window can't be its own dialog.
+        // A window can't be its own dialog, nor one of a window no client has heard of.
+        let parent = |p: &WindowId| *p != window_id && self.ledger.is_announced(*p);
         Some(DialogOf {
-            parent_id: dialog_of.parent_id.filter(|&p| p != window_id),
+            parent_id: dialog_of.parent_id.filter(parent),
             ..dialog_of
         })
     }
 
-    /// Re-check every toplevel's dialog relationship, after a toplevel appeared or went
-    /// away: dialogs of a parent that wasn't tracked yet get linked to it, and dialogs of a
-    /// parent that is gone are unlinked.
+    /// Re-check every toplevel's dialog relationship, after a toplevel was announced or went
+    /// away: dialogs of a parent that wasn't announced yet get linked to it, and dialogs of
+    /// a parent that is gone are unlinked.
     fn resync_dialogs(&mut self) {
         let ids: Vec<WindowId> = self
             .windows
@@ -3502,23 +3325,11 @@ impl AppState {
         let Some(current) = self.current_dialog_of(window_id) else {
             return;
         };
-        let (announced, last) = if let Some(t) = self.windows.get_mut(&window_id) {
-            (t.announced, &mut t.dialog_of)
-        } else if let Some(x) = self.x11_windows.get_mut(&window_id) {
-            (x.announced, &mut x.dialog_of)
-        } else {
-            return;
-        };
-        if !announced || *last == current {
-            return;
+        let told = self.ledger.set_dialog_of(window_id, current);
+        if told.is_some() {
+            debug!(window_id, ?current, "toplevel dialog relationship changed");
         }
-        *last = current;
-        debug!(window_id, ?current, "toplevel dialog relationship changed");
-        let _ = self.event_tx.send(CompositorEvent::WindowParent {
-            window_id,
-            parent_id: current.parent_id,
-            modal: current.modal,
-        });
+        self.tell(told);
     }
 
     /// Launch the initial command once XWayland has settled and the session is ready.
@@ -3679,19 +3490,15 @@ impl AppState {
         let Some(&window_id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
             return;
         };
-        let Some(tracked) = self.windows.get_mut(&window_id).filter(|w| w.announced) else {
-            return;
-        };
         let (title, app_id) = toplevel_names(surface.wl_surface());
-        tracked.last_title.clone_from(&title);
-        tracked.last_app_id.clone_from(&app_id);
-        let _ = self.event_tx.send(CompositorEvent::WindowCreated {
-            window_id,
-            title,
-            app_id,
-            width: tracked.last_width,
-            height: tracked.last_height,
-        });
+        let told = self.ledger.set_names(window_id, title, app_id);
+        self.tell(told);
+    }
+
+    /// Ask clients for `ask` on behalf of the app of window `window_id`.
+    fn ask(&mut self, window_id: WindowId, ask: Ask) {
+        let told = self.ledger.ask(window_id, ask);
+        self.tell(told);
     }
 
     fn recomposite_window(&mut self, window_id: WindowId, root_surface: &WlSurface) {
@@ -3817,7 +3624,7 @@ impl AppState {
             return;
         }
         let prev_sig = tracked.last_composite_sig.replace(sig.clone());
-        let announced = tracked.announced;
+        let announced = self.ledger.is_announced(window_id);
 
         // Each buffered surface, bottom to top, with its destination rectangle.
         let mut layers: Vec<(ObjectId, CompositeLayer)> = Vec::new();
@@ -3881,13 +3688,7 @@ impl AppState {
             if !has_subsurfaces && downscale_to.is_none() {
                 // Drop the old buffer for the identical new one, so it can be reused.
                 let pixels = self.surface_buffers[&root_id].2.clone();
-                if let Some(frame) = self
-                    .windows
-                    .get_mut(&window_id)
-                    .and_then(|t| t.latest_bgra.as_mut())
-                {
-                    frame.pixels = pixels;
-                }
+                self.ledger.replace_pixels(window_id, pixels);
             }
             return;
         }
@@ -3911,9 +3712,8 @@ impl AppState {
         let composite = match downscale_to {
             Some(out) => {
                 let prev = self
-                    .windows
-                    .get(&window_id)
-                    .and_then(|t| t.latest_bgra.as_ref())
+                    .ledger
+                    .frame(window_id)
                     .filter(|f| (f.width, f.height) == out)
                     .map(|f| f.pixels.clone());
                 self.downscale_frame(
@@ -3967,85 +3767,26 @@ impl AppState {
             pixels: composite,
         };
 
-        if tracked.latest_bgra.as_ref() == Some(&new_frame) {
-            return;
-        }
-
-        let announcing = !tracked.announced && win_log_w > 0 && win_log_h > 0;
+        let scale_factor = tracked.scale_factor;
+        let announcing = !announced;
         if announcing {
-            tracked.announced = true;
-            tracked.last_width = win_log_w;
-            tracked.last_height = win_log_h;
             let (title, app_id) = toplevel_names(root_surface);
-            tracked.last_title = title.clone();
-            tracked.last_app_id = app_id.clone();
-            let _ = self.event_tx.send(CompositorEvent::WindowCreated {
-                window_id,
-                title: title.clone(),
-                app_id: app_id.clone(),
-                width: win_log_w,
-                height: win_log_h,
-            });
-            let _ = self.event_tx.send(CompositorEvent::SetDecorationMode {
-                window_id,
-                server_side: tracked.server_side_decoration,
-            });
-            let client_pid = root_surface
-                .client()
-                .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                .map(|creds| creds.pid);
-            let claimed = claim_launch_for_window(&mut self.launched_apps, client_pid, window_id);
-            if let Some((launch_id, name)) = claimed {
-                let _ = self.event_tx.send(CompositorEvent::AppState {
-                    launch_id,
-                    name,
-                    state: LaunchState::Running,
-                });
-                let _ = self.event_tx.send(CompositorEvent::AppWindow {
-                    launch_id,
-                    window_id,
-                });
-            } else {
-                tracked.has_window_entry = true;
-                let win_name = if !title.is_empty() {
-                    title
-                } else if !app_id.is_empty() {
-                    app_id
-                } else {
-                    format!("Window #{window_id}")
-                };
-                let _ = self.event_tx.send(CompositorEvent::AppState {
-                    launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
-                    name: win_name,
-                    state: LaunchState::Running,
-                });
-            }
-        } else if win_log_w != tracked.last_width || win_log_h != tracked.last_height {
-            tracked.last_width = win_log_w;
-            tracked.last_height = win_log_h;
-            let _ = self.event_tx.send(CompositorEvent::WindowConfigured {
-                window_id,
-                width: win_log_w,
-                height: win_log_h,
-                scale_factor: tracked.scale_factor,
-            });
+            self.ledger.set_names(window_id, title, app_id);
         }
-
-        tracked.latest_bgra = Some(new_frame.clone());
-        let _ = self.event_tx.send(CompositorEvent::FrameCommitted {
-            window_id,
-            width: new_frame.width,
-            height: new_frame.height,
-            logical_width: new_frame.logical_width,
-            logical_height: new_frame.logical_height,
-            geometry: new_frame.geometry,
-            input_bounds: new_frame.input_bounds,
-            opaque: new_frame.opaque,
-            pixels: new_frame.pixels,
-            damage,
-        });
-        if announcing {
-            self.sync_dialog_of(window_id);
+        let (display_handle, launched_apps) = (&self.display_handle, &mut self.launched_apps);
+        let events = self
+            .ledger
+            .commit(window_id, new_frame, damage, scale_factor, || {
+                let client_pid = root_surface
+                    .client()
+                    .and_then(|c| c.get_credentials(display_handle).ok())
+                    .map(|creds| creds.pid);
+                claim_launch_for_window(launched_apps, client_pid, window_id)
+            });
+        self.tell(events);
+        if announcing && self.ledger.is_announced(window_id) {
+            // Its own relationship, and those of the dialogs that waited for it.
+            self.resync_dialogs();
         }
     }
 
@@ -4084,7 +3825,6 @@ impl AppState {
         let geometry = clamp_window_geometry(xdg_geo, root_log_w, root_log_h);
         let input_bounds = self.tree_input_bounds(&root_surface, root_log_w, root_log_h);
         let opaque = self.tree_opaque_rect(&root_surface, root_log_w, root_log_h);
-        let (pop_log_w, pop_log_h) = (geometry.width, geometry.height);
         let (pop_phys_w, pop_phys_h) = (surf_w, surf_h);
         // Downscaled like its toplevel (see `recomposite_window`).
         let downscale_to = if self.downscale_hidpi {
@@ -4115,7 +3855,8 @@ impl AppState {
         if let Some(popup) = self.popup_windows.get_mut(&window_id) {
             if let Some(g) = acked_geo {
                 if g.size.w > 0 && g.size.h > 0 {
-                    popup.geo = g;
+                    self.ledger
+                        .set_popup_position(window_id, (g.loc.x, g.loc.y));
                 }
             }
             if popup.last_composite_sig.as_ref() == Some(&sig) {
@@ -4173,11 +3914,6 @@ impl AppState {
             bgra = scaled;
         }
 
-        let Some(popup) = self.popup_windows.get_mut(&window_id) else {
-            return;
-        };
-
-        let bgra_arc = Arc::new(bgra);
         let new_frame = CachedFrame {
             width: frame_w,
             height: frame_h,
@@ -4186,37 +3922,10 @@ impl AppState {
             geometry,
             input_bounds,
             opaque,
-            pixels: FramePixels::Cpu(Arc::clone(&bgra_arc)),
+            pixels: FramePixels::Cpu(Arc::new(bgra)),
         };
-
-        if popup.latest_bgra.as_ref() == Some(&new_frame) {
-            return;
-        }
-
-        if !popup.announced {
-            popup.announced = true;
-            let _ = self.event_tx.send(CompositorEvent::PopupCreated {
-                window_id,
-                parent_id: popup.parent_id,
-                x: popup.geo.loc.x,
-                y: popup.geo.loc.y,
-                width: pop_log_w,
-                height: pop_log_h,
-            });
-        }
-
-        popup.latest_bgra = Some(new_frame.clone());
-        let _ = self.event_tx.send(CompositorEvent::PopupFrame {
-            window_id,
-            width: new_frame.width,
-            height: new_frame.height,
-            logical_width: new_frame.logical_width,
-            logical_height: new_frame.logical_height,
-            geometry: new_frame.geometry,
-            input_bounds: new_frame.input_bounds,
-            opaque: new_frame.opaque,
-            bgra: (*bgra_arc).clone(),
-        });
+        let events = self.ledger.commit_popup(window_id, new_frame);
+        self.tell(events);
     }
 }
 
@@ -5173,23 +4882,14 @@ impl XdgShellHandler for AppState {
         self.windows.insert(
             window_id,
             TrackedWindow {
-                window_id,
                 window,
-                last_title: String::new(),
-                last_app_id: String::new(),
-                last_width: 0,
-                last_height: 0,
                 scale_factor: initial_scale,
-                server_side_decoration: initial_ssd,
-                announced: false,
-                has_window_entry: false,
-                dialog_of: DialogOf::default(),
-                latest_bgra: None,
                 last_sub_info: Vec::new(),
                 last_composite_sig: None,
                 downscaled_to: None,
             },
         );
+        self.ledger.add_toplevel(window_id, initial_ssd);
         self.focused_window_id = window_id;
         if let Some(keyboard) = self.seat.get_keyboard() {
             let serial = SERIAL_COUNTER.next_serial();
@@ -5219,21 +4919,8 @@ impl XdgShellHandler for AppState {
         if let Some(window_id) = self.surface_to_window.remove(&surf_id) {
             if let Some(tracked) = self.windows.remove(&window_id) {
                 self.space.unmap_elem(&tracked.window);
-                if tracked.announced {
-                    let _ = self
-                        .event_tx
-                        .send(CompositorEvent::WindowClosed { window_id });
-                    if tracked.has_window_entry {
-                        let _ = self.event_tx.send(CompositorEvent::AppState {
-                            launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
-                            name: tracked.last_title,
-                            state: LaunchState::Exited(0),
-                        });
-                    }
-                }
             }
-            self.close_child_wayland_popups(window_id);
-            self.release_tools_for_window(window_id);
+            self.forget_window(window_id);
             self.resync_dialogs();
             debug!(window_id, "xdg_toplevel destroyed");
         }
@@ -5266,10 +4953,7 @@ impl XdgShellHandler for AppState {
         let surf_id = surface.wl_surface().id();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
             debug!(window_id, "remote app requested maximize");
-            let _ = self.event_tx.send(CompositorEvent::SetMaximized {
-                window_id,
-                maximized: true,
-            });
+            self.ask(window_id, Ask::Maximized(true));
         }
     }
 
@@ -5280,10 +4964,7 @@ impl XdgShellHandler for AppState {
         });
         surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
-            let _ = self.event_tx.send(CompositorEvent::SetMaximized {
-                window_id,
-                maximized: false,
-            });
+            self.ask(window_id, Ask::Maximized(false));
         }
     }
 
@@ -5307,10 +4988,7 @@ impl XdgShellHandler for AppState {
         });
         surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
-            let _ = self.event_tx.send(CompositorEvent::SetFullscreen {
-                window_id,
-                fullscreen: true,
-            });
+            self.ask(window_id, Ask::Fullscreen(true));
         }
     }
 
@@ -5321,10 +4999,7 @@ impl XdgShellHandler for AppState {
         });
         surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
-            let _ = self.event_tx.send(CompositorEvent::SetFullscreen {
-                window_id,
-                fullscreen: false,
-            });
+            self.ask(window_id, Ask::Fullscreen(false));
         }
     }
 
@@ -5375,29 +5050,20 @@ impl XdgShellHandler for AppState {
         self.popup_windows.insert(
             window_id,
             TrackedPopup {
-                window_id,
-                parent_id,
                 surface,
-                geo,
-                announced: false,
-                latest_bgra: None,
                 last_composite_sig: None,
             },
         );
+        self.ledger
+            .add_popup(window_id, parent_id, (geo.loc.x, geo.loc.y));
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         let surf_id = surface.wl_surface().id();
         self.forget_surface_buffer(&surf_id);
         if let Some(window_id) = self.surface_to_window.remove(&surf_id) {
-            if let Some(popup) = self.popup_windows.remove(&window_id) {
-                if popup.announced {
-                    let _ = self
-                        .event_tx
-                        .send(CompositorEvent::WindowClosed { window_id });
-                }
-                self.close_child_wayland_popups(window_id);
-                self.release_tools_for_window(window_id);
+            if self.popup_windows.remove(&window_id).is_some() {
+                self.forget_window(window_id);
             }
         }
     }
@@ -5418,18 +5084,11 @@ impl XdgShellHandler for AppState {
 
         let surf_id = surface.wl_surface().id();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
-            if let Some(popup) = self.popup_windows.get_mut(&window_id) {
-                popup.geo = geo;
-                if popup.announced {
-                    let _ = self.event_tx.send(CompositorEvent::PopupRepositioned {
-                        window_id,
-                        x: geo.loc.x,
-                        y: geo.loc.y,
-                        width: geo.size.w.max(1) as u32,
-                        height: geo.size.h.max(1) as u32,
-                    });
-                }
-            }
+            let size = (geo.size.w.max(1) as u32, geo.size.h.max(1) as u32);
+            let told = self
+                .ledger
+                .move_popup(window_id, (geo.loc.x, geo.loc.y), size);
+            self.tell(told);
         }
     }
 }
@@ -5456,7 +5115,7 @@ impl SeatHandler for AppState {
             CursorImageStatus::Hidden => {
                 self.cursor_surface = None;
                 self.last_cursor_bitmap = None;
-                let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                self.send_cursor(CompositorEvent::CursorUpdate {
                     window_id: self.focused_window_id,
                     visible: false,
                     shape_name: String::new(),
@@ -5467,7 +5126,7 @@ impl SeatHandler for AppState {
                 self.cursor_surface = None;
                 self.last_cursor_bitmap = None;
                 let shape_name = icon.name().to_string();
-                let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                self.send_cursor(CompositorEvent::CursorUpdate {
                     window_id: self.focused_window_id,
                     visible: true,
                     shape_name: shape_name.clone(),
@@ -5486,7 +5145,7 @@ impl SeatHandler for AppState {
                     self.emit_cursor_surface_bitmap(&surf);
                 } else {
                     self.last_cursor_bitmap = None;
-                    let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
+                    self.send_cursor(CompositorEvent::CursorUpdate {
                         window_id: self.focused_window_id,
                         visible: true,
                         shape_name: "default".to_string(),
@@ -5770,7 +5429,7 @@ impl ClipboardRequest {
     /// offer.
     fn spawn_reader(
         self,
-        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        read: CalloopSender<CompositorCommand>,
         mut request: impl FnMut(String, OwnedFd) -> bool,
     ) {
         let mut open = |mime: String| -> Option<OwnedFd> {
@@ -5798,12 +5457,13 @@ impl ClipboardRequest {
                 );
                 complete.then(|| String::from_utf8(buf).ok()).flatten()
             });
-            let _ = event_tx.send(CompositorEvent::ClipboardOffer {
+            let offer = CompositorEvent::ClipboardOffer {
                 offer_id,
                 mimes,
                 text,
                 paths,
-            });
+            };
+            let _ = read.send(CompositorCommand::SelectionRead(offer));
         });
     }
 }
@@ -5936,6 +5596,7 @@ impl SelectionHandler for AppState {
             };
         } else {
             self.primary_data = None;
+            self.primary_serial += 1;
             self.primary_owner = if source.is_some() {
                 SelectionOwner::WaylandClient
             } else {
@@ -5995,7 +5656,7 @@ impl AppState {
     fn poll_pending_selections(&mut self) {
         if let Some(req) = self.pending_clipboard.take() {
             let seat = self.seat.clone();
-            req.spawn_reader(self.event_tx.clone(), |mime, fd| {
+            req.spawn_reader(self.cmd_tx.clone(), |mime, fd| {
                 request_data_device_client_selection(&seat, mime, fd).is_ok()
             });
             let _ = self.display_handle.flush_clients();
@@ -6005,11 +5666,12 @@ impl AppState {
                 let write_fd: OwnedFd = write_pipe.into();
                 if request_primary_client_selection(&self.seat, mime, write_fd).is_ok() {
                     let _ = self.display_handle.flush_clients();
-                    let event_tx = self.event_tx.clone();
+                    let (read, serial) = (self.cmd_tx.clone(), self.primary_serial);
                     let read_fd: OwnedFd = read_pipe.into();
                     std::thread::spawn(move || {
                         if let Some(text) = read_selection_fd_bounded(read_fd) {
-                            let _ = event_tx.send(CompositorEvent::PrimarySelectionText { text });
+                            let text = CompositorEvent::PrimarySelectionText { serial, text };
+                            let _ = read.send(CompositorCommand::SelectionRead(text));
                         }
                     });
                 }
@@ -6028,20 +5690,11 @@ impl AppState {
         let x11_scale = sanitize_scale(self.xwayland_scale);
         let log_w = ((w as f64 / x11_scale).round() as u32).max(1);
         let log_h = ((h as f64 / x11_scale).round() as u32).max(1);
-        let Some(xwin) = self.x11_windows.get_mut(&window_id) else {
+        let Some(xwin) = self.x11_windows.get(&window_id) else {
             return;
         };
-        let mut title = xwin.surface.title();
-        let app_id = x11_app_id(&xwin.surface.class(), &xwin.surface.instance());
-        if title.is_empty() {
-            title = if !app_id.is_empty() {
-                app_id.clone()
-            } else {
-                format!("X11 Window #{window_id}")
-            };
-        }
-        let title_or_app_changed = title != xwin.last_title || app_id != xwin.last_app_id;
-        let size_changed = log_w != xwin.last_width || log_h != xwin.last_height;
+        let (title, app_id) = x11_names(&xwin.surface, window_id);
+        let x11_pid = xwin.surface.pid().and_then(|p| i32::try_from(p).ok());
         let new_frame = CachedFrame {
             width: w,
             height: h,
@@ -6052,13 +5705,14 @@ impl AppState {
             opaque: FrameRect::NONE,
             pixels: pixels_ref.clone(),
         };
-        let frame_unchanged = xwin.announced
-            && !title_or_app_changed
-            && xwin.latest_bgra.as_ref() == Some(&new_frame);
-        if frame_unchanged {
+        let told = self.ledger.set_names(window_id, title, app_id);
+        self.tell(told);
+        let announced = self.ledger.is_announced(window_id);
+        let prev = self.ledger.frame(window_id);
+        if announced && prev == Some(&new_frame) {
             return;
         }
-        let same_layout = xwin.latest_bgra.as_ref().is_some_and(|prev| {
+        let same_layout = prev.is_some_and(|prev| {
             (
                 prev.width,
                 prev.height,
@@ -6072,94 +5726,21 @@ impl AppState {
         } else {
             FrameDamage::Full
         };
-        let Some(xwin) = self.x11_windows.get_mut(&window_id) else {
-            return;
-        };
         // A new buffer without damage: the client's contents are unchanged.
-        if damage.is_empty() && xwin.announced && !title_or_app_changed {
-            xwin.latest_bgra = Some(new_frame);
+        if damage.is_empty() && announced {
+            self.ledger.replace_pixels(window_id, new_frame.pixels);
             return;
         }
-
-        xwin.last_title = title.clone();
-        xwin.last_app_id = app_id.clone();
-        xwin.last_width = log_w;
-        xwin.last_height = log_h;
-        xwin.latest_bgra = Some(new_frame.clone());
-
-        let announcing = !xwin.announced;
-        if announcing {
-            xwin.announced = true;
-            let ssd = xwin.server_side_decoration;
-            let _ = self.event_tx.send(CompositorEvent::WindowCreated {
-                window_id,
-                title: title.clone(),
-                app_id: app_id.clone(),
-                width: log_w,
-                height: log_h,
+        // The Wayland client here is Xwayland, so the launch is found by the X11 pid.
+        let launched_apps = &mut self.launched_apps;
+        let events = self
+            .ledger
+            .commit(window_id, new_frame, damage, x11_scale, || {
+                claim_launch_for_window(launched_apps, x11_pid, window_id)
             });
-            let _ = self.event_tx.send(CompositorEvent::SetDecorationMode {
-                window_id,
-                server_side: ssd,
-            });
-
-            // Link to the launched app that owns this window's process, or emit a standalone
-            // window AppState. (The Wayland client here is Xwayland, so use the X11 pid.)
-            let x11_pid = xwin.surface.pid().and_then(|p| i32::try_from(p).ok());
-            let matched_launch =
-                claim_launch_for_window(&mut self.launched_apps, x11_pid, window_id);
-            if let Some((lid, lname)) = matched_launch {
-                let _ = self.event_tx.send(CompositorEvent::AppState {
-                    launch_id: lid,
-                    name: lname,
-                    state: LaunchState::Running,
-                });
-                let _ = self.event_tx.send(CompositorEvent::AppWindow {
-                    launch_id: lid,
-                    window_id,
-                });
-            } else if let Some(xwin_mut) = self.x11_windows.get_mut(&window_id) {
-                xwin_mut.has_window_entry = true;
-                let _ = self.event_tx.send(CompositorEvent::AppState {
-                    launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
-                    name: title,
-                    state: LaunchState::Running,
-                });
-            }
-        } else {
-            if title_or_app_changed {
-                let _ = self.event_tx.send(CompositorEvent::WindowCreated {
-                    window_id,
-                    title,
-                    app_id,
-                    width: log_w,
-                    height: log_h,
-                });
-            }
-            if size_changed {
-                let _ = self.event_tx.send(CompositorEvent::WindowConfigured {
-                    window_id,
-                    width: log_w,
-                    height: log_h,
-                    scale_factor: x11_scale,
-                });
-            }
-        }
-
-        let _ = self.event_tx.send(CompositorEvent::FrameCommitted {
-            window_id,
-            width: new_frame.width,
-            height: new_frame.height,
-            logical_width: new_frame.logical_width,
-            logical_height: new_frame.logical_height,
-            geometry: new_frame.geometry,
-            input_bounds: new_frame.input_bounds,
-            opaque: new_frame.opaque,
-            pixels: new_frame.pixels,
-            damage,
-        });
-        if announcing {
-            self.sync_dialog_of(window_id);
+        self.tell(events);
+        if !announced {
+            self.resync_dialogs();
         }
     }
 
@@ -6174,9 +5755,6 @@ impl AppState {
         let x11_scale = sanitize_scale(self.xwayland_scale);
         let log_w = ((w as f64 / x11_scale).round() as u32).max(1);
         let log_h = ((h as f64 / x11_scale).round() as u32).max(1);
-        let Some(xpop) = self.x11_popups.get_mut(&window_id) else {
-            return;
-        };
         let new_frame = CachedFrame {
             width: w,
             height: h,
@@ -6187,126 +5765,66 @@ impl AppState {
             opaque: FrameRect::NONE,
             pixels: pixels_ref.clone(),
         };
-        if xpop.announced && xpop.latest_bgra.as_ref() == Some(&new_frame) {
-            return;
-        }
-        let popup_bgra = (*new_frame.pixels.to_cpu_bgra()).clone();
-        xpop.latest_bgra = Some(new_frame.clone());
-        if !xpop.announced {
-            xpop.announced = true;
-            debug!(
-                window_id,
-                parent_id = xpop.parent_id,
-                x = xpop.rel_pos.0,
-                y = xpop.rel_pos.1,
-                w,
-                h,
-                log_w,
-                log_h,
-                "emitting PopupCreated for X11 popup"
-            );
-            let _ = self.event_tx.send(CompositorEvent::PopupCreated {
-                window_id,
-                parent_id: xpop.parent_id,
-                x: xpop.rel_pos.0,
-                y: xpop.rel_pos.1,
-                width: log_w,
-                height: log_h,
-            });
-        }
-        let _ = self.event_tx.send(CompositorEvent::PopupFrame {
-            window_id,
-            width: new_frame.width,
-            height: new_frame.height,
-            logical_width: new_frame.logical_width,
-            logical_height: new_frame.logical_height,
-            geometry: new_frame.geometry,
-            input_bounds: new_frame.input_bounds,
-            opaque: new_frame.opaque,
-            bgra: popup_bgra,
-        });
+        let events = self.ledger.commit_popup(window_id, new_frame);
+        self.tell(events);
     }
 
     fn find_x11_parent(&self, window: &X11Surface) -> Option<(WindowId, Rectangle<i32, Logical>)> {
-        if let Some(transient_x11) = window.is_transient_for() {
-            if let Some(&pid) = self.x11_id_by_win.get(&transient_x11) {
-                if let Some(parent) = self.x11_windows.get(&pid).filter(|p| p.announced) {
-                    return Some((pid, parent.geo));
-                }
-            }
-        }
-        if let Some(pid) = window.pid() {
-            if let Some(focused_id) = self.last_focused_x11_window_id {
-                if let Some(parent) = self.x11_windows.get(&focused_id).filter(|p| p.announced) {
-                    if parent.surface.pid() == Some(pid) {
-                        return Some((focused_id, parent.geo));
-                    }
-                }
-            }
-            for (&wid, parent) in &self.x11_windows {
-                if parent.announced && parent.surface.pid() == Some(pid) {
-                    return Some((wid, parent.geo));
-                }
-            }
-        }
-        if let Some(focused_id) = self.last_focused_x11_window_id {
-            if let Some(parent) = self.x11_windows.get(&focused_id).filter(|p| p.announced) {
-                return Some((focused_id, parent.geo));
-            }
-        }
-        self.x11_windows
-            .iter()
-            .find(|(_, parent)| parent.announced)
-            .map(|(&wid, parent)| (wid, parent.geo))
+        let announced = |id: WindowId| {
+            let parent = self.x11_windows.get(&id)?;
+            self.ledger.is_announced(id).then_some((id, parent))
+        };
+        let focused = self.last_focused_x11_window_id.and_then(announced);
+        let mut all = self.x11_windows.keys().copied().filter_map(announced);
+        let transient_for = window
+            .is_transient_for()
+            .and_then(|w| self.x11_id_by_win.get(&w))
+            .and_then(|&id| announced(id));
+        let same_process = window.pid().and_then(|pid| {
+            let same = |(_, p): &(WindowId, &TrackedX11Window)| p.surface.pid() == Some(pid);
+            focused.filter(same).or_else(|| all.clone().find(same))
+        });
+        transient_for
+            .or(same_process)
+            .or(focused)
+            .or_else(|| all.next())
+            .map(|(id, parent)| (id, parent.geo))
     }
 
     fn remove_x11_window(&mut self, x11_win: X11Window) {
         let Some(window_id) = self.x11_id_by_win.remove(&x11_win) else {
             return;
         };
-        if let Some(xwin) = self.x11_windows.remove(&window_id) {
-            if let Some(wl) = xwin.surface.wl_surface() {
-                self.surface_to_window.remove(&wl.id());
-                self.forget_surface_buffer(&wl.id());
-            }
+        let (surface, is_window) = if let Some(xwin) = self.x11_windows.remove(&window_id) {
             if self.last_focused_x11_window_id == Some(window_id) {
                 self.last_focused_x11_window_id = self.x11_windows.keys().next().copied();
             }
-            if xwin.has_window_entry {
-                let _ = self.event_tx.send(CompositorEvent::AppState {
-                    launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
-                    name: xwin.last_title,
-                    state: LaunchState::Exited(0),
-                });
-            }
-            if xwin.announced {
-                let _ = self
-                    .event_tx
-                    .send(CompositorEvent::WindowClosed { window_id });
-            }
-            self.close_child_x11_popups(window_id);
-            self.release_tools_for_window(window_id);
-            self.resync_dialogs();
+            (xwin.surface, true)
         } else if let Some(xpop) = self.x11_popups.remove(&window_id) {
-            debug!(
-                window_id,
-                x11_win,
-                announced = xpop.announced,
-                "removing X11 popup"
-            );
-            if let Some(wl) = xpop.surface.wl_surface() {
-                self.surface_to_window.remove(&wl.id());
-                self.forget_surface_buffer(&wl.id());
-            }
-            if xpop.announced {
-                let _ = self
-                    .event_tx
-                    .send(CompositorEvent::WindowClosed { window_id });
-            }
-            self.close_child_x11_popups(window_id);
-            self.release_tools_for_window(window_id);
+            debug!(window_id, x11_win, "removing X11 popup");
+            (xpop.surface, false)
+        } else {
+            return;
+        };
+        if let Some(wl) = surface.wl_surface() {
+            self.surface_to_window.remove(&wl.id());
+            self.forget_surface_buffer(&wl.id());
+        }
+        self.forget_window(window_id);
+        if is_window {
+            self.resync_dialogs();
         }
     }
+}
+
+/// The title and app id of an X11 window. An X11 window always has a title.
+fn x11_names(surface: &X11Surface, window_id: WindowId) -> (String, String) {
+    let app_id = x11_app_id(&surface.class(), &surface.instance());
+    let title = Some(surface.title())
+        .filter(|title| !title.is_empty())
+        .or_else(|| Some(app_id.clone()).filter(|app_id| !app_id.is_empty()))
+        .unwrap_or_else(|| format!("X11 Window #{window_id}"));
+    (title, app_id)
 }
 
 impl DataControlHandler for AppState {
@@ -6433,15 +5951,11 @@ impl XwmHandler for AppState {
                 self.x11_popups.insert(
                     window_id,
                     TrackedX11Popup {
-                        window_id,
-                        parent_id,
                         surface: window,
                         geo,
-                        rel_pos,
-                        announced: false,
-                        latest_bgra: None,
                     },
                 );
+                self.ledger.add_popup(window_id, parent_id, rel_pos);
                 if let Some(wl) = wl_opt {
                     self.recomposite_x11_popup(window_id, &wl);
                 }
@@ -6503,26 +6017,15 @@ impl XwmHandler for AppState {
         self.x11_windows.insert(
             window_id,
             TrackedX11Window {
-                window_id,
                 surface: window,
                 geo,
-                last_title: String::new(),
-                last_app_id: String::new(),
-                last_width: geo.size.w as u32,
-                last_height: geo.size.h as u32,
-                server_side_decoration: ssd,
-                announced: false,
-                has_window_entry: false,
-                dialog_of: DialogOf::default(),
                 modal_at_map,
-                latest_bgra: None,
             },
         );
+        self.ledger.add_toplevel(window_id, ssd);
         if let Some(wl) = wl_opt {
             self.recomposite_x11_window(window_id, &wl);
         }
-        // Dialogs mapped before this window can now be linked to it.
-        self.resync_dialogs();
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -6560,15 +6063,11 @@ impl XwmHandler for AppState {
             self.x11_popups.insert(
                 window_id,
                 TrackedX11Popup {
-                    window_id,
-                    parent_id,
                     surface: window,
                     geo,
-                    rel_pos,
-                    announced: false,
-                    latest_bgra: None,
                 },
             );
+            self.ledger.add_popup(window_id, parent_id, rel_pos);
             if let Some(wl) = wl_opt {
                 self.recomposite_x11_popup(window_id, &wl);
             }
@@ -6577,27 +6076,16 @@ impl XwmHandler for AppState {
             self.x11_windows.insert(
                 window_id,
                 TrackedX11Window {
-                    window_id,
                     surface: window,
                     geo,
-                    last_title: String::new(),
-                    last_app_id: String::new(),
-                    last_width: geo.size.w.max(1) as u32,
-                    last_height: geo.size.h.max(1) as u32,
-                    server_side_decoration: false,
-                    announced: false,
-                    has_window_entry: false,
-                    dialog_of: DialogOf::default(),
                     // Override-redirect: not managed, so never modal.
                     modal_at_map: false,
-                    latest_bgra: None,
                 },
             );
+            self.ledger.add_toplevel(window_id, false);
             if let Some(wl) = wl_opt {
                 self.recomposite_x11_window(window_id, &wl);
             }
-            // It can be a dialog's parent too.
-            self.resync_dialogs();
         }
     }
 
@@ -6653,27 +6141,19 @@ impl XwmHandler for AppState {
         };
         if let Some(xwin) = self.x11_windows.get_mut(&wid) {
             xwin.geo = geometry;
-        } else if let Some(xpop) = self.x11_popups.get(&wid) {
-            let parent_id = xpop.parent_id;
-            let parent_loc = self
-                .x11_windows
-                .get(&parent_id)
+        } else if let Some(xpop) = self.x11_popups.get_mut(&wid) {
+            let resized = xpop.geo.size != geometry.size;
+            xpop.geo = geometry;
+            let parent = self.ledger.parent_of(wid);
+            let parent_loc = parent
+                .and_then(|id| self.x11_windows.get(&id))
                 .map(|p| p.geo.loc)
                 .unwrap_or_else(|| (0, 0).into());
             let new_rel = (geometry.loc.x - parent_loc.x, geometry.loc.y - parent_loc.y);
-            if let Some(xpop_mut) = self.x11_popups.get_mut(&wid) {
-                let changed = xpop_mut.rel_pos != new_rel || xpop_mut.geo.size != geometry.size;
-                xpop_mut.geo = geometry;
-                xpop_mut.rel_pos = new_rel;
-                if xpop_mut.announced && changed {
-                    let _ = self.event_tx.send(CompositorEvent::PopupRepositioned {
-                        window_id: wid,
-                        x: new_rel.0,
-                        y: new_rel.1,
-                        width: geometry.size.w.max(1) as u32,
-                        height: geometry.size.h.max(1) as u32,
-                    });
-                }
+            if resized || self.ledger.popup_position(wid) != Some(new_rel) {
+                let size = (geometry.size.w.max(1) as u32, geometry.size.h.max(1) as u32);
+                let told = self.ledger.move_popup(wid, new_rel, size);
+                self.tell(told);
             }
         }
     }
@@ -6694,9 +6174,9 @@ impl XwmHandler for AppState {
         let Some(&wid) = self.x11_id_by_win.get(&window.window_id()) else {
             return;
         };
-        let Some(xwin) = self.x11_windows.get_mut(&wid) else {
+        if !self.x11_windows.contains_key(&wid) {
             return;
-        };
+        }
         if property == WmWindowProperty::MotifHints {
             let is_csd = window.is_decorated();
             let ssd = !is_csd;
@@ -6706,77 +6186,38 @@ impl XwmHandler for AppState {
                 instance = %window.instance(),
                 is_csd,
                 ssd,
-                prev_ssd = xwin.server_side_decoration,
                 "X11 MotifHints updated"
             );
-            if ssd != xwin.server_side_decoration {
-                xwin.server_side_decoration = ssd;
-                if xwin.announced {
-                    let _ = self.event_tx.send(CompositorEvent::SetDecorationMode {
-                        window_id: wid,
-                        server_side: ssd,
-                    });
-                }
-            }
+            let told = self.ledger.set_decoration(wid, ssd);
+            self.tell(told);
             return;
         }
-        let mut title = window.title();
-        let app_id = x11_app_id(&window.class(), &window.instance());
-        if title.is_empty() {
-            title = if !app_id.is_empty() {
-                app_id.clone()
-            } else {
-                format!("X11 Window #{wid}")
-            };
-        }
-        if title != xwin.last_title || app_id != xwin.last_app_id {
-            xwin.last_title = title.clone();
-            xwin.last_app_id = app_id.clone();
-            if xwin.announced {
-                let _ = self.event_tx.send(CompositorEvent::WindowCreated {
-                    window_id: wid,
-                    title,
-                    app_id,
-                    width: xwin.last_width,
-                    height: xwin.last_height,
-                });
-            }
-        }
+        let (title, app_id) = x11_names(&window, wid);
+        let told = self.ledger.set_names(wid, title, app_id);
+        self.tell(told);
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(&window_id) = self.x11_id_by_win.get(&window.window_id()) {
-            let _ = self.event_tx.send(CompositorEvent::SetMaximized {
-                window_id,
-                maximized: true,
-            });
+            self.ask(window_id, Ask::Maximized(true));
         }
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(&window_id) = self.x11_id_by_win.get(&window.window_id()) {
-            let _ = self.event_tx.send(CompositorEvent::SetMaximized {
-                window_id,
-                maximized: false,
-            });
+            self.ask(window_id, Ask::Maximized(false));
         }
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(&window_id) = self.x11_id_by_win.get(&window.window_id()) {
-            let _ = self.event_tx.send(CompositorEvent::SetFullscreen {
-                window_id,
-                fullscreen: true,
-            });
+            self.ask(window_id, Ask::Fullscreen(true));
         }
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(&window_id) = self.x11_id_by_win.get(&window.window_id()) {
-            let _ = self.event_tx.send(CompositorEvent::SetFullscreen {
-                window_id,
-                fullscreen: false,
-            });
+            self.ask(window_id, Ask::Fullscreen(false));
         }
     }
 
@@ -6849,6 +6290,7 @@ impl XwmHandler for AppState {
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), ());
             }
             SelectionTarget::Primary => {
+                self.primary_serial += 1;
                 self.primary_owner = SelectionOwner::X11Client;
                 self.primary_data = None;
                 set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), ());
@@ -6859,7 +6301,7 @@ impl XwmHandler for AppState {
             if let Some(req) = ClipboardRequest::for_mimes(&mime_types) {
                 self.owned_clipboard_offer = Some(req.offer_id);
                 let display = self.x11_display.clone();
-                req.spawn_reader(self.event_tx.clone(), |mime, fd| {
+                req.spawn_reader(self.cmd_tx.clone(), |mime, fd| {
                     let Some(display) = display.clone() else {
                         return false;
                     };
@@ -6879,12 +6321,12 @@ impl XwmHandler for AppState {
                 let write_fd: OwnedFd = write_pipe.into();
                 if let Some(xwm) = self.xwm.as_mut() {
                     if xwm.send_selection(selection, mime, write_fd).is_ok() {
-                        let event_tx = self.event_tx.clone();
+                        let (read, serial) = (self.cmd_tx.clone(), self.primary_serial);
                         let read_fd: OwnedFd = read_pipe.into();
                         std::thread::spawn(move || {
                             if let Some(text) = read_selection_fd_bounded(read_fd) {
-                                let _ =
-                                    event_tx.send(CompositorEvent::PrimarySelectionText { text });
+                                let text = CompositorEvent::PrimarySelectionText { serial, text };
+                                let _ = read.send(CompositorCommand::SelectionRead(text));
                             }
                         });
                     }
@@ -6902,6 +6344,7 @@ impl XwmHandler for AppState {
             }
             SelectionTarget::Primary => {
                 if self.primary_owner == SelectionOwner::X11Client {
+                    self.primary_serial += 1;
                     self.primary_owner = SelectionOwner::None;
                 }
             }
@@ -7016,7 +6459,7 @@ impl TabletSeatHandler for AppState {
                     t.cursor_surface = None;
                     t.last_cursor_bitmap = None;
                 }
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                     tool_id,
                     visible: false,
                     shape_name: String::new(),
@@ -7027,7 +6470,7 @@ impl TabletSeatHandler for AppState {
                     t.cursor_surface = None;
                     t.last_cursor_bitmap = None;
                 }
-                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                     tool_id,
                     visible: true,
                     shape_name: icon.name().to_string(),
@@ -7054,7 +6497,7 @@ impl TabletSeatHandler for AppState {
                     if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
                         t.last_cursor_bitmap = None;
                     }
-                    let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                    self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
                         tool_id,
                         visible: true,
                         shape_name: "default".to_string(),
@@ -7178,6 +6621,7 @@ impl AppState {
                 native_buttons: HashSet::new(),
                 cursor_surface: None,
                 last_cursor_bitmap: None,
+                sent_cursor: None,
             },
         );
     }
@@ -7659,17 +7103,8 @@ impl AppState {
     ) {
         let surf_id = surface.id();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
-            if let Some(tracked) = self.windows.get_mut(&window_id) {
-                if tracked.server_side_decoration != server_side {
-                    tracked.server_side_decoration = server_side;
-                    if tracked.announced {
-                        let _ = self.event_tx.send(CompositorEvent::SetDecorationMode {
-                            window_id,
-                            server_side,
-                        });
-                    }
-                }
-            }
+            let told = self.ledger.set_decoration(window_id, server_side);
+            self.tell(told);
         } else if record_pending {
             self.pending_kde_decorations.insert(surf_id, server_side);
         }
@@ -7853,47 +7288,41 @@ impl AppState {
 
     /// The process of each announced toplevel, Wayland and X11.
     fn window_pids(&self) -> Vec<(WindowId, Option<i32>)> {
-        let wayland = self.windows.values().filter(|w| w.announced).map(|w| {
-            let pid = w
-                .window
-                .toplevel()
-                .and_then(|t| t.wl_surface().client())
-                .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                .map(|creds| creds.pid);
-            (w.window_id, pid)
-        });
-        let x11 = self.x11_windows.values().filter(|w| w.announced).map(|w| {
-            // Not every X11 app sets `_NET_WM_PID`; the X server knows its clients' processes.
-            let pid = w.surface.pid().or_else(|| w.surface.get_client_pid().ok());
-            let pid = pid.and_then(|p| i32::try_from(p).ok());
-            (w.window_id, pid.filter(|&p| p > 0))
-        });
-        wayland.chain(x11).collect()
+        let announced = self.ledger.announced_toplevels().map(|(id, _)| id);
+        announced
+            .filter_map(|id| {
+                if let Some(w) = self.windows.get(&id) {
+                    let pid = w
+                        .window
+                        .toplevel()
+                        .and_then(|t| t.wl_surface().client())
+                        .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                        .map(|creds| creds.pid);
+                    return Some((id, pid));
+                }
+                let w = self.x11_windows.get(&id)?;
+                // Not every X11 app sets `_NET_WM_PID`; the X server knows its clients' processes.
+                let pid = w.surface.pid().or_else(|| w.surface.get_client_pid().ok());
+                let pid = pid.and_then(|p| i32::try_from(p).ok());
+                Some((id, pid.filter(|&p| p > 0)))
+            })
+            .collect()
     }
 
     /// The announced toplevels that are not dialogs of another window, oldest first.
     fn list_windows(&self) -> Vec<WindowInfo> {
-        let mut windows: Vec<WindowInfo> = self
-            .window_pids()
+        self.window_pids()
             .into_iter()
             .filter_map(|(id, pid)| {
-                let (title, app_id, dialog_of) = match self.windows.get(&id) {
-                    Some(w) => (&w.last_title, &w.last_app_id, w.dialog_of),
-                    None => {
-                        let w = self.x11_windows.get(&id)?;
-                        (&w.last_title, &w.last_app_id, w.dialog_of)
-                    }
-                };
-                dialog_of.parent_id.is_none().then(|| WindowInfo {
+                let toplevel = self.ledger.toplevel(id)?;
+                toplevel.dialog_of.parent_id.is_none().then(|| WindowInfo {
                     id,
-                    title: title.clone(),
-                    app_id: app_id.clone(),
+                    title: toplevel.title.clone(),
+                    app_id: toplevel.app_id.clone(),
                     pid,
                 })
             })
-            .collect();
-        windows.sort_unstable_by_key(|w| w.id);
-        windows
+            .collect()
     }
 
     /// The most recently focused (else newest) window of process `pid`, or failing that, of
@@ -7952,13 +7381,13 @@ impl XdgActivationHandler for AppState {
         self.expire_activations();
         let Some(window_id) = self
             .windows
-            .values()
-            .find(|w| {
+            .iter()
+            .find(|(_, w)| {
                 w.window
                     .toplevel()
                     .is_some_and(|t| t.wl_surface() == &surface)
             })
-            .map(|w| w.window_id)
+            .map(|(&id, _)| id)
         else {
             debug!("activation request for a surface that is no toplevel");
             return;
@@ -8360,6 +7789,10 @@ fn run_compositor_loop(
         _presentation_state: presentation_state,
         text_inputs: TextInputs::default(),
         sent_text_field: None,
+        sent_cursor: None,
+        sent_clipboard: None,
+        sent_primary: None,
+        primary_serial: 0,
         _pointer_constraints_state: pointer_constraints_state,
         idle_notifier_state,
         output_manager_state,
@@ -8419,6 +7852,7 @@ fn run_compositor_loop(
         popup_windows: HashMap::new(),
         x11_windows: HashMap::new(),
         x11_popups: HashMap::new(),
+        ledger: Ledger::default(),
         x11_id_by_win: HashMap::new(),
         launched_apps: BTreeMap::new(),
         next_server_launch_id: 1_000_000,
