@@ -56,6 +56,11 @@ impl ClientApp {
                     self.open_window(window_id, title, app_id, (width, height));
                 }
             }
+            ClientUiEvent::IdleInhibit { window_id, active } => {
+                let surface = self.windows.get(&window_id).map(|w| w.window.wl_surface());
+                self.idle_inhibit
+                    .set(window_id, active, surface, &self.wl.qh);
+            }
             ClientUiEvent::WindowParent {
                 window_id,
                 parent_id,
@@ -203,6 +208,8 @@ impl ClientApp {
         let raw_scale = self.current_max_output_scale();
         let scales = (raw_scale, self.scale.cap.apply(raw_scale));
         let names = (title, app_id);
+        self.idle_inhibit
+            .window_created(window_id, window.wl_surface(), &self.wl.qh);
         self.windows.insert(
             window_id,
             RemoteWindow::new(window, viewport, fractional_scale, scales, names, size),
@@ -318,6 +325,7 @@ impl ClientApp {
     }
 
     fn window_closed(&mut self, window_id: WindowId) {
+        self.idle_inhibit.window_closed(window_id);
         if let Some(win) = self.windows.remove(&window_id) {
             self.surface_to_remote
                 .remove(&win.window.wl_surface().id().protocol_id());

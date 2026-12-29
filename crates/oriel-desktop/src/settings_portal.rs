@@ -20,7 +20,7 @@
 //! backend that has the key, so the KDE and GTK backends still serve every other key.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use tracing::{info, warn};
@@ -170,12 +170,23 @@ impl SettingsStore {
     }
 }
 
-/// Served settings; the session fills them in with [`update`] before the portal starts.
-static STORE: LazyLock<Mutex<SettingsStore>> = LazyLock::new(Mutex::default);
-static CONNECTION: OnceLock<Connection> = OnceLock::new();
+/// The settings backend of one session. Clones share one state; the session fills it in with
+/// [`SettingsPortal::update`] before the portal starts.
+#[derive(Clone, Default)]
+pub struct SettingsPortal {
+    inner: Arc<Inner>,
+}
 
-fn store() -> std::sync::MutexGuard<'static, SettingsStore> {
-    STORE.lock().unwrap_or_else(|e| e.into_inner())
+#[derive(Default)]
+struct Inner {
+    store: Mutex<SettingsStore>,
+    connection: OnceLock<Connection>,
+}
+
+impl SettingsPortal {
+    fn store(&self) -> std::sync::MutexGuard<'_, SettingsStore> {
+        self.inner.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[derive(Debug, zbus::DBusError)]
@@ -186,7 +197,7 @@ enum PortalError {
     NotFound(String),
 }
 
-struct SettingsPortal;
+struct Backend(SettingsPortal);
 
 /// Whether `namespace` matches one of the `ReadAll` filters: an empty list or an empty
 /// pattern matches everything, and a trailing `*` matches by prefix.
@@ -200,13 +211,13 @@ fn namespace_matches(patterns: &[String], namespace: &str) -> bool {
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
-impl SettingsPortal {
+impl Backend {
     fn read_all(&self, namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedValue>> {
-        store().read_all(&namespaces)
+        self.0.store().read_all(&namespaces)
     }
 
     fn read(&self, namespace: &str, key: &str) -> Result<OwnedValue, PortalError> {
-        store().read(namespace, key).ok_or_else(|| {
+        self.0.store().read(namespace, key).ok_or_else(|| {
             PortalError::NotFound(format!("Requested setting {namespace}.{key} not found"))
         })
     }
@@ -217,53 +228,55 @@ impl SettingsPortal {
     }
 }
 
-/// Claim the backend's bus name on the session bus and start serving the
-/// settings last passed to [`update`]. Must run before xdg-desktop-portal starts.
-pub fn start(dbus_address: &str) -> Result<()> {
-    if CONNECTION.get().is_some() {
-        // A second connection would be dropped right away (releasing the bus name);
-        // keep serving from the first one.
-        warn!("settings portal backend already running; not starting another");
-        return Ok(());
-    }
-    let conn = zbus::blocking::connection::Builder::address(dbus_address)
-        .context("invalid D-Bus address")?
-        .name(BUS_NAME)?
-        .serve_at(OBJECT_PATH, SettingsPortal)?
-        .build()
-        .context("failed to start the Oriel settings portal backend")?;
-    if CONNECTION.set(conn).is_err() {
-        warn!("settings portal backend started concurrently; keeping the first connection");
-    }
-    info!(bus_name = BUS_NAME, "settings portal backend started");
-    Ok(())
-}
-
-/// Serve `desktop` and notify xdg-desktop-portal (and through it, running apps) of every
-/// key that changed, including keys no longer served (see [`value_now_in_effect`]).
-pub fn update(desktop: &DesktopSettings) {
-    // The store lock is released here: the frontend reads from us while we query it below.
-    let (changed, removed) = store().update(desktop);
-    let Some(conn) = CONNECTION.get() else {
-        return;
-    };
-    let emit = |namespace: &str, key: &str, value: &Value<'_>| {
-        if let Err(err) = conn.emit_signal(
-            None::<()>,
-            OBJECT_PATH,
-            INTERFACE,
-            "SettingChanged",
-            &(namespace, key, value),
-        ) {
-            warn!(error = %err, namespace, key, "failed to emit settings portal SettingChanged");
+impl SettingsPortal {
+    /// Claim the backend's bus name on the session bus and start serving the settings last
+    /// passed to [`Self::update`]. Must run before xdg-desktop-portal starts.
+    pub fn serve(&self, dbus_address: &str) -> Result<()> {
+        if self.inner.connection.get().is_some() {
+            // A second connection would be dropped right away (releasing the bus name);
+            // keep serving from the first one.
+            warn!("settings portal backend already running; not starting another");
+            return Ok(());
         }
-    };
-    for ((namespace, key), value) in changed {
-        emit(namespace, key, &value.to_value());
+        let conn = zbus::blocking::connection::Builder::address(dbus_address)
+            .context("invalid D-Bus address")?
+            .name(BUS_NAME)?
+            .serve_at(OBJECT_PATH, Backend(self.clone()))?
+            .build()
+            .context("failed to start the Oriel settings portal backend")?;
+        if self.inner.connection.set(conn).is_err() {
+            warn!("settings portal backend started concurrently; keeping the first connection");
+        }
+        info!(bus_name = BUS_NAME, "settings portal backend started");
+        Ok(())
     }
-    for (namespace, key) in removed {
-        if let Some(value) = value_now_in_effect(conn, namespace, key) {
-            emit(namespace, key, &value);
+
+    /// Serve `desktop` and notify xdg-desktop-portal (and through it, running apps) of every
+    /// key that changed, including keys no longer served (see [`value_now_in_effect`]).
+    pub fn update(&self, desktop: &DesktopSettings) {
+        // The store lock is released here: the frontend reads from us while we query it below.
+        let (changed, removed) = self.store().update(desktop);
+        let Some(conn) = self.inner.connection.get() else {
+            return;
+        };
+        let emit = |namespace: &str, key: &str, value: &Value<'_>| {
+            if let Err(err) = conn.emit_signal(
+                None::<()>,
+                OBJECT_PATH,
+                INTERFACE,
+                "SettingChanged",
+                &(namespace, key, value),
+            ) {
+                warn!(error = %err, namespace, key, "failed to emit settings portal SettingChanged");
+            }
+        };
+        for ((namespace, key), value) in changed {
+            emit(namespace, key, &value.to_value());
+        }
+        for (namespace, key) in removed {
+            if let Some(value) = value_now_in_effect(conn, namespace, key) {
+                emit(namespace, key, &value);
+            }
         }
     }
 }

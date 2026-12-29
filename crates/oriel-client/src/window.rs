@@ -7,6 +7,7 @@ use oriel_proto::{ControlMessage, WindowId};
 use tokio::sync::mpsc;
 
 use crate::gpu_buffers::GpuBuffers;
+use crate::idle_inhibit::IdleInhibit;
 use crate::video::Mailbox;
 
 mod clipboard;
@@ -43,6 +44,7 @@ pub(crate) struct ClientApp {
     stats: stats_overlay::Stats,
     scale: scale::Scale,
     keep: keep::Keep,
+    idle_inhibit: IdleInhibit,
 
     windows: HashMap<WindowId, remote::RemoteWindow>,
     popups: HashMap<WindowId, remote::RemotePopup>,

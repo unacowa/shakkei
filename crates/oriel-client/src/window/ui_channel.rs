@@ -28,6 +28,11 @@ pub enum ClientUiEvent {
         width: u32,
         height: u32,
     },
+    /// See [`oriel_proto::desktop::IdleInhibit::Window`].
+    IdleInhibit {
+        window_id: WindowId,
+        active: bool,
+    },
     WindowParent {
         window_id: WindowId,
         parent_id: Option<WindowId>,

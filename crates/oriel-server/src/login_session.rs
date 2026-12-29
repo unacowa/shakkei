@@ -218,7 +218,7 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 
 /// The user's own session bus: the `bus` socket in the host runtime directory, if one
 /// is listening there.
-pub(crate) fn user_bus_address(host_runtime_dir: &Path) -> Option<String> {
+pub fn user_bus_address(host_runtime_dir: &Path) -> Option<String> {
     use std::os::unix::fs::FileTypeExt;
     let path = host_runtime_dir.join("bus");
     let is_socket = std::fs::metadata(&path)

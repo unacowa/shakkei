@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
+use oriel_proto::desktop::IdleInhibit;
 use oriel_proto::rate_limit::RateLimiter;
 use oriel_proto::{
     read_control_message, read_stream_header, write_control_message, ControlMessage, StreamHeader,
@@ -86,6 +87,12 @@ pub(crate) async fn run_session(
 
     // Remote apps' desktop notifications, shown with the local notification service.
     let (notify_reply_tx, notify_reply_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    // The tray items and media players of remote apps, shown on the local session bus, and
+    // their requests to keep the screen on, made of the local desktop.
+    let desktop_tx = oriel_desktop::local::spawn(
+        notify_reply_tx.clone(),
+        Arc::new(crate::icon::decode_icon_rgba),
+    );
     let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
 
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
@@ -180,6 +187,14 @@ pub(crate) async fn run_session(
                 msg @ (ControlMessage::Notification(_)
                 | ControlMessage::CloseNotification { .. }) => {
                     let _ = notify_tx.send(msg);
+                }
+                ControlMessage::IdleInhibit(IdleInhibit::Window { window_id, active }) => {
+                    let _ = ui_tx.send(ClientUiEvent::IdleInhibit { window_id, active });
+                }
+                msg @ (ControlMessage::Tray(_)
+                | ControlMessage::Media(_)
+                | ControlMessage::IdleInhibit(_)) => {
+                    let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::SetMicActive { active } => microphone.set_wanted(active),
                 ControlMessage::WindowDetached {

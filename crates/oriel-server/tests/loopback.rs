@@ -151,6 +151,7 @@ async fn start_server(limits: AuthLimits) -> TestServer {
         event_rx,
         None,
         oriel_server::wallet::WalletManager::disabled("test server"),
+        oriel_desktop::Desktop::default(),
         limits,
     ));
     server

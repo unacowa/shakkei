@@ -27,6 +27,7 @@ use super::stats_overlay::Stats;
 use super::tablet::Tablets;
 use super::wayland::Wayland;
 use super::{ClientApp, UiReceiver};
+use crate::idle_inhibit::IdleInhibit;
 
 /// Run the native `smithay-client-toolkit` Wayland event loop on the current thread.
 pub fn run_event_loop(
@@ -83,6 +84,7 @@ pub fn run_event_loop(
         latest_frames,
         ctrl_tx,
         keep: Keep::new(),
+        idle_inhibit: IdleInhibit::bind(&globals, &qh),
         exit: false,
     };
 

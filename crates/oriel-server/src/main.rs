@@ -476,6 +476,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     session_guard.announce(&comp_handle.socket_name, !cli.no_xwayland);
     let wayland_socket = wallet::wayland_socket_path(&host_runtime_dir, &comp_handle.socket_name);
     let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
+        login_session::user_bus_address(&host_runtime_dir),
         &host_runtime_dir,
         wayland_socket,
     ));
@@ -528,6 +529,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             event_rx,
             xfer_mount.clone(),
             Arc::clone(&wallet_mgr),
+            session_guard.desktop(),
         ) => res,
         _ = sigterm.recv() => {
             info!("received SIGTERM; shutting down");

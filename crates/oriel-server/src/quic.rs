@@ -710,6 +710,7 @@ struct Shared {
     xfer_mount: Option<Arc<XferMount>>,
     /// Optional Oriel-hosted secrets daemon on the host user bus.
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
     /// GUI windows currently detached from the display client; remembered across
     /// disconnects/reconnects until reattached or closed.
     detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
@@ -723,6 +724,7 @@ pub async fn run_server(
     event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
 ) -> Result<()> {
     run_server_with_limits(
         endpoint,
@@ -731,6 +733,7 @@ pub async fn run_server(
         event_rx,
         xfer_mount,
         wallet,
+        desktop,
         AuthLimits::default(),
     )
     .await
@@ -744,6 +747,7 @@ pub async fn run_server_with_limits(
     mut event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
     auth_limits: AuthLimits,
 ) -> Result<()> {
     let actual_addr = endpoint
@@ -772,6 +776,7 @@ pub async fn run_server_with_limits(
         xfer_owner: Arc::new(XferOwner::new()),
         xfer_mount,
         wallet,
+        desktop,
         detached_windows: Arc::default(),
     });
     while let Some(incoming) = endpoint.accept().await {
@@ -1512,7 +1517,23 @@ async fn run_display_session(
 
     // Desktop notifications from remote apps, the ones queued while no client was connected
     // first. Dropped when the session ends, reporting what the client showed as closed.
-    let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
+    let notifications = shared.desktop.notifications.attach(out_tx.clone());
+    // The tray of the session's apps. A click there gets the app a session token, as a click
+    // on a notification does.
+    let desktop_link = {
+        let cmd_tx = cmd_tx.clone();
+        let tokens = move |pid, local_token| {
+            let (reply, token) = oneshot::channel();
+            let _ = cmd_tx.send(CompositorCommand::NotificationClicked {
+                pid,
+                default_action: false,
+                local_token,
+                reply,
+            });
+            token
+        };
+        shared.desktop.attach(out_tx.clone(), Arc::new(tokens))
+    };
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
     let wallet_status_task = {
@@ -1817,6 +1838,9 @@ async fn run_display_session(
                     ) => {
                         let _ = notification_tx.send(msg);
                     }
+                    Some(msg @ (ControlMessage::Tray(_) | ControlMessage::Media(_))) => {
+                        desktop_link.client_sent(msg)
+                    }
                     Some(ControlMessage::Contrast { contrast }) => {
                         let _ = contrast_tx.send(Some(contrast));
                     }
@@ -1881,6 +1905,7 @@ async fn run_display_session(
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);
+    drop(desktop_link);
 
     // Tear down before releasing the slot, so a client taking over never overlaps with
     // this one's input or audio bridge.
@@ -2882,6 +2907,10 @@ impl EventForwarder {
                     pixels,
                     damage,
                 });
+            }
+            CompositorEvent::IdleInhibit { window_id, active } => {
+                let state = oriel_proto::desktop::IdleInhibit::Window { window_id, active };
+                write_control_message(send, &ControlMessage::IdleInhibit(state)).await?;
             }
             CompositorEvent::SnapshotTaken { .. } => {}
         }

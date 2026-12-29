@@ -124,6 +124,7 @@ use smithay::input::tablet::tool::{
 };
 use smithay::input::tablet::{Tablet, TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
 use smithay::wayland::tablet_manager::TabletManagerState;
+use smithay::wayland::idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
@@ -325,6 +326,11 @@ pub enum CompositorEvent {
     SnapshotTaken {
         sync_id: u64,
     },
+    /// See [`oriel_proto::desktop::IdleInhibit::Window`].
+    IdleInhibit {
+        window_id: WindowId,
+        active: bool,
+    },
 }
 
 /// How an event reaches a client that was not listening when it was sent: one that just
@@ -364,7 +370,8 @@ impl CompositorEvent {
             | Self::ClipboardOffer { .. }
             | Self::PrimarySelectionText { .. }
             | Self::AppState { .. }
-            | Self::AppWindow { .. } => Replay::State,
+            | Self::AppWindow { .. }
+            | Self::IdleInhibit { .. } => Replay::State,
             Self::FrameCommitted { window_id, .. } => Replay::Picture {
                 popup: false,
                 window_id: *window_id,
@@ -1398,6 +1405,7 @@ struct AppState {
     _pointer_constraints_state: PointerConstraintsState,
     /// Absent if apps are not to know when the user is away.
     idle_notifier_state: Option<IdleNotifierState<Self>>,
+    idle_inhibitors: crate::idle_inhibit::IdleInhibitors,
     output_manager_state: OutputManagerState,
     xwayland_shell_state: XWaylandShellState,
     xdg_activation_state: XdgActivationState,
@@ -3250,6 +3258,14 @@ impl AppState {
         let selections = [&self.sent_clipboard, &self.sent_primary];
         let current = |event: &&CompositorEvent| self.is_current_selection(event);
         events.extend(selections.into_iter().flatten().filter(current).cloned());
+        // Also of those that do not: the client may have missed that one stopped.
+        let toplevels = self.ledger.announced_toplevels();
+        events.extend(
+            toplevels.map(|(window_id, _)| CompositorEvent::IdleInhibit {
+                window_id,
+                active: self.idle_inhibitors.holds(window_id),
+            }),
+        );
         events
     }
 
@@ -4879,6 +4895,8 @@ impl XdgShellHandler for AppState {
             .remove(&surf_id)
             .unwrap_or(false);
         self.surface_to_window.insert(surf_id.clone(), window_id);
+        // An inhibitor may have been made before its surface got this role.
+        self.idle_inhibitors_changed();
         self.windows.insert(
             window_id,
             TrackedWindow {
@@ -5047,6 +5065,8 @@ impl XdgShellHandler for AppState {
         debug!(window_id, parent_id, ?geo, "Wayland xdg_popup created");
 
         self.surface_to_window.insert(surf_id.clone(), window_id);
+        // An inhibitor may have been made before its surface got this role.
+        self.idle_inhibitors_changed();
         self.popup_windows.insert(
             window_id,
             TrackedPopup {
@@ -6521,6 +6541,34 @@ impl IdleNotifierHandler for AppState {
     }
 }
 
+/// Apps ask to keep the screen on while a window shows (see [`crate::idle_inhibit`]).
+impl IdleInhibitHandler for AppState {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.add(surface);
+        self.idle_inhibitors_changed();
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.remove(&surface);
+        self.idle_inhibitors_changed();
+    }
+}
+
+impl AppState {
+    fn idle_inhibitors_changed(&mut self) {
+        let surfaces = self.idle_inhibitors.surfaces().to_vec();
+        let windows = surfaces
+            .iter()
+            .filter_map(|surface| self.window_for_surface(surface))
+            .collect();
+        for (window_id, active) in self.idle_inhibitors.set_windows(windows) {
+            let _ = self
+                .event_tx
+                .send(CompositorEvent::IdleInhibit { window_id, active });
+        }
+    }
+}
+
 impl AppState {
     fn handle_tablet_added(
         &mut self,
@@ -7645,6 +7693,7 @@ fn run_compositor_loop(
     let pointer_constraints_state = PointerConstraintsState::new::<AppState>(&dh);
     let tells_apps = config::get().presence.tells_apps();
     let idle_notifier_state = tells_apps.then(|| IdleNotifierState::new(&dh, loop_handle.clone()));
+    IdleInhibitManagerState::new::<AppState>(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<AppState>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<AppState>(&dh);
     let xdg_activation_state = XdgActivationState::new::<AppState>(&dh);
@@ -7795,6 +7844,7 @@ fn run_compositor_loop(
         primary_serial: 0,
         _pointer_constraints_state: pointer_constraints_state,
         idle_notifier_state,
+        idle_inhibitors: Default::default(),
         output_manager_state,
         xwayland_shell_state,
         xdg_activation_state,

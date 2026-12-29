@@ -171,6 +171,8 @@ impl ClientApp {
         self.end_outgoing_drag();
         // Ends what the input method was composing. The server names the field again.
         self.input.text_input.set_field(0, None);
+        // Nothing of a session that cannot be reached keeps the screen on.
+        self.idle_inhibit.clear();
         self.tint_all(Some(LOST));
         for win in self.windows.values_mut() {
             win.pace.forget();
