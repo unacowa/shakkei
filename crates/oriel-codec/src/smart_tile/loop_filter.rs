@@ -1,6 +1,8 @@
 //! Smoothing of block edges inside a tile. Part of the reference: both sides must agree.
 
-use crate::smart_tile::{simd, use_simd};
+use crate::smart_tile::simd;
+#[cfg(target_arch = "x86_64")]
+use crate::smart_tile::use_simd;
 
 /// In-loop 4-tap deblocking across the 16x16 transform boundaries (`x = 16, 32, 48` and `y = 16, 32, 48`).
 pub(super) fn deblock_16x16_plane(plane: &mut [i32], q0: i32) {

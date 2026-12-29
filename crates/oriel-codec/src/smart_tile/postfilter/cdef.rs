@@ -2,6 +2,7 @@
 
 use crate::pool;
 use crate::smart_tile::format::TILE_SIZE;
+#[cfg(target_arch = "x86_64")]
 use crate::smart_tile::use_simd;
 
 /// AV1 CDEF non-linear constrain function: smooths small ringing deltas (`|diff| < threshold`)
