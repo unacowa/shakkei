@@ -5,16 +5,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::stats;
 use anyhow::{bail, Context, Result};
-use oriel_codec::smart_tile::packet_codec;
-use oriel_proto::config;
 use oriel_proto::{
     is_valid_accent_color, is_valid_button_layout, read_audio_packet, read_control_message,
-    read_stream_header, read_video_frame_timed, write_audio_packet, write_control_message,
-    write_protocol_preamble, write_stream_header, AudioPacketHeader, ClientRole, ControlMessage,
-    StreamHeader, VideoCodec, WindowId, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH,
-    CLOSE_CODE_SUPERSEDED,
+    read_stream_header, write_audio_packet, write_control_message, write_protocol_preamble,
+    write_stream_header, AudioPacketHeader, ClientRole, ControlMessage, StreamHeader, VideoCodec,
+    WindowId, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
 };
 use quinn::{ClientConfig, ConnectionError, Endpoint, TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -26,7 +22,7 @@ use tracing::{info, warn};
 
 use crate::audio::{start_mic_capture, AudioPlaybackSink};
 use crate::link::{KEEP_ALIVE, LOST_AFTER};
-use crate::media::WindowVideoDecoder;
+use crate::video::{self, FrameShape, Viewer};
 use crate::window::{ClientUiEvent, UiSender};
 
 /// This client process's TLS identity: a self-signed certificate made at startup whose
@@ -423,63 +419,11 @@ fn spawn_audio_datagram_reader(
     })
 }
 
-/// What the arrival times of frames are counted from.
-static RECEIVE_EPOCH: std::sync::LazyLock<std::time::Instant> =
-    std::sync::LazyLock::new(std::time::Instant::now);
-
-/// Asks the server for the whole picture of a window again after a frame that could not be
-/// decoded, like a video call asks for a keyframe. What is wrong with every frame does not
-/// get better by asking, so a window only gets so many requests in a while.
-#[derive(Default)]
-struct ResendRequests {
-    sent: std::collections::HashMap<WindowId, Vec<std::time::Instant>>,
-}
-
-type SharedResendRequests = Arc<std::sync::Mutex<ResendRequests>>;
-
-impl ResendRequests {
-    const MOST: usize = 5;
-    const WITHIN: Duration = Duration::from_secs(60);
-
-    /// Whether to ask now. If not, the window is as good as it gets until later frames.
-    fn allow(&mut self, window_id: WindowId, now: std::time::Instant) -> bool {
-        self.sent.retain(|_, sent| {
-            sent.retain(|at| now.saturating_duration_since(*at) < Self::WITHIN);
-            !sent.is_empty()
-        });
-        let sent = self.sent.entry(window_id).or_default();
-        let allowed = sent.len() < Self::MOST;
-        if allowed {
-            sent.push(now);
-        }
-        allowed
-    }
-}
-
-/// Ask the server for a window or popup again, if that may still help.
-fn request_resend(
-    requests: &SharedResendRequests,
-    ctrl_tx: &mpsc::UnboundedSender<ControlMessage>,
-    window_id: WindowId,
-) -> bool {
-    let now = std::time::Instant::now();
-    let allowed = requests
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allow(window_id, now);
-    allowed
-        && ctrl_tx
-            .send(ControlMessage::ResendWindow { window_id })
-            .is_ok()
-}
-
 /// Accept the server's unidirectional streams (window video, audio playback) and serve
 /// each in a task of its own until the connection closes.
 fn spawn_uni_stream_acceptor(
     conn: quinn::Connection,
-    ui_tx: UiSender,
-    frame_ack_tx: mpsc::UnboundedSender<ControlMessage>,
-    resend_requests: SharedResendRequests,
+    viewer: Viewer,
     audio_sinks: AudioSinkMap,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -489,57 +433,56 @@ fn spawn_uni_stream_acceptor(
             streams.spawn(serve_uni_stream(
                 recv_uni,
                 conn.clone(),
-                ui_tx.clone(),
-                frame_ack_tx.clone(),
-                Arc::clone(&resend_requests),
+                viewer.clone(),
                 Arc::clone(&audio_sinks),
             ));
         }
     })
 }
 
-/// Lightweight capture-timestamp pacer that smooths encode/decode jitter on active video
-/// streams without adding latency to interactive frames or stalling `FrameAck`.
-#[derive(Default)]
-struct VideoFramePacer {
-    start: Option<std::time::Instant>,
-    /// How long after its timestamp, on an arbitrary scale, each recent frame of the stream was
-    /// ready.
-    delays_ns: std::collections::VecDeque<i64>,
-    last_pts_ns: Option<u64>,
+/// Play an audio stream until it ends.
+async fn play_stream(mut stream: quinn::RecvStream) {
+    let sink = match AudioPlaybackSink::new() {
+        Ok(sink) => sink,
+        Err(err) => {
+            warn!(error = %err, "client audio playback unavailable");
+            return;
+        }
+    };
+    while let Ok(Some((hdr, payload))) = read_audio_packet(&mut stream).await {
+        if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
+            warn!(error = %err, "audio playback push error");
+            break;
+        }
+    }
 }
 
-impl VideoFramePacer {
-    fn pace_delay(&mut self, pts_ns: u64, is_keyframe: bool, now: std::time::Instant) -> Duration {
-        const MIN_STREAM_DT_NS: u64 = 8_000_000; // 8 ms (<= 125 fps)
-        const MAX_STREAM_DT_NS: u64 = 55_000_000; // 55 ms (>= ~18 fps)
-        let max_wait = Duration::from_millis(config::get().client.max_smoothing_ms.into());
-        /// Frames that set the pace. The delay most of them keep is enough: following the
-        /// slowest one would hold back all the others.
-        const RECENT: usize = 30;
-
-        // The server sends the full picture one nanosecond after its preview: show it at once, and
-        // keep pacing the next frame against the preview.
-        if !is_keyframe && self.last_pts_ns.is_some_and(|prev| pts_ns == prev + 1) {
-            return Duration::ZERO;
+/// Play the audio stream of one app until it ends. Its datagrams find it in `audio_sinks`.
+async fn play_app_stream(
+    mut stream: quinn::RecvStream,
+    stream_id: u32,
+    [app_name, media_name, icon_name, media_role]: [&str; 4],
+    audio_sinks: &AudioSinkMap,
+) {
+    let sink = match AudioPlaybackSink::new_for_app(app_name, media_name, icon_name, media_role) {
+        Ok(sink) => Arc::new(sink),
+        Err(err) => {
+            warn!(stream_id, %app_name, error = %err, "client per-app audio playback unavailable");
+            return;
         }
-        let start = *self.start.get_or_insert(now);
-        let delay_ns = now.saturating_duration_since(start).as_nanos() as i64 - pts_ns as i64;
-        let streaming = self.last_pts_ns.replace(pts_ns).is_some_and(|prev| {
-            (MIN_STREAM_DT_NS..=MAX_STREAM_DT_NS).contains(&pts_ns.saturating_sub(prev))
-        });
-        if is_keyframe || !streaming {
-            self.delays_ns.clear();
+    };
+    info!(stream_id, %app_name, %media_name, "opened per-app host audio stream");
+    audio_sinks
+        .lock()
+        .unwrap()
+        .insert(stream_id, Arc::clone(&sink));
+    while let Ok(Some((hdr, payload))) = read_audio_packet(&mut stream).await {
+        if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
+            warn!(stream_id, error = %err, "audio playback push error");
+            break;
         }
-        if self.delays_ns.len() == RECENT {
-            self.delays_ns.pop_front();
-        }
-        self.delays_ns.push_back(delay_ns);
-        let mut sorted: Vec<i64> = self.delays_ns.iter().copied().collect();
-        sorted.sort_unstable();
-        let target_ns = sorted[sorted.len() * 3 / 4];
-        Duration::from_nanos((target_ns - delay_ns).max(0) as u64).min(max_wait)
     }
+    audio_sinks.lock().unwrap().remove(&stream_id);
 }
 
 /// Serve one unidirectional stream from the server by its [`StreamHeader`]: decode and show a
@@ -547,283 +490,24 @@ impl VideoFramePacer {
 async fn serve_uni_stream(
     mut recv_uni: quinn::RecvStream,
     conn: quinn::Connection,
-    tx: UiSender,
-    ack_tx: mpsc::UnboundedSender<ControlMessage>,
-    resend_requests: SharedResendRequests,
+    viewer: Viewer,
     audio_sinks: AudioSinkMap,
 ) {
     match read_stream_header(&mut recv_uni).await {
         Ok(StreamHeader::Video { window_id, codec }) => {
-            struct PacedFrame {
-                present_at: std::time::Instant,
-                width: u32,
-                height: u32,
-                logical_width: u32,
-                logical_height: u32,
-                geometry: oriel_proto::FrameRect,
-                input_bounds: oriel_proto::FrameRect,
-                opaque: oriel_proto::FrameRect,
-                bgra: Arc<Vec<u8>>,
-                damage: Vec<(i32, i32, i32, i32)>,
-            }
-            // Keep at most 2 frames queued so total live refs (UI + queue) fit the decoder's
-            // 3-slot `display_bgra_ring` without triggering heap reallocation churn.
-            const MAX_QUEUED_PRESENT_FRAMES: usize = 2;
-            let queue: Arc<std::sync::Mutex<std::collections::VecDeque<PacedFrame>>> =
-                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-            let notify = Arc::new(tokio::sync::Notify::new());
-            let presenter = {
-                let queue = Arc::clone(&queue);
-                let notify = Arc::clone(&notify);
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    loop {
-                        let next_at = {
-                            let mut q = queue.lock().unwrap();
-                            match q.front() {
-                                Some(f) if f.present_at <= std::time::Instant::now() => {
-                                    let f = q.pop_front().unwrap();
-                                    drop(q);
-                                    tx.push_frame(
-                                        window_id,
-                                        f.width,
-                                        f.height,
-                                        f.logical_width,
-                                        f.logical_height,
-                                        f.geometry,
-                                        f.input_bounds,
-                                        f.opaque,
-                                        f.bgra,
-                                        f.damage,
-                                    );
-                                    continue;
-                                }
-                                Some(f) => Some(f.present_at),
-                                None => None,
-                            }
-                        };
-                        match next_at {
-                            Some(at) => {
-                                let wait = at.saturating_duration_since(std::time::Instant::now());
-                                tokio::select! {
-                                    _ = tokio::time::sleep(wait) => {}
-                                    _ = notify.notified() => {}
-                                }
-                            }
-                            None => notify.notified().await,
-                        }
-                    }
-                })
-            };
-
-            let mut decoder = Some(WindowVideoDecoder::new(codec));
-            let mut pacer = VideoFramePacer::default();
-            // Receive while the previous frame is being decoded, so arrival times are the
-            // network's own.
-            let (received_tx, mut received_rx) = mpsc::channel(1);
-            let receiver = {
-                let ack_tx = ack_tx.clone();
-                let epoch = *RECEIVE_EPOCH;
-                tokio::spawn(async move {
-                    loop {
-                        match read_video_frame_timed(&mut recv_uni).await {
-                            Ok(Some((hdr, payload, first))) => {
-                                let ns = |t: std::time::Instant| {
-                                    t.saturating_duration_since(epoch).as_nanos() as u64
-                                };
-                                let _ = ack_tx.send(ControlMessage::FrameArrived {
-                                    window_id,
-                                    pts_ns: hdr.pts_ns,
-                                    first_ns: ns(first),
-                                    last_ns: ns(std::time::Instant::now()),
-                                });
-                                if received_tx.send((hdr, payload)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(err) => {
-                                warn!(window_id, error = %err, "video stream read error");
-                                break;
-                            }
-                        }
-                    }
-                })
-            };
-            // Like the server's encoder, keep the buffers of a large change for a while only.
-            const LARGE_CHANGE_TILES: usize = 256;
-            const SPARE_FRAMES_TTL: Duration = Duration::from_secs(60);
-            let mut release_frames_at: Option<tokio::time::Instant> = None;
-            loop {
-                let received = match release_frames_at {
-                    Some(at) => tokio::time::timeout_at(at, received_rx.recv()).await,
-                    None => Ok(received_rx.recv().await),
-                };
-                let Ok(received) = received else {
-                    release_frames_at = None;
-                    if let Some(dec) = &mut decoder {
-                        dec.release_spare_frames();
-                    }
-                    tokio::task::spawn_blocking(oriel_proto::heap::trim);
-                    continue;
-                };
-                let Some((hdr, payload)) = received else {
-                    break;
-                };
-                if stats::visible() {
-                    let codec = match codec {
-                        VideoCodec::SmartTile => packet_codec(hdr.width, hdr.height, &payload),
-                        _ => "LZ4",
-                    };
-                    stats::received(window_id, &hdr, codec, conn.stats().path.rtt);
-                }
-                let mut dec = decoder.take().unwrap();
-                let received = std::time::Instant::now();
-                let payload_len = payload.len();
-                let decode_res = tokio::task::spawn_blocking(move || {
-                    let res = dec.decode(hdr.width, hdr.height, hdr.is_keyframe, &payload);
-                    (dec, res)
-                })
-                .await;
-                tracing::debug!(
-                    window_id,
-                    pts_ns = hdr.pts_ns,
-                    bytes = payload_len,
-                    decode_us = received.elapsed().as_micros() as u64,
-                    "decoded video frame"
-                );
-                let (dec, frame_res) = match decode_res {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(window_id, error = %err, "video decoder task panicked");
-                        request_resend(&resend_requests, &ack_tx, window_id);
-                        break;
-                    }
-                };
-                decoder = Some(dec);
-                match frame_res {
-                    Ok(frame) => {
-                        if frame.damage.is_empty() || frame.damage.len() >= LARGE_CHANGE_TILES {
-                            release_frames_at =
-                                Some(tokio::time::Instant::now() + SPARE_FRAMES_TTL);
-                        }
-                        stats::decoded(window_id, hdr.stats.follow_up, received.elapsed());
-                        // Ack immediately after decode so presentation pacing never stalls
-                        // the server's in-flight pipeline, and hand off to the presenter task
-                        // so sleeping never delays reading/decoding the next frame.
-                        let _ = ack_tx.send(ControlMessage::FrameAck {
-                            window_id,
-                            pts_ns: hdr.pts_ns,
-                        });
-                        let now = std::time::Instant::now();
-                        let wait = pacer.pace_delay(hdr.pts_ns, hdr.is_keyframe, now);
-                        let mut paced = PacedFrame {
-                            present_at: now + wait,
-                            width: frame.width,
-                            height: frame.height,
-                            logical_width: hdr.logical_width,
-                            logical_height: hdr.logical_height,
-                            geometry: hdr.geometry,
-                            input_bounds: hdr.input_bounds,
-                            opaque: hdr.opaque,
-                            bgra: frame.bgra,
-                            damage: frame.damage,
-                        };
-                        {
-                            let mut q = queue.lock().unwrap();
-                            if q.len() >= MAX_QUEUED_PRESENT_FRAMES {
-                                if let Some(dropped) = q.pop_front() {
-                                    stats::dropped(window_id);
-                                    // Preserve unpresented damage on the next queued frame so
-                                    // dropping an overdue frame never leaves stale pixels.
-                                    let next = q.front_mut().unwrap_or(&mut paced);
-                                    if next.width != dropped.width
-                                        || next.height != dropped.height
-                                        || next.damage.is_empty()
-                                        || dropped.damage.is_empty()
-                                    {
-                                        next.damage.clear();
-                                    } else if next.damage.len() + dropped.damage.len() <= 32 {
-                                        next.damage.extend_from_slice(&dropped.damage);
-                                    } else {
-                                        let mut min_x = i32::MAX;
-                                        let mut min_y = i32::MAX;
-                                        let mut max_x = 0i32;
-                                        let mut max_y = 0i32;
-                                        for &(dx, dy, dw, dh) in
-                                            next.damage.iter().chain(dropped.damage.iter())
-                                        {
-                                            min_x = min_x.min(dx);
-                                            min_y = min_y.min(dy);
-                                            max_x = max_x.max(dx.saturating_add(dw));
-                                            max_y = max_y.max(dy.saturating_add(dh));
-                                        }
-                                        next.damage.clear();
-                                        next.damage.push((
-                                            min_x,
-                                            min_y,
-                                            (max_x - min_x).max(1),
-                                            (max_y - min_y).max(1),
-                                        ));
-                                    }
-                                }
-                            }
-                            q.push_back(paced);
-                        }
-                        notify.notify_one();
-                    }
-                    Err(err) => {
-                        // The later frames build on this one. The window starts over on a new
-                        // stream, and until then shows the last good frame.
-                        let asked = request_resend(&resend_requests, &ack_tx, window_id);
-                        warn!(window_id, error = %err, asked, "video decode error");
-                        if asked {
-                            break;
-                        }
-                    }
-                }
-            }
-            receiver.abort();
-            presenter.abort();
+            video::show_window_stream(recv_uni, window_id, codec, conn, viewer).await;
         }
-        Ok(StreamHeader::AudioPlayback) => match AudioPlaybackSink::new() {
-            Ok(sink) => {
-                while let Ok(Some((hdr, payload))) = read_audio_packet(&mut recv_uni).await {
-                    if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
-                        warn!(error = %err, "audio playback push error");
-                        break;
-                    }
-                }
-            }
-            Err(err) => warn!(error = %err, "client audio playback unavailable"),
-        },
+        Ok(StreamHeader::AudioPlayback) => play_stream(recv_uni).await,
         Ok(StreamHeader::AudioPlaybackApp {
             stream_id,
             app_name,
             media_name,
             icon_name,
             media_role,
-        }) => match AudioPlaybackSink::new_for_app(&app_name, &media_name, &icon_name, &media_role)
-        {
-            Ok(sink) => {
-                let sink = Arc::new(sink);
-                info!(stream_id, %app_name, %media_name, "opened per-app host audio stream");
-                audio_sinks
-                    .lock()
-                    .unwrap()
-                    .insert(stream_id, Arc::clone(&sink));
-                while let Ok(Some((hdr, payload))) = read_audio_packet(&mut recv_uni).await {
-                    if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
-                        warn!(stream_id, error = %err, "audio playback push error");
-                        break;
-                    }
-                }
-                audio_sinks.lock().unwrap().remove(&stream_id);
-            }
-            Err(err) => {
-                warn!(stream_id, %app_name, error = %err, "client per-app audio playback unavailable")
-            }
-        },
+        }) => {
+            let app = [&app_name, &media_name, &icon_name, &media_role].map(String::as_str);
+            play_app_stream(recv_uni, stream_id, app, &audio_sinks).await;
+        }
         Ok(other) => {
             info!(?other, "received unexpected uni stream");
         }
@@ -972,20 +656,11 @@ pub(crate) async fn run_session(
     let audio_sinks: AudioSinkMap =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let audio_dgram_task = spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks));
-    let resend_requests = SharedResendRequests::default();
-    let uni_task = spawn_uni_stream_acceptor(
-        conn.clone(),
-        ui_tx.clone(),
-        frame_ack_tx.clone(),
-        Arc::clone(&resend_requests),
-        audio_sinks,
-    );
+    let viewer = Viewer::new(ui_tx.clone(), frame_ack_tx);
+    let uni_task = spawn_uni_stream_acceptor(conn.clone(), viewer.clone(), audio_sinks);
 
     // Read server control events and dispatch to Wayland UI thread.
-    let mut popup_decoders: std::collections::HashMap<WindowId, WindowVideoDecoder> =
-        std::collections::HashMap::new();
-    // Popups that wait for a new keyframe after a frame that could not be decoded.
-    let mut lost_popups = std::collections::HashSet::new();
+    let mut popups = video::Popups::new(viewer, selected_codec);
     let mut server_mic_wanted = false;
     let mut mic_cfg_rx = crate::audio::subscribe_mic_config();
 
@@ -1146,39 +821,14 @@ pub(crate) async fn run_session(
                     is_keyframe,
                     bgra,
                 } => {
-                    if lost_popups.contains(&window_id) {
-                        if !is_keyframe {
-                            continue;
-                        }
-                        lost_popups.remove(&window_id);
-                    }
-                    let decoder = popup_decoders
-                        .entry(window_id)
-                        .or_insert_with(|| WindowVideoDecoder::new(selected_codec));
-                    match decoder.decode(width, height, is_keyframe, &bgra) {
-                        Ok(frame) => {
-                            ui_tx.push_frame(
-                                window_id,
-                                frame.width,
-                                frame.height,
-                                logical_width,
-                                logical_height,
-                                geometry,
-                                input_bounds,
-                                opaque,
-                                frame.bgra,
-                                frame.damage,
-                            );
-                        }
-                        Err(err) => {
-                            let asked = request_resend(&resend_requests, &frame_ack_tx, window_id);
-                            warn!(window_id, error = %err, asked, "popup decode error");
-                            if asked {
-                                popup_decoders.remove(&window_id);
-                                lost_popups.insert(window_id);
-                            }
-                        }
-                    }
+                    let shape = FrameShape {
+                        logical_width,
+                        logical_height,
+                        geometry,
+                        input_bounds,
+                        opaque,
+                    };
+                    popups.show(window_id, (width, height), shape, is_keyframe, &bgra);
                 }
                 ControlMessage::StartMove { window_id } => {
                     let _ = ui_tx.send(ClientUiEvent::StartMove { window_id });
@@ -1234,8 +884,7 @@ pub(crate) async fn run_session(
                     });
                 }
                 ControlMessage::WindowClosed { window_id } => {
-                    popup_decoders.remove(&window_id);
-                    lost_popups.remove(&window_id);
+                    popups.closed(window_id);
                     let _ = ui_tx.send(ClientUiEvent::WindowClosed { window_id });
                 }
                 ControlMessage::CursorUpdate {
@@ -1890,21 +1539,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_is_asked_for_again_only_so_often() {
-        let start = std::time::Instant::now();
-        let at = |s| start + Duration::from_secs(s);
-        let mut requests = ResendRequests::default();
-        let allowed = (0..20).filter(|&s| requests.allow(1, at(s))).count();
-        assert_eq!(allowed, ResendRequests::MOST);
-        assert!(requests.allow(2, at(20)), "windows count on their own");
-        assert!(!requests.allow(1, at(59)));
-        assert!(requests.allow(1, at(60)), "the first request is long ago");
-        assert!(!requests.allow(1, at(60)));
-        assert!(requests.allow(2, at(500)));
-        assert_eq!(requests.sent.len(), 1, "old windows are forgotten");
-    }
-
-    #[test]
     fn parse_gdbus_color_scheme_extracts_valid_values() {
         assert_eq!(parse_gdbus_color_scheme("(<<uint32 1>>,)"), Some(1));
         assert_eq!(
@@ -2129,43 +1763,5 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(died, "settings monitor {pid} outlived the client");
-    }
-
-    #[test]
-    fn video_frame_pacer_smooths_jitter_and_resets_on_idle_or_late_frames() {
-        let mut pacer = VideoFramePacer::default();
-        let t0 = std::time::Instant::now();
-        // First frame anchors immediately.
-        assert_eq!(pacer.pace_delay(0, false, t0), Duration::ZERO);
-        // Second 30fps frame arrives 10ms early -> waits ~23ms? Wait: 33ms - 10ms = 23ms.
-        assert_eq!(
-            pacer.pace_delay(33_000_000, false, t0 + Duration::from_millis(10)),
-            Duration::from_millis(23)
-        );
-        // Third 30fps frame arrives 15ms late (>16ms after 66ms? no, at 85ms) -> 0ms and resets anchor.
-        assert_eq!(
-            pacer.pace_delay(66_000_000, false, t0 + Duration::from_millis(85)),
-            Duration::ZERO
-        );
-        // Fourth frame after idle gap (>55ms) resets immediately with zero latency.
-        assert_eq!(
-            pacer.pace_delay(300_000_000, false, t0 + Duration::from_millis(320)),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn video_frame_pacer_does_not_wait_for_ever_after_one_slow_frame() {
-        let mut pacer = VideoFramePacer::default();
-        let t0 = std::time::Instant::now();
-        // The first frame of a scroll takes 14 ms longer than the ones after it.
-        let mut waits = Vec::new();
-        for i in 0..20u64 {
-            let ready = i * 16_667_000 + if i == 0 { 14_000_000 } else { 0 };
-            let at = t0 + Duration::from_nanos(ready);
-            waits.push(pacer.pace_delay(i * 16_667_000, false, at));
-        }
-        assert_eq!(waits[1], Duration::from_millis(14));
-        assert!(waits[4..].iter().all(|w| w.is_zero()), "{waits:?}");
     }
 }

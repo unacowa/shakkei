@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::io::{AsRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -129,6 +129,7 @@ use crate::icon::{add_remote_badge, decode_icon_argb8888, match_app_icon, AppIco
 use crate::shm_buffers::SurfaceBuffers;
 use crate::stats;
 use crate::text_input::{TextInput, TextInputHandler};
+use crate::video::{bounding_box, DamageRect, Frame, FrameShape, Mailbox, MAX_DAMAGE_RECTS};
 
 mod keep;
 use keep::Keep;
@@ -290,27 +291,13 @@ enum ActiveCursor {
     },
 }
 
-struct LatestDecodedFrame {
-    width: u32,
-    height: u32,
-    logical_width: u32,
-    logical_height: u32,
-    geometry: FrameRect,
-    input_bounds: FrameRect,
-    opaque: FrameRect,
-    bgra: Arc<Vec<u8>>,
-    damage: Vec<(i32, i32, i32, i32)>,
-}
-
-type LatestFrameMap = Arc<Mutex<HashMap<WindowId, LatestDecodedFrame>>>;
-
 /// Sender handle used by background tasks to wake and message the Wayland event loop.
 /// Video frames are coalesced per window into a 1-slot latest-frame mailbox so stale
 /// decoded frames never accumulate in the UI channel.
 #[derive(Clone)]
 pub struct UiSender {
     tx: CalloopSender<ClientUiEvent>,
-    latest_frames: LatestFrameMap,
+    latest_frames: Mailbox,
 }
 
 impl UiSender {
@@ -321,67 +308,8 @@ impl UiSender {
         self.tx.send(event)
     }
 
-    pub fn push_frame(
-        &self,
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        geometry: FrameRect,
-        input_bounds: FrameRect,
-        opaque: FrameRect,
-        bgra: Arc<Vec<u8>>,
-        mut damage: Vec<(i32, i32, i32, i32)>,
-    ) {
-        let should_notify = {
-            let mut map = self.latest_frames.lock().unwrap();
-            let prev = map.remove(&window_id);
-            if let Some(old) = &prev {
-                if old.width != width
-                    || old.height != height
-                    || old.damage.is_empty()
-                    || damage.is_empty()
-                {
-                    damage.clear(); // full-frame damage
-                } else if damage.len() + old.damage.len() <= 32 {
-                    damage.extend_from_slice(&old.damage);
-                } else {
-                    // Collapse accumulated damage into a single tight bounding box to stay O(1) memory.
-                    let mut min_x = i32::MAX;
-                    let mut min_y = i32::MAX;
-                    let mut max_x = 0i32;
-                    let mut max_y = 0i32;
-                    for &(dx, dy, dw, dh) in damage.iter().chain(old.damage.iter()) {
-                        min_x = min_x.min(dx);
-                        min_y = min_y.min(dy);
-                        max_x = max_x.max(dx.saturating_add(dw));
-                        max_y = max_y.max(dy.saturating_add(dh));
-                    }
-                    damage.clear();
-                    damage.push((min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1)));
-                }
-            }
-            map.insert(
-                window_id,
-                LatestDecodedFrame {
-                    width,
-                    height,
-                    logical_width,
-                    logical_height,
-                    geometry,
-                    input_bounds,
-                    opaque,
-                    bgra,
-                    damage,
-                },
-            );
-            if prev.is_some() {
-                stats::dropped(window_id);
-            }
-            prev.is_none()
-        };
-        if should_notify {
+    pub(crate) fn push_frame(&self, window_id: WindowId, frame: Frame) {
+        if self.latest_frames.put(window_id, frame) {
             let _ = self.tx.send(ClientUiEvent::FrameReady { window_id });
         }
     }
@@ -390,7 +318,7 @@ impl UiSender {
 /// Receiver pair passed into `run_event_loop`.
 pub struct UiReceiver {
     rx: Channel<ClientUiEvent>,
-    latest_frames: LatestFrameMap,
+    latest_frames: Mailbox,
 }
 
 /// The S key's evdev code, for the shortcut that toggles the statistics.
@@ -426,18 +354,6 @@ impl Drop for AppliedWindowIcon {
     }
 }
 
-struct PendingFrame {
-    width: u32,
-    height: u32,
-    logical_width: u32,
-    logical_height: u32,
-    geometry: FrameRect,
-    input_bounds: FrameRect,
-    opaque: FrameRect,
-    bgra: Arc<Vec<u8>>,
-    damage: Vec<(i32, i32, i32, i32)>,
-}
-
 /// The user counts as idle after this long without input (what Chromium uses, too).
 const USER_IDLE_AFTER_MS: u32 = 5000;
 
@@ -469,7 +385,7 @@ struct RemoteWindow {
     last_configure_sent: Option<Instant>,
     awaiting_resize_frame: bool,
     deferred_configure: Option<ControlMessage>,
-    pending_frame: Option<PendingFrame>,
+    pending_frame: Option<Frame>,
     pending_resize_prev: Option<((u32, u32), Instant)>,
     shm_buffers: SurfaceBuffers,
     /// Logical size of the last frame shown, and the window and input rectangles inside
@@ -548,53 +464,51 @@ impl RemoteWindow {
     }
 
     /// See [`apply_frame_rects`]; also remembers the frame's size and window rectangle.
-    fn apply_frame_rects(
-        &mut self,
-        compositor: &CompositorState,
-        frame_w: u32,
-        frame_h: u32,
-        geometry: FrameRect,
-        input_bounds: FrameRect,
-        opaque: FrameRect,
-    ) {
+    fn apply_frame_rects(&mut self, compositor: &CompositorState, shape: &FrameShape) {
+        let shape = FrameShape {
+            logical_width: shape.logical_width.max(1),
+            logical_height: shape.logical_height.max(1),
+            ..*shape
+        };
         apply_frame_rects(
             self.window.xdg_surface(),
             self.window.wl_surface(),
             compositor,
-            (frame_w, frame_h),
-            geometry,
-            input_bounds,
-            opaque,
+            &shape,
             &mut self.input_bounds,
             &mut self.opaque,
         );
-        self.frame_size = (frame_w, frame_h);
-        self.geometry = geometry;
+        self.frame_size = (shape.logical_width, shape.logical_height);
+        self.geometry = shape.geometry;
     }
 }
 
-/// Point the host compositor at the window rectangle inside a frame of logical size
-/// `frame`, and limit pointer input to `input_bounds` so clicks on the app's outer shadow
-/// reach whatever is below. `applied` tracks the input region last set on `surface`, and
+/// Point the host compositor at the window rectangle inside a frame of `shape`, and limit
+/// pointer input to its input bounds so clicks on the app's outer shadow reach whatever is
+/// below. `applied` tracks the input region last set on `surface`, and
 /// `applied_opaque` its opaque region.
 fn apply_frame_rects(
     xdg_surface: &xdg_surface::XdgSurface,
     surface: &wl_surface::WlSurface,
     compositor: &CompositorState,
-    frame: (u32, u32),
-    geometry: FrameRect,
-    input_bounds: FrameRect,
-    opaque: FrameRect,
+    shape: &FrameShape,
     applied: &mut Option<FrameRect>,
     applied_opaque: &mut Option<FrameRect>,
 ) {
+    let &FrameShape {
+        logical_width,
+        logical_height,
+        geometry,
+        input_bounds,
+        opaque,
+    } = shape;
     xdg_surface.set_window_geometry(
         geometry.x,
         geometry.y,
         geometry.width.max(1) as i32,
         geometry.height.max(1) as i32,
     );
-    let full = FrameRect::full(frame.0, frame.1);
+    let full = FrameRect::full(logical_width, logical_height);
     let input_bounds = if input_bounds == full {
         None
     } else {
@@ -652,7 +566,7 @@ struct RemotePopup {
     popup: Popup,
     viewport: Option<WpViewport>,
     configured: bool,
-    pending_frame: Option<PendingFrame>,
+    pending_frame: Option<Frame>,
     shm_buffers: SurfaceBuffers,
     next_token: u32,
     /// Input region last set on the popup's surface (`None`: the whole surface).
@@ -867,7 +781,7 @@ pub(crate) struct ClientApp {
     windows: HashMap<WindowId, RemoteWindow>,
     popups: HashMap<WindowId, RemotePopup>,
     surface_to_remote: HashMap<u32, WindowId>,
-    latest_frames: LatestFrameMap,
+    latest_frames: Mailbox,
 
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
     keep: Keep,
@@ -1715,39 +1629,18 @@ impl ClientApp {
                         tool.last_pos = None;
                     }
                 }
-                self.latest_frames.lock().unwrap().remove(&window_id);
+                self.latest_frames.take(window_id);
                 stats::closed(window_id);
                 self.apply_waiting_dialog_parents();
             }
             ClientUiEvent::FrameReady { window_id } => {
-                let Some(LatestDecodedFrame {
-                    width,
-                    height,
-                    logical_width,
-                    logical_height,
-                    geometry,
-                    input_bounds,
-                    opaque,
-                    bgra,
-                    damage,
-                }) = self.latest_frames.lock().unwrap().remove(&window_id)
-                else {
+                let Some(frame) = self.latest_frames.take(window_id) else {
                     return;
                 };
                 let report = stats::drawing(window_id);
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     if !win.configured {
-                        win.pending_frame = Some(PendingFrame {
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            geometry,
-                            input_bounds,
-                            opaque,
-                            bgra,
-                            damage,
-                        });
+                        win.pending_frame = Some(frame);
                     } else {
                         win.awaiting_resize_frame = false;
                         if win.deferred_configure.is_some()
@@ -1761,10 +1654,8 @@ impl ClientApp {
                                 win.awaiting_resize_frame = win.resizing;
                             }
                         }
-                        let lw = logical_width.max(1);
-                        let lh = logical_height.max(1);
                         // The configured size is the window geometry, without the shadow.
-                        let win_size = (geometry.width, geometry.height);
+                        let win_size = (frame.shape.geometry.width, frame.shape.geometry.height);
                         if let Some((prev_size, since)) = win.pending_resize_prev {
                             if win_size == prev_size
                                 && win_size != (win.width, win.height)
@@ -1775,14 +1666,7 @@ impl ClientApp {
                             }
                             win.pending_resize_prev = None;
                         }
-                        win.apply_frame_rects(
-                            &self.compositor_state,
-                            lw,
-                            lh,
-                            geometry,
-                            input_bounds,
-                            opaque,
-                        );
+                        win.apply_frame_rects(&self.compositor_state, &frame.shape);
                         let surf = win.window.wl_surface().clone();
                         if let Some(presentation) = self.presentation.as_ref().filter(|_| report) {
                             let drawn = PresentedFrame {
@@ -1798,37 +1682,18 @@ impl ClientApp {
                             &mut win.shm_buffers,
                             &surf,
                             win.viewport.as_ref(),
-                            width,
-                            height,
-                            lw,
-                            lh,
-                            &bgra,
-                            &damage,
-                            wl_shm::Format::Argb8888,
+                            &frame,
                         );
                     }
                 } else if let Some(rp) = self.popups.get_mut(&window_id) {
                     if !rp.configured {
-                        rp.pending_frame = Some(PendingFrame {
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            geometry,
-                            input_bounds,
-                            opaque,
-                            bgra,
-                            damage,
-                        });
+                        rp.pending_frame = Some(frame);
                     } else {
                         apply_frame_rects(
                             rp.popup.xdg_surface(),
                             rp.popup.wl_surface(),
                             &self.compositor_state,
-                            (logical_width, logical_height),
-                            geometry,
-                            input_bounds,
-                            opaque,
+                            &frame.shape,
                             &mut rp.input_bounds,
                             &mut rp.opaque,
                         );
@@ -1840,13 +1705,7 @@ impl ClientApp {
                             &mut rp.shm_buffers,
                             &surf,
                             rp.viewport.as_ref(),
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            &bgra,
-                            &damage,
-                            wl_shm::Format::Argb8888,
+                            &frame,
                         );
                     }
                 }
@@ -2192,7 +2051,6 @@ fn dialog_link_target(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_surface(
     shm: &Shm,
     gpu: Option<&mut GpuBuffers>,
@@ -2200,26 +2058,26 @@ fn draw_surface(
     buffers: &mut SurfaceBuffers,
     surface: &wl_surface::WlSurface,
     viewport: Option<&WpViewport>,
-    width: u32,
-    height: u32,
-    logical_width: u32,
-    logical_height: u32,
-    bgra: &[u8],
-    damage: &[(i32, i32, i32, i32)],
-    format: wl_shm::Format,
+    frame: &Frame,
 ) {
+    let (width, height) = (frame.width, frame.height);
     if width == 0 || height == 0 {
         return;
     }
-    let lw = logical_width.max(1);
-    let lh = logical_height.max(1);
-    if bgra.len() < (width * height * 4) as usize {
+    let lw = frame.shape.logical_width.max(1);
+    let lh = frame.shape.logical_height.max(1);
+    if frame.bgra.len() < (width * height * 4) as usize {
         return;
     }
     let started = Instant::now();
     let size = (width, height);
-    let damage = if buffers.forget_tint() { &[] } else { damage };
-    if buffers.attach(surface, shm, gpu, qh, size, format, bgra, damage) {
+    let format = wl_shm::Format::Argb8888;
+    let damage: &[DamageRect] = if buffers.forget_tint() {
+        &[]
+    } else {
+        &frame.damage
+    };
+    if buffers.attach(surface, shm, gpu, qh, size, format, &frame.bgra, damage) {
         tracing::debug!(
             width,
             height,
@@ -2240,23 +2098,13 @@ fn draw_surface(
         }
         if damage.is_empty() {
             surface.damage_buffer(0, 0, width as i32, height as i32);
-        } else if damage.len() <= 32 {
+        } else if damage.len() <= MAX_DAMAGE_RECTS {
             for &(dx, dy, dw, dh) in damage {
                 surface.damage_buffer(dx, dy, dw, dh);
             }
         } else {
-            // Coalesce many dirty tiles into a single tight bounding box.
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = 0i32;
-            let mut max_y = 0i32;
-            for &(dx, dy, dw, dh) in damage {
-                min_x = min_x.min(dx);
-                min_y = min_y.min(dy);
-                max_x = max_x.max(dx + dw);
-                max_y = max_y.max(dy + dh);
-            }
-            surface.damage_buffer(min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1));
+            let (dx, dy, dw, dh) = bounding_box(damage);
+            surface.damage_buffer(dx, dy, dw, dh);
         }
         surface.commit();
     }
@@ -2440,17 +2288,11 @@ impl WindowHandler for ClientApp {
             win.pending_resize_prev = Some((old_size, Instant::now()));
         }
 
-        if let Some(frame) = win.pending_frame.take() {
-            let lw = frame.logical_width.max(1);
-            let lh = frame.logical_height.max(1);
-            win.apply_frame_rects(
-                &self.compositor_state,
-                lw,
-                lh,
-                frame.geometry,
-                frame.input_bounds,
-                frame.opaque,
-            );
+        let frame = win.pending_frame.take();
+        if let Some(frame) = &frame {
+            win.apply_frame_rects(&self.compositor_state, &frame.shape);
+        }
+        if let Some(frame) = frame.or_else(|| first.then(|| Frame::blank(new_w, new_h))) {
             let surf = win.window.wl_surface().clone();
             draw_surface(
                 &self.shm,
@@ -2459,31 +2301,7 @@ impl WindowHandler for ClientApp {
                 &mut win.shm_buffers,
                 &surf,
                 win.viewport.as_ref(),
-                frame.width,
-                frame.height,
-                lw,
-                lh,
-                &frame.bgra,
-                &frame.damage,
-                wl_shm::Format::Argb8888,
-            );
-        } else if first {
-            let blank = vec![0u8; (new_w * new_h * 4) as usize];
-            let surf = win.window.wl_surface().clone();
-            draw_surface(
-                &self.shm,
-                self.gpu_buffers.as_mut(),
-                &self.qh,
-                &mut win.shm_buffers,
-                &surf,
-                win.viewport.as_ref(),
-                new_w,
-                new_h,
-                new_w,
-                new_h,
-                &blank,
-                &[],
-                wl_shm::Format::Argb8888,
+                &frame,
             );
         }
 
@@ -2556,10 +2374,7 @@ impl PopupHandler for ClientApp {
                 rp.popup.xdg_surface(),
                 rp.popup.wl_surface(),
                 &self.compositor_state,
-                (frame.logical_width, frame.logical_height),
-                frame.geometry,
-                frame.input_bounds,
-                frame.opaque,
+                &frame.shape,
                 &mut rp.input_bounds,
                 &mut rp.opaque,
             );
@@ -2571,13 +2386,7 @@ impl PopupHandler for ClientApp {
                 &mut rp.shm_buffers,
                 &surf,
                 rp.viewport.as_ref(),
-                frame.width,
-                frame.height,
-                frame.logical_width,
-                frame.logical_height,
-                &frame.bgra,
-                &frame.damage,
-                wl_shm::Format::Argb8888,
+                &frame,
             );
         }
     }
@@ -4464,7 +4273,7 @@ delegate_registry!(ClientApp);
 /// Create a `calloop` channel pair for sending `ClientUiEvent`s to the Wayland event loop.
 pub fn create_ui_channel() -> (UiSender, UiReceiver) {
     let (tx, rx) = channel::channel();
-    let latest_frames = Arc::new(Mutex::new(HashMap::new()));
+    let latest_frames = Mailbox::default();
     (
         UiSender {
             tx,
@@ -4476,12 +4285,12 @@ pub fn create_ui_channel() -> (UiSender, UiReceiver) {
 
 /// The latest decoded frame of each window, as a [`UiReceiver`] would present it.
 #[derive(Clone)]
-pub struct LatestFrames(LatestFrameMap);
+pub struct LatestFrames(Mailbox);
 
 impl LatestFrames {
     /// `(width, height, bgra)` of `window_id`'s latest frame, taking it.
     pub fn take(&self, window_id: WindowId) -> Option<(u32, u32, Arc<Vec<u8>>)> {
-        let frame = self.0.lock().unwrap().remove(&window_id)?;
+        let frame = self.0.take(window_id)?;
         Some((frame.width, frame.height, frame.bgra))
     }
 }
@@ -4491,7 +4300,7 @@ impl UiReceiver {
     /// thread of their own, for running a client without a display (integration tests).
     pub fn into_headless(self) -> (std::sync::mpsc::Receiver<ClientUiEvent>, LatestFrames) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let frames = LatestFrames(Arc::clone(&self.latest_frames));
+        let frames = LatestFrames(self.latest_frames.clone());
         let ui_rx = self.rx;
         std::thread::Builder::new()
             .name("oriel-ui-headless".into())
@@ -4795,87 +4604,5 @@ mod tests {
         assert!(!input_reaches_past(full, full));
         // Click-through.
         assert!(!input_reaches_past(FrameRect::NONE, window));
-    }
-
-    #[test]
-    fn ui_sender_push_frame_coalesces_to_latest_without_duplicate_wakeups() {
-        let (tx, rx) = create_ui_channel();
-        tx.push_frame(
-            7,
-            4,
-            4,
-            2,
-            2,
-            FrameRect::full(2, 2),
-            FrameRect::full(2, 2),
-            FrameRect::NONE,
-            Arc::new(vec![1; 64]),
-            vec![(0, 0, 2, 2)],
-        );
-        tx.push_frame(
-            7,
-            4,
-            4,
-            2,
-            2,
-            FrameRect::full(2, 2),
-            FrameRect::full(2, 2),
-            FrameRect::NONE,
-            Arc::new(vec![2; 64]),
-            vec![(2, 2, 2, 2)],
-        );
-        tx.push_frame(
-            7,
-            8,
-            8,
-            4,
-            4,
-            FrameRect::full(4, 4),
-            FrameRect::full(4, 4),
-            FrameRect::NONE,
-            Arc::new(vec![3; 256]),
-            vec![(0, 0, 8, 8)],
-        );
-
-        // Only the newest frame should be stored in the 1-slot mailbox.
-        let latest = rx.latest_frames.lock().unwrap().remove(&7).unwrap();
-        assert_eq!(
-            (
-                latest.width,
-                latest.height,
-                latest.logical_width,
-                latest.logical_height
-            ),
-            (8, 8, 4, 4)
-        );
-        assert_eq!(latest.bgra[0], 3);
-        // Dimension change resets coalesced damage to full-frame (empty vec).
-        assert!(latest.damage.is_empty());
-
-        // Next push after removal re-arms the mailbox.
-        tx.push_frame(
-            7,
-            2,
-            2,
-            1,
-            1,
-            FrameRect::full(1, 1),
-            FrameRect::full(1, 1),
-            FrameRect::NONE,
-            Arc::new(vec![9; 16]),
-            vec![(0, 0, 2, 2)],
-        );
-        let next = rx.latest_frames.lock().unwrap().remove(&7).unwrap();
-        assert_eq!(
-            (
-                next.width,
-                next.height,
-                next.logical_width,
-                next.logical_height
-            ),
-            (2, 2, 1, 1)
-        );
-        assert_eq!(next.bgra[0], 9);
-        assert_eq!(next.damage, vec![(0, 0, 2, 2)]);
     }
 }

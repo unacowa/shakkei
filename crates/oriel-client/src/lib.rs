@@ -13,5 +13,6 @@ pub mod quic;
 mod shm_buffers;
 pub mod stats;
 pub mod text_input;
+mod video;
 pub mod window;
 pub mod xfer;

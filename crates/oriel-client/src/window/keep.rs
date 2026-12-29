@@ -71,7 +71,7 @@ impl ClientApp {
         if self.keep.lost {
             if let ClientUiEvent::FrameReady { window_id } = event {
                 // Decoded just before the connection was given up.
-                lock(&self.latest_frames).remove(window_id);
+                self.latest_frames.take(*window_id);
                 return false;
             }
         }
@@ -139,7 +139,7 @@ impl ClientApp {
             lost: true,
             ..Keep::default()
         };
-        lock(&self.latest_frames).clear();
+        self.latest_frames.clear();
         // The server lets go of all keys and buttons.
         self.pressed_buttons.clear();
         self.stats_shortcut.leave();
@@ -257,14 +257,6 @@ impl ClientApp {
             surface.commit();
         }
     }
-}
-
-fn lock(
-    frames: &LatestFrameMap,
-) -> std::sync::MutexGuard<'_, HashMap<WindowId, LatestDecodedFrame>> {
-    frames
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
