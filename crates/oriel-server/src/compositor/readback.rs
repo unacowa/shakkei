@@ -1,10 +1,16 @@
 //! Copies buffers drawn on the GPU before the commit that brings them is applied.
 
+use crate::gpu::{GpuImporter, GpuMode};
+use anyhow::{Context, Result};
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::info;
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
@@ -31,17 +37,86 @@ use crate::gpu::{ImportedFrame, PendingReadback, Readback};
 use super::buffers::buffer_crop;
 use super::AppState;
 
+/// The GPU, and the copies it is asked for.
+pub(super) struct Gpu {
+    /// Offscreen renderer that takes client dmabufs in, if there is a GPU to use.
+    pub(super) importer: Option<GpuImporter>,
+    /// Whether the on-demand idle trim timer is currently armed.
+    trim_timer_armed: bool,
+    dmabuf: DmabufState,
+    /// `wp_linux_drm_syncobj_v1` (explicit sync), when the GPU's kernel driver supports it.
+    syncobj: Option<DrmSyncobjState>,
+    /// Dmabuf readbacks for commits not yet applied, by job id.
+    pub(super) jobs: HashMap<u64, ReadbackJob>,
+    next_job: u64,
+    /// Readback job ids per surface, in commit order.
+    pub(super) jobs_of_surface: HashMap<ObjectId, VecDeque<u64>>,
+}
+
+impl Gpu {
+    /// Open the GPU selected by `mode` and advertise its dmabuf formats to clients.
+    pub(super) fn open(dh: &DisplayHandle, mode: &GpuMode) -> Result<Self> {
+        let mut dmabuf = DmabufState::new();
+        let importer = match open_importer(dh, &mut dmabuf, mode) {
+            Ok(Some(importer)) => Some(importer),
+            Ok(None) => {
+                info!("GPU acceleration disabled; apps render in software");
+                None
+            }
+            // The user asked for this GPU, so don't silently fall back to software.
+            Err(err) if matches!(mode, GpuMode::Node(_)) => {
+                return Err(err.context("the GPU given with --render-node is unusable"));
+            }
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    "GPU acceleration unavailable; apps render in software"
+                );
+                None
+            }
+        };
+        let syncobj = importer
+            .as_ref()
+            .and_then(GpuImporter::syncobj_device)
+            .map(|device| DrmSyncobjState::new::<AppState>(dh, device));
+        Ok(Self {
+            importer,
+            trim_timer_armed: false,
+            dmabuf,
+            syncobj,
+            jobs: HashMap::new(),
+            next_job: 0,
+            jobs_of_surface: HashMap::new(),
+        })
+    }
+}
+
+fn open_importer(
+    dh: &DisplayHandle,
+    dmabuf: &mut DmabufState,
+    mode: &GpuMode,
+) -> Result<Option<GpuImporter>> {
+    let Some(importer) = GpuImporter::new(mode)? else {
+        return Ok(None);
+    };
+    let feedback = DmabufFeedbackBuilder::new(importer.node().dev_id(), importer.formats())
+        .build()
+        .context("failed to build dmabuf feedback")?;
+    dmabuf.create_global_with_default_feedback::<AppState>(dh, &feedback);
+    Ok(Some(importer))
+}
+
 impl AppState {
     pub(super) fn ensure_gpu_trim_timer(&mut self) {
-        if self.gpu_trim_timer_armed || self.gpu.is_none() {
+        if self.gpu.trim_timer_armed || self.gpu.importer.is_none() {
             return;
         }
         const GPU_IDLE_TRIM_INTERVAL: Duration = Duration::from_secs(10);
         if let Err(err) = self.loop_handle.insert_source(
             Timer::from_duration(GPU_IDLE_TRIM_INTERVAL),
             |_, _, state| {
-                let Some(gpu) = state.gpu.as_mut() else {
-                    state.gpu_trim_timer_armed = false;
+                let Some(gpu) = state.gpu.importer.as_mut() else {
+                    state.gpu.trim_timer_armed = false;
                     return TimeoutAction::Drop;
                 };
                 let evicted = gpu.trim_idle(crate::gpu::GPU_IDLE_TTL);
@@ -51,14 +126,14 @@ impl AppState {
                 if gpu.has_idle_caches() {
                     TimeoutAction::ToDuration(GPU_IDLE_TRIM_INTERVAL)
                 } else {
-                    state.gpu_trim_timer_armed = false;
+                    state.gpu.trim_timer_armed = false;
                     TimeoutAction::Drop
                 }
             },
         ) {
             warn!(error = %err, "failed to register GPU idle trim timer");
         } else {
-            self.gpu_trim_timer_armed = true;
+            self.gpu.trim_timer_armed = true;
         }
     }
 }
@@ -122,7 +197,7 @@ impl AppState {
     /// GPU, and release the commit once the copy lands. Each commit is then applied together with
     /// its own buffer contents, and the event loop never waits on the GPU.
     pub(super) fn queue_buffer_readback(&mut self, surface: &WlSurface) {
-        if self.gpu.is_none() {
+        if self.gpu.importer.is_none() {
             return;
         }
         let Some(client) = surface.client() else {
@@ -164,8 +239,8 @@ impl AppState {
             return;
         };
 
-        self.next_readback_job += 1;
-        let id = self.next_readback_job;
+        self.gpu.next_job += 1;
+        let id = self.gpu.next_job;
         debug!(
             id,
             explicit_sync = acquire_point.is_some(),
@@ -174,14 +249,15 @@ impl AppState {
         with_states(surface, |states| {
             states.cached_state.get::<ReadbackJobState>().pending().job = Some(id);
         });
-        self.readback_jobs.insert(
+        self.gpu.jobs.insert(
             id,
             ReadbackJob {
                 frame: None,
                 source_token: None,
             },
         );
-        self.surface_readbacks
+        self.gpu
+            .jobs_of_surface
             .entry(surface.id())
             .or_default()
             .push_back(id);
@@ -212,7 +288,7 @@ impl AppState {
                         Generic::new(fd, Interest::READ, Mode::OneShot),
                         move |_, _, state| {
                             if let Some(ctx) = waiting_ctx.take() {
-                                if let Some(job) = state.readback_jobs.get_mut(&ctx.id) {
+                                if let Some(job) = state.gpu.jobs.get_mut(&ctx.id) {
                                     job.source_token = None;
                                 }
                                 state.run_readback(ctx);
@@ -225,7 +301,7 @@ impl AppState {
             };
             match inserted {
                 Ok(token) => {
-                    if let Some(job) = self.readback_jobs.get_mut(&id) {
+                    if let Some(job) = self.gpu.jobs.get_mut(&id) {
                         job.source_token = Some(token);
                     }
                 }
@@ -246,7 +322,7 @@ impl AppState {
                 Ok((_blocker, source)) => {
                     match self.loop_handle.insert_source(source, move |_, _, state| {
                         if let Some(ctx) = waiting_ctx.take() {
-                            if let Some(job) = state.readback_jobs.get_mut(&ctx.id) {
+                            if let Some(job) = state.gpu.jobs.get_mut(&ctx.id) {
                                 job.source_token = None;
                             }
                             state.run_readback(ctx);
@@ -254,7 +330,7 @@ impl AppState {
                         Ok(())
                     }) {
                         Ok(token) => {
-                            if let Some(job) = self.readback_jobs.get_mut(&id) {
+                            if let Some(job) = self.gpu.jobs.get_mut(&id) {
                                 job.source_token = Some(token);
                             }
                             true
@@ -277,7 +353,7 @@ impl AppState {
     fn run_readback(&mut self, ctx: ReadbackContext) {
         debug!(id = ctx.id, "client rendering finished");
         let readback_res = {
-            let Some(gpu) = self.gpu.as_mut() else {
+            let Some(gpu) = self.gpu.importer.as_mut() else {
                 self.complete_readback(ctx, None);
                 return;
             };
@@ -308,7 +384,7 @@ impl AppState {
             Generic::new(fence, Interest::READ, Mode::OneShot),
             move |_, _, state| {
                 if let Some((ctx, readback)) = fenced_job.take() {
-                    if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                    if let Some(entry) = state.gpu.jobs.get_mut(&ctx.id) {
                         entry.source_token = None;
                     }
                     state.finish_readback(ctx, readback);
@@ -318,7 +394,7 @@ impl AppState {
         );
         match inserted {
             Ok(token) => {
-                if let Some(entry) = self.readback_jobs.get_mut(&job_id) {
+                if let Some(entry) = self.gpu.jobs.get_mut(&job_id) {
                     entry.source_token = Some(token);
                 }
             }
@@ -348,7 +424,7 @@ impl AppState {
                     }
                     warn!("timed out waiting for EGL readback fence; dropping frame");
                     if let Some((ctx, _readback)) = polled_job.take() {
-                        if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                        if let Some(entry) = state.gpu.jobs.get_mut(&ctx.id) {
                             entry.source_token = None;
                         }
                         state.complete_readback(ctx, None);
@@ -356,7 +432,7 @@ impl AppState {
                     return TimeoutAction::Drop;
                 }
                 if let Some((ctx, readback)) = polled_job.take() {
-                    if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                    if let Some(entry) = state.gpu.jobs.get_mut(&ctx.id) {
                         entry.source_token = None;
                     }
                     state.finish_readback(ctx, readback);
@@ -366,7 +442,7 @@ impl AppState {
         );
         match inserted {
             Ok(token) => {
-                if let Some(entry) = self.readback_jobs.get_mut(&job_id) {
+                if let Some(entry) = self.gpu.jobs.get_mut(&job_id) {
                     entry.source_token = Some(token);
                 }
             }
@@ -380,7 +456,12 @@ impl AppState {
     }
 
     fn finish_readback(&mut self, ctx: ReadbackContext, readback: PendingReadback) {
-        let frame = match self.gpu.as_mut().map(|gpu| gpu.finish_readback(readback)) {
+        let frame = match self
+            .gpu
+            .importer
+            .as_mut()
+            .map(|gpu| gpu.finish_readback(readback))
+        {
             Some(Ok(frame)) => Some(frame),
             Some(Err(err)) => {
                 warn!(error = %format!("{err:#}"), "failed to read client dmabuf");
@@ -394,7 +475,7 @@ impl AppState {
     /// Record the frame and let the held commit apply.
     fn complete_readback(&mut self, ctx: ReadbackContext, frame: Option<ImportedFrame>) {
         debug!(id = ctx.id, "client buffer copied");
-        if let Some(job) = self.readback_jobs.get_mut(&ctx.id) {
+        if let Some(job) = self.gpu.jobs.get_mut(&ctx.id) {
             job.frame = frame;
         }
         ctx.released.store(true, Ordering::Release);
@@ -407,10 +488,10 @@ impl AppState {
     /// commits that were applied or merged away, so they are dropped too.
     pub(super) fn take_readback(&mut self, surface: &WlSurface, id: u64) -> Option<ImportedFrame> {
         let mut empty = false;
-        if let Some(queue) = self.surface_readbacks.get_mut(&surface.id()) {
+        if let Some(queue) = self.gpu.jobs_of_surface.get_mut(&surface.id()) {
             while queue.front().is_some_and(|&queued| queued < id) {
                 if let Some(stale) = queue.pop_front() {
-                    if let Some(mut job) = self.readback_jobs.remove(&stale) {
+                    if let Some(mut job) = self.gpu.jobs.remove(&stale) {
                         if let Some(token) = job.source_token.take() {
                             self.loop_handle.remove(token);
                         }
@@ -423,9 +504,9 @@ impl AppState {
             empty = queue.is_empty();
         }
         if empty {
-            self.surface_readbacks.remove(&surface.id());
+            self.gpu.jobs_of_surface.remove(&surface.id());
         }
-        let mut job = self.readback_jobs.remove(&id)?;
+        let mut job = self.gpu.jobs.remove(&id)?;
         if let Some(token) = job.source_token.take() {
             self.loop_handle.remove(token);
         }
@@ -435,13 +516,13 @@ impl AppState {
 
 impl DrmSyncobjHandler for AppState {
     fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
-        self.syncobj_state.as_mut()
+        self.gpu.syncobj.as_mut()
     }
 }
 
 impl DmabufHandler for AppState {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
-        &mut self.dmabuf_state
+        &mut self.gpu.dmabuf
     }
 
     fn dmabuf_imported(
@@ -450,7 +531,12 @@ impl DmabufHandler for AppState {
         dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
-        if self.gpu.as_mut().is_some_and(|gpu| gpu.can_import(&dmabuf)) {
+        if self
+            .gpu
+            .importer
+            .as_mut()
+            .is_some_and(|gpu| gpu.can_import(&dmabuf))
+        {
             let _ = notifier.successful::<AppState>();
         } else {
             notifier.failed();

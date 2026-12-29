@@ -4,7 +4,7 @@ use std::os::unix::io::OwnedFd;
 
 use oriel_proto::selection::ReceivedClipboard;
 use oriel_proto::text_input::TextInputEdit;
-use oriel_proto::{config, TabletToolFrame, TabletToolType, WindowId};
+use oriel_proto::{TabletToolFrame, TabletToolType, WindowId};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::{FilterResult, Keycode};
 use smithay::input::pointer::{ButtonEvent, MotionEvent};
@@ -227,7 +227,7 @@ impl AppState {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.start_time.elapsed().as_millis() as u32;
         if cmd.is_user_input() {
-            if let Some(idle) = &mut self.idle_notifier_state {
+            if let Some(idle) = &mut self.presence.notifier {
                 idle.notify_activity(&self.seat);
             }
         }
@@ -255,32 +255,32 @@ impl AppState {
                 resizing,
             ),
             CompositorCommand::SessionReady => {
-                self.initial_session_ready = true;
+                self.launches.session_ready = true;
                 self.maybe_launch_initial_command();
             }
             CompositorCommand::SetDisplayScale { scale_factor } => {
                 let scale = sanitize_scale(scale_factor);
-                if (self.display_scale - scale).abs() > 0.005 {
+                if (self.screen.display_scale - scale).abs() > 0.005 {
                     debug!(
-                        old = self.display_scale,
+                        old = self.screen.display_scale,
                         new = scale,
                         "updating session display scale"
                     );
-                    self.display_scale = scale;
+                    self.screen.display_scale = scale;
                     self.update_output_and_xwayland_scale();
                 }
             }
             // Nobody counts as idle while the user is active on the client's computer; the
             // idle time then starts over from the moment they stopped.
             CompositorCommand::SetUserIdle { idle } => {
-                if let Some(state) = &mut self.idle_notifier_state {
-                    state.set_is_inhibited(!idle && config::get().presence.follows_client());
+                if let Some(state) = &mut self.presence.notifier {
+                    state.set_is_inhibited(!idle && self.presence.follows_client);
                 }
             }
             CompositorCommand::SetServerDownscale { enabled } => {
-                if self.downscale_hidpi != enabled {
+                if self.downscale.enabled != enabled {
                     info!(enabled, "server-side HiDPI frame downscaling changed");
-                    self.downscale_hidpi = enabled;
+                    self.downscale.enabled = enabled;
                     self.recomposite_all();
                 }
             }
@@ -292,9 +292,9 @@ impl AppState {
                     }
                 } else if let Some(popup) = self.popup_windows.get(&window_id) {
                     popup.surface.send_popup_done();
-                } else if let Some(xwin) = self.x11_windows.get(&window_id) {
+                } else if let Some(xwin) = self.x11.windows.get(&window_id) {
                     let _ = xwin.surface.close();
-                } else if let Some(xpop) = self.x11_popups.get(&window_id) {
+                } else if let Some(xpop) = self.x11.popups.get(&window_id) {
                     let _ = xpop.surface.close();
                 }
             }
@@ -303,7 +303,7 @@ impl AppState {
             | CompositorCommand::PointerAxis { .. }
                 if self.outgoing_drag_ending() => {}
             CompositorCommand::PointerMotion { window_id, x, y }
-                if self.x11_drag_settling.is_some() =>
+                if self.drags.x11_settling.is_some() =>
             {
                 // See `settle_x11_drag`; replayed by `resume_x11_drag`.
                 self.focused_window_id = window_id;
@@ -312,7 +312,7 @@ impl AppState {
             CompositorCommand::PointerMotion { window_id, x, y } => {
                 self.focused_window_id = window_id;
                 self.last_pointer_motion = Some((window_id, x, y));
-                if let Some(drag) = self.outgoing_drag.as_mut() {
+                if let Some(drag) = self.drags.outgoing.as_mut() {
                     // Back over a remote window.
                     drag.outside = false;
                 }
@@ -504,7 +504,7 @@ impl AppState {
                 }
                 // The client forgot the field, or never knew it, and the focus may not have
                 // moved here.
-                self.sent_text_field = None;
+                self.text_fields.sent = None;
                 self.text_field_changed();
             }
             CompositorCommand::KeyboardLeave { window_id } => {
@@ -521,13 +521,15 @@ impl AppState {
                 }
             }
             CompositorCommand::TextInputEdit { field_id, edit } => {
-                self.text_inputs.edit(field_id, edit);
+                self.text_fields.inputs.edit(field_id, edit);
             }
             CompositorCommand::SelectionRead(event) => {
                 if self.is_current_selection(&event) {
                     let sent = match &event {
-                        CompositorEvent::ClipboardOffer { .. } => &mut self.sent_clipboard,
-                        _ => &mut self.sent_primary,
+                        CompositorEvent::ClipboardOffer { .. } => {
+                            &mut self.selections.sent_clipboard
+                        }
+                        _ => &mut self.selections.sent_primary,
                     };
                     *sent = Some(event.clone());
                     let _ = self.event_tx.send(event);
@@ -542,11 +544,12 @@ impl AppState {
                 fd,
                 found,
             } => {
-                if self.owned_clipboard_offer == Some(offer_id) {
+                if self.selections.owned_offer == Some(offer_id) {
                     let _ = found.send(true);
                     self.request_owned_clipboard(mime, fd);
                 } else if let Some(drag) = self
-                    .outgoing_drag
+                    .drags
+                    .outgoing
                     .as_ref()
                     .filter(|d| d.offer_id == offer_id)
                 {
@@ -564,11 +567,11 @@ impl AppState {
             }
             CompositorCommand::SetPrimarySelection { clip, fetch } => {
                 let mimes = clip.mime_types();
-                self.primary_serial += 1;
-                self.primary_owner = SelectionOwner::RemoteHost;
-                self.primary_data = Some(HostClipboard { clip, fetch });
+                self.selections.primary_serial += 1;
+                self.selections.primary_owner = SelectionOwner::RemoteHost;
+                self.selections.primary_data = Some(HostClipboard { clip, fetch });
                 set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
-                if let Some(xwm) = self.xwm.as_mut() {
+                if let Some(xwm) = self.x11.wm.as_mut() {
                     let _ = xwm.new_selection(SelectionTarget::Primary, Some(mimes));
                 }
             }
@@ -577,7 +580,7 @@ impl AppState {
                 let _ = reply.send(self.list_windows());
             }
             CompositorCommand::AppExited { pgid } => {
-                self.launched_groups.remove(&pgid);
+                self.launches.groups.remove(&pgid);
             }
             CompositorCommand::Snapshot { sync_id, reply } => {
                 // The marker goes out on the shared event stream at the exact point the
@@ -605,7 +608,7 @@ impl AppState {
                 self.schedule_click_fallback(session_token);
             }
             CompositorCommand::ReleaseInput => {
-                if let Some(state) = &mut self.idle_notifier_state {
+                if let Some(state) = &mut self.presence.notifier {
                     state.set_is_inhibited(false);
                 }
                 self.release_all_tablets_and_tools(serial, time_ms);

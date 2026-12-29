@@ -1,36 +1,41 @@
 //! Graphics tablets: their tools, and pointer input in their place for apps that know none.
 
+use smithay::input::tablet::Tablet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use oriel_proto::{
-    TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM, MAX_TABLETS, MAX_TABLET_TOOLS,
-    TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER,
-    TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+    TabletToolFrame, TabletToolType, WindowId, MAX_TABLETS, MAX_TABLET_TOOLS, TABLET_CAP_DISTANCE,
+    TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
 use smithay::backend::input::{
     Axis, AxisSource, ButtonState, InputTime, TabletToolCapabilities, TabletToolDescriptor,
     TabletToolType as SmithayTabletToolType,
 };
-use smithay::input::pointer::{AxisFrame, CursorImageStatus, CursorImageSurfaceData, MotionEvent};
+use smithay::input::pointer::{AxisFrame, CursorImageStatus, MotionEvent};
 use smithay::input::tablet::tool::{
     AxisFrame as TabletAxisFrame, ButtonEvent as TabletButtonEvent, DownEvent as TabletDownEvent,
     MotionEvent as TabletMotionEvent, ProximityInEvent, ProximityOutEvent, TabletToolHandle,
     UpEvent as TabletUpEvent,
 };
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Serial, SERIAL_COUNTER};
-use smithay::wayland::compositor::with_states;
 use smithay::wayland::seat::WaylandFocus;
 use tracing::{debug, warn};
 
-use super::events::CompositorEvent;
+use super::cursor::{Cursor, CursorOf};
 use super::focus::PointerFocusTarget;
 use super::input::BTN_LEFT;
-use super::surface_tree::surface_logical_size;
 use super::AppState;
+
+/// The client's tablets and their tools, by the client's ids.
+#[derive(Default)]
+pub(super) struct Tablets {
+    devices: HashMap<u32, (TabletDescriptor, Tablet)>,
+    pub(super) tools: HashMap<u32, ServerTabletTool>,
+}
 
 pub(super) struct ServerTabletTool {
     descriptor: TabletToolDescriptor,
@@ -44,10 +49,7 @@ pub(super) struct ServerTabletTool {
     emulated_buttons: HashSet<u32>,
     native_tip_down: bool,
     native_buttons: HashSet<u32>,
-    pub(super) cursor_surface: Option<WlSurface>,
-    pub(super) last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
-    /// Its cursor as clients were last told.
-    pub(super) sent_cursor: Option<CompositorEvent>,
+    pub(super) cursor: Cursor,
 }
 
 fn tablet_tool_type_to_smithay(tool_type: TabletToolType) -> SmithayTabletToolType {
@@ -92,78 +94,18 @@ impl AppState {
         let focused = Some(self.focused_window_id);
         let emulating =
             |t: &ServerTabletTool| t.emulating_pointer && t.current_window_id == focused;
-        let tools = self.tablet_tools.iter().filter(|(_, t)| emulating(t));
+        let tools = self.tablets.tools.iter().filter(|(_, t)| emulating(t));
         tools.map(|(&tool_id, _)| tool_id).collect()
-    }
-
-    pub(super) fn emit_tablet_cursor_surface_bitmap(&mut self, tool_id: u32, surf: &WlSurface) {
-        let Some((w, h, surf_pixels)) = self.surface_buffers.get(&surf.id()) else {
-            return;
-        };
-        if *w == 0 || *h == 0 || *w > MAX_CURSOR_DIM || *h > MAX_CURSOR_DIM {
-            return;
-        }
-        let bgra = surf_pixels.to_cpu_bgra();
-        let (logical_w, logical_h) = surface_logical_size(surf, *w, *h);
-        let (hotspot_x, hotspot_y) = with_states(surf, |states| {
-            states
-                .data_map
-                .get::<CursorImageSurfaceData>()
-                .and_then(|d| d.lock().ok())
-                .map(|attrs| (attrs.hotspot.x, attrs.hotspot.y))
-                .unwrap_or((0, 0))
-        });
-        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
-            return;
-        };
-        if tool.last_cursor_bitmap.as_ref().is_some_and(
-            |(lw, lh, llogw, llogh, lhx, lhy, lbgra)| {
-                *lw == *w
-                    && *lh == *h
-                    && *llogw == logical_w
-                    && *llogh == logical_h
-                    && *lhx == hotspot_x
-                    && *lhy == hotspot_y
-                    && lbgra == bgra.as_ref()
-            },
-        ) {
-            return;
-        }
-        let (width, height) = (*w, *h);
-        let bgra = (*bgra).clone();
-        tool.last_cursor_bitmap = Some((
-            width,
-            height,
-            logical_w,
-            logical_h,
-            hotspot_x,
-            hotspot_y,
-            bgra.clone(),
-        ));
-        self.send_cursor(CompositorEvent::TabletToolCursorBitmap {
-            tool_id,
-            width,
-            height,
-            logical_width: logical_w,
-            logical_height: logical_h,
-            hotspot_x,
-            hotspot_y,
-            bgra,
-        });
     }
 
     pub(super) fn emit_emulated_tablet_cursor_update(&mut self, visible: bool, shape_name: &str) {
         for tool_id in self.emulating_tools() {
-            self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
-                tool_id,
-                visible,
-                shape_name: shape_name.to_string(),
-            });
+            self.send_cursor_shape(CursorOf::Tool(tool_id), visible, shape_name);
         }
     }
 
     pub(super) fn any_emulated_tool_holds(&self, exclude_tool: Option<u32>, button: u32) -> bool {
-        self.tablet_tools.iter().any(|(&tid, t)| {
+        self.tablets.tools.iter().any(|(&tid, t)| {
             Some(tid) != exclude_tool
                 && t.emulating_pointer
                 && (t.emulated_buttons.contains(&button)
@@ -177,64 +119,14 @@ impl TabletSeatHandler for AppState {
 
     fn tablet_tool_image(&mut self, tool: &TabletToolDescriptor, image: CursorImageStatus) {
         let Some((&tool_id, _)) = self
-            .tablet_tools
+            .tablets
+            .tools
             .iter()
             .find(|(_, t)| &t.descriptor == tool)
         else {
             return;
         };
-        match image {
-            CursorImageStatus::Hidden => {
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
-                    t.cursor_surface = None;
-                    t.last_cursor_bitmap = None;
-                }
-                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
-                    tool_id,
-                    visible: false,
-                    shape_name: String::new(),
-                });
-            }
-            CursorImageStatus::Named(icon) => {
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
-                    t.cursor_surface = None;
-                    t.last_cursor_bitmap = None;
-                }
-                self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
-                    tool_id,
-                    visible: true,
-                    shape_name: icon.name().to_string(),
-                });
-            }
-            CursorImageStatus::Surface(surf) => {
-                let win_id = self
-                    .tablet_tools
-                    .get(&tool_id)
-                    .and_then(|t| t.current_window_id)
-                    .unwrap_or(self.focused_window_id);
-                let scale = self
-                    .windows
-                    .get(&win_id)
-                    .map(|w| w.scale_factor)
-                    .unwrap_or(self.display_scale);
-                Self::apply_surface_tree_scale(&surf, scale);
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
-                    t.cursor_surface = Some(surf.clone());
-                }
-                if self.surface_buffers.contains_key(&surf.id()) {
-                    self.emit_tablet_cursor_surface_bitmap(tool_id, &surf);
-                } else {
-                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
-                        t.last_cursor_bitmap = None;
-                    }
-                    self.send_cursor(CompositorEvent::TabletToolCursorUpdate {
-                        tool_id,
-                        visible: true,
-                        shape_name: "default".to_string(),
-                    });
-                }
-            }
-        }
+        self.set_cursor(CursorOf::Tool(tool_id), image);
     }
 }
 
@@ -246,11 +138,13 @@ impl AppState {
         usb_id: Option<(u32, u32)>,
         path: Option<String>,
     ) {
-        if !self.tablets.contains_key(&tablet_id) && self.tablets.len() >= MAX_TABLETS {
+        if !self.tablets.devices.contains_key(&tablet_id)
+            && self.tablets.devices.len() >= MAX_TABLETS
+        {
             warn!(tablet_id, "ignoring tablet: max tablet count reached");
             return;
         }
-        if let Some((old_desc, _)) = self.tablets.remove(&tablet_id) {
+        if let Some((old_desc, _)) = self.tablets.devices.remove(&tablet_id) {
             self.seat.tablet_seat().remove_tablet(&old_desc);
         }
         // NOTE: Smithay's `WpTabletHandle::new_instance` emits `wp_tablet.id(usb_id.0, usb_id.1)`
@@ -265,7 +159,7 @@ impl AppState {
             usb_id,
             syspath: path.map(PathBuf::from),
         };
-        if self.tablets.values().any(|(d, _)| d == &desc) {
+        if self.tablets.devices.values().any(|(d, _)| d == &desc) {
             desc.syspath = Some(PathBuf::from(format!("/oriel/tablet/{tablet_id}")));
         }
         let tablet = self
@@ -273,11 +167,11 @@ impl AppState {
             .tablet_seat()
             .add_wp_tablet(&self.display_handle, &desc);
         debug!(tablet_id, name = %desc.name, ?desc.usb_id, "tablet added");
-        self.tablets.insert(tablet_id, (desc, tablet));
+        self.tablets.devices.insert(tablet_id, (desc, tablet));
     }
 
     pub(super) fn handle_tablet_removed(&mut self, tablet_id: u32) {
-        if let Some((desc, _)) = self.tablets.remove(&tablet_id) {
+        if let Some((desc, _)) = self.tablets.devices.remove(&tablet_id) {
             self.seat.tablet_seat().remove_tablet(&desc);
             debug!(tablet_id, "tablet removed");
         }
@@ -291,12 +185,13 @@ impl AppState {
         hardware_id_wacom: u64,
         capabilities: u32,
     ) {
-        if !self.tablet_tools.contains_key(&tool_id) && self.tablet_tools.len() >= MAX_TABLET_TOOLS
+        if !self.tablets.tools.contains_key(&tool_id)
+            && self.tablets.tools.len() >= MAX_TABLET_TOOLS
         {
             warn!(tool_id, "ignoring tablet tool: max tool count reached");
             return;
         }
-        if self.tablet_tools.contains_key(&tool_id) {
+        if self.tablets.tools.contains_key(&tool_id) {
             let serial = SERIAL_COUNTER.next_serial();
             let time_ms = self.start_time.elapsed().as_millis() as u32;
             self.handle_tablet_tool_removed(tool_id, serial, time_ms);
@@ -307,10 +202,11 @@ impl AppState {
             hardware_id_wacom,
             capabilities: tablet_caps_to_smithay(capabilities),
         };
-        if self.tablet_tools.values().any(|t| t.descriptor == desc) {
+        if self.tablets.tools.values().any(|t| t.descriptor == desc) {
             let mut candidate = hardware_serial ^ ((tool_id as u64) << 32) ^ 0x5442_4c54;
             while self
-                .tablet_tools
+                .tablets
+                .tools
                 .values()
                 .any(|t| t.descriptor.hardware_serial == candidate)
             {
@@ -322,7 +218,7 @@ impl AppState {
         let tablet_seat = self.seat.tablet_seat();
         let handle = tablet_seat.add_wp_tool(self, &dh, &desc);
         debug!(tool_id, ?desc.tool_type, desc.hardware_serial, "tablet tool added");
-        self.tablet_tools.insert(
+        self.tablets.tools.insert(
             tool_id,
             ServerTabletTool {
                 descriptor: desc,
@@ -336,15 +232,13 @@ impl AppState {
                 emulated_buttons: HashSet::new(),
                 native_tip_down: false,
                 native_buttons: HashSet::new(),
-                cursor_surface: None,
-                last_cursor_bitmap: None,
-                sent_cursor: None,
+                cursor: Cursor::default(),
             },
         );
     }
 
     fn release_tablet_emulation(&mut self, tool_id: u32, serial: Serial, time_ms: u32) {
-        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
+        let Some(tool) = self.tablets.tools.get_mut(&tool_id) else {
             return;
         };
         if !tool.emulating_pointer {
@@ -384,7 +278,7 @@ impl AppState {
         serial: Serial,
         time_ms: u32,
     ) {
-        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+        let Some(tool) = self.tablets.tools.get(&tool_id) else {
             return;
         };
         let desc = tool.descriptor.clone();
@@ -398,14 +292,15 @@ impl AppState {
             handle.proximity_out(self, &ProximityOutEvent { serial, time });
             handle.frame(self, time);
         }
-        self.tablet_tools.remove(&tool_id);
+        self.tablets.tools.remove(&tool_id);
         self.seat.tablet_seat().remove_tool(&desc);
         debug!(tool_id, "tablet tool removed");
     }
 
     pub(super) fn release_tools_for_window(&mut self, window_id: WindowId) {
         let matching: Vec<u32> = self
-            .tablet_tools
+            .tablets
+            .tools
             .iter()
             .filter_map(|(&tid, t)| (t.current_window_id == Some(window_id)).then_some(tid))
             .collect();
@@ -417,7 +312,8 @@ impl AppState {
         let time = InputTime::from_millis(time_ms);
         for tool_id in matching {
             let Some((handle, was_emulating, was_in_prox)) = self
-                .tablet_tools
+                .tablets
+                .tools
                 .get(&tool_id)
                 .map(|t| (t.handle.clone(), t.emulating_pointer, t.in_proximity))
             else {
@@ -429,7 +325,7 @@ impl AppState {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
                 handle.frame(self, time);
             }
-            if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+            if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                 t.in_proximity = false;
                 t.native_tip_down = false;
                 t.native_buttons.clear();
@@ -441,11 +337,11 @@ impl AppState {
     }
 
     pub(super) fn release_all_tablets_and_tools(&mut self, serial: Serial, time_ms: u32) {
-        let tool_ids: Vec<u32> = self.tablet_tools.keys().copied().collect();
+        let tool_ids: Vec<u32> = self.tablets.tools.keys().copied().collect();
         for tool_id in tool_ids {
             self.handle_tablet_tool_removed(tool_id, serial, time_ms);
         }
-        let tablet_ids: Vec<u32> = self.tablets.keys().copied().collect();
+        let tablet_ids: Vec<u32> = self.tablets.devices.keys().copied().collect();
         for tablet_id in tablet_ids {
             self.handle_tablet_removed(tablet_id);
         }
@@ -465,7 +361,7 @@ impl AppState {
             prev_pos,
             mut in_proximity,
             mut emulating_pointer,
-        )) = self.tablet_tools.get(&tool_id).map(|t| {
+        )) = self.tablets.tools.get(&tool_id).map(|t| {
             (
                 t.handle.clone(),
                 t.active_tablet_id,
@@ -490,7 +386,7 @@ impl AppState {
             .or(prev_window_id);
         let pos = valid_motion.or(prev_pos);
 
-        if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+        if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
             if let Some(tid) = tablet_id {
                 t.active_tablet_id = Some(tid);
             }
@@ -520,14 +416,14 @@ impl AppState {
                     handle.proximity_out(self, &ProximityOutEvent { serial, time });
                     handle.frame(self, time);
                     in_proximity = false;
-                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                         t.in_proximity = false;
                         t.native_tip_down = false;
                         t.native_buttons.clear();
                     }
                 }
                 emulating_pointer = true;
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.emulating_pointer = true;
                 }
             }
@@ -562,7 +458,7 @@ impl AppState {
                 .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
             {
                 if let Some(wid) = window_id {
-                    let emit = self.tablet_tools.get_mut(&tool_id).and_then(|t| {
+                    let emit = self.tablets.tools.get_mut(&tool_id).and_then(|t| {
                         oriel_proto::apply_tablet_emulated_tip(
                             &mut t.emulated_tip_down,
                             &t.emulated_buttons,
@@ -590,7 +486,7 @@ impl AppState {
                 if let (Some(wid), Some(ptr_btn)) =
                     (window_id, oriel_proto::map_stylus_button_to_pointer(button))
                 {
-                    let should_emit = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                    let should_emit = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
                         oriel_proto::apply_tablet_emulated_button(
                             t.emulated_tip_down,
                             &mut t.emulated_buttons,
@@ -630,7 +526,7 @@ impl AppState {
             }
             if frame.proximity_out {
                 self.release_tablet_emulation(tool_id, serial, time.millis());
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.current_window_id = None;
                     t.active_tablet_id = None;
                     t.last_pos = None;
@@ -685,17 +581,18 @@ impl AppState {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
                 handle.frame(self, time);
                 in_proximity = false;
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.in_proximity = false;
                     t.native_tip_down = false;
                     t.native_buttons.clear();
                 }
             }
             let tablet = tablet_id
-                .and_then(|tid| self.tablets.get(&tid))
+                .and_then(|tid| self.tablets.devices.get(&tid))
                 .map(|(_, t)| t.clone())
                 .or_else(|| {
                     self.tablets
+                        .devices
                         .iter()
                         .min_by_key(|(&id, _)| id)
                         .map(|(_, (_, t))| t.clone())
@@ -714,7 +611,7 @@ impl AppState {
                 );
                 in_proximity = true;
                 did_proximity_in = true;
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.in_proximity = true;
                 }
             }
@@ -742,7 +639,7 @@ impl AppState {
                 .iter()
                 .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
             {
-                let changed = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                let changed = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
                     let diff = t.native_tip_down != tip_down;
                     t.native_tip_down = tip_down;
                     diff
@@ -764,7 +661,7 @@ impl AppState {
                 .iter()
                 .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
             {
-                let changed = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                let changed = self.tablets.tools.get_mut(&tool_id).is_some_and(|t| {
                     if pressed {
                         if t.native_buttons.len() >= oriel_proto::MAX_TABLET_BUTTONS {
                             false
@@ -800,7 +697,7 @@ impl AppState {
             }
             if frame.proximity_out {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
-                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                     t.in_proximity = false;
                     t.native_tip_down = false;
                     t.native_buttons.clear();
@@ -809,7 +706,7 @@ impl AppState {
             handle.frame(self, time);
         }
         if frame.proximity_out {
-            if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+            if let Some(t) = self.tablets.tools.get_mut(&tool_id) {
                 t.in_proximity = false;
                 t.native_tip_down = false;
                 t.native_buttons.clear();

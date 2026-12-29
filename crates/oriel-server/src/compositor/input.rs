@@ -13,7 +13,7 @@ use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::set_data_device_focus;
 use smithay::wayland::selection::primary_selection::set_primary_focus;
 
-use super::events::CompositorEvent;
+use super::cursor::CursorOf;
 use super::focus::{KeyboardFocusTarget, PointerFocusTarget};
 use super::AppState;
 
@@ -38,7 +38,7 @@ impl AppState {
         } else if let Some(tp) = self.popup_windows.get(&window_id) {
             self.hit_test_tree(tp.surface.wl_surface(), (0, 0), x, y)
                 .map(wayland)
-        } else if let Some(xw) = self.x11_windows.get(&window_id) {
+        } else if let Some(xw) = self.x11.windows.get(&window_id) {
             let ox = xw.geo.loc.x as f64;
             let oy = xw.geo.loc.y as f64;
             xw.surface.wl_surface().map(|_| {
@@ -48,7 +48,7 @@ impl AppState {
                     Point::<f64, Logical>::from((ox + x, oy + y)),
                 )
             })
-        } else if let Some(xp) = self.x11_popups.get(&window_id) {
+        } else if let Some(xp) = self.x11.popups.get(&window_id) {
             let ox = xp.geo.loc.x as f64;
             let oy = xp.geo.loc.y as f64;
             xp.surface.wl_surface().map(|_| {
@@ -109,11 +109,12 @@ impl AppState {
             Some(KeyboardFocusTarget::Wayland(
                 popup.surface.wl_surface().clone(),
             ))
-        } else if let Some(xw) = self.x11_windows.get(&window_id) {
-            self.last_focused_x11_window_id = Some(window_id);
+        } else if let Some(xw) = self.x11.windows.get(&window_id) {
+            self.x11.last_focused = Some(window_id);
             Some(KeyboardFocusTarget::X11(xw.surface.clone()))
         } else {
-            self.x11_popups
+            self.x11
+                .popups
                 .get(&window_id)
                 .map(|xp| KeyboardFocusTarget::X11(xp.surface.clone()))
         }
@@ -132,8 +133,8 @@ impl AppState {
                         let _ = PopupManager::dismiss_popup(&root_surface, &popup);
                     }
                 }
-            } else if let Some(xw) = self.x11_windows.get(&window_id) {
-                self.last_focused_x11_window_id = Some(window_id);
+            } else if let Some(xw) = self.x11.windows.get(&window_id) {
+                self.x11.last_focused = Some(window_id);
                 let x11_surf = xw.surface.clone();
                 let has_child_popup = self.ledger.popups_of(window_id).next().is_some();
                 let target = KeyboardFocusTarget::X11(x11_surf.clone());
@@ -143,7 +144,7 @@ impl AppState {
                 if !x11_surf.is_activated() {
                     let _ = x11_surf.set_activated(true);
                     if !has_child_popup {
-                        if let Some(xwm) = self.xwm.as_mut() {
+                        if let Some(xwm) = self.x11.wm.as_mut() {
                             let _ = xwm.raise_window(&x11_surf);
                         }
                     }
@@ -221,49 +222,7 @@ impl SeatHandler for AppState {
         set_primary_focus(dh, seat, client);
     }
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        match image {
-            CursorImageStatus::Hidden => {
-                self.cursor_surface = None;
-                self.last_cursor_bitmap = None;
-                self.send_cursor(CompositorEvent::CursorUpdate {
-                    window_id: self.focused_window_id,
-                    visible: false,
-                    shape_name: String::new(),
-                });
-                self.emit_emulated_tablet_cursor_update(false, "");
-            }
-            CursorImageStatus::Named(icon) => {
-                self.cursor_surface = None;
-                self.last_cursor_bitmap = None;
-                let shape_name = icon.name().to_string();
-                self.send_cursor(CompositorEvent::CursorUpdate {
-                    window_id: self.focused_window_id,
-                    visible: true,
-                    shape_name: shape_name.clone(),
-                });
-                self.emit_emulated_tablet_cursor_update(true, &shape_name);
-            }
-            CursorImageStatus::Surface(surf) => {
-                let scale = self
-                    .windows
-                    .get(&self.focused_window_id)
-                    .map(|w| w.scale_factor)
-                    .unwrap_or(self.display_scale);
-                Self::apply_surface_tree_scale(&surf, scale);
-                self.cursor_surface = Some(surf.clone());
-                if self.surface_buffers.contains_key(&surf.id()) {
-                    self.emit_cursor_surface_bitmap(&surf);
-                } else {
-                    self.last_cursor_bitmap = None;
-                    self.send_cursor(CompositorEvent::CursorUpdate {
-                        window_id: self.focused_window_id,
-                        visible: true,
-                        shape_name: "default".to_string(),
-                    });
-                    self.emit_emulated_tablet_cursor_update(true, "default");
-                }
-            }
-        }
+        self.set_cursor(CursorOf::Pointer, image);
     }
 }
 

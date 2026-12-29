@@ -1,5 +1,7 @@
 //! The virtual output, and the scale windows are drawn at.
 
+use smithay::output::{Output, PhysicalProperties, Subpixel};
+use smithay::reexports::wayland_server::DisplayHandle;
 use std::process::{Command, Stdio};
 
 use smithay::output::{Mode as OutputMode, Scale as OutputScale};
@@ -16,37 +18,74 @@ use tracing::debug;
 
 use super::AppState;
 
+/// The virtual output that apps see, and the scale of the client's screen.
+pub(super) struct Screen {
+    pub(super) output: Output,
+    pub(super) size: (i32, i32),
+    output_scale: i32,
+    pub(super) display_scale: f64,
+}
+
+impl Screen {
+    pub(super) fn new(dh: &DisplayHandle) -> Self {
+        let output = Output::new(
+            "ORIEL-HEADLESS-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Oriel".into(),
+                serial_number: String::new(),
+                model: "Headless".into(),
+            },
+        );
+        let size = (1920, 1080);
+        let mode = OutputMode {
+            size: size.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        output.set_preferred(mode);
+        output.create_global::<AppState>(dh);
+        Self {
+            output,
+            size,
+            output_scale: 1,
+            display_scale: 1.0,
+        }
+    }
+}
+
 impl AppState {
     /// Dynamically expand the headless virtual output if a window or X11 geometry
     /// exceeds its current bounds so X11 windows and menus are not clamped on 4K/ultrawide displays.
     pub(super) fn ensure_virtual_output_size(&mut self, min_w: i32, min_h: i32) {
-        let new_w = self.output_size.0.max(min_w);
-        let new_h = self.output_size.1.max(min_h);
-        if (new_w, new_h) != self.output_size {
-            self.output_size = (new_w, new_h);
+        let new_w = self.screen.size.0.max(min_w);
+        let new_h = self.screen.size.1.max(min_h);
+        if (new_w, new_h) != self.screen.size {
+            self.screen.size = (new_w, new_h);
             self.apply_virtual_output_mode();
             debug!(
                 width = new_w,
                 height = new_h,
-                scale = self.output_scale,
+                scale = self.screen.output_scale,
                 "expanded headless virtual output"
             );
         }
     }
 
     fn apply_virtual_output_mode(&self) {
-        let scale = self.output_scale.max(1);
+        let scale = self.screen.output_scale.max(1);
         let mode = OutputMode {
-            size: (self.output_size.0 * scale, self.output_size.1 * scale).into(),
+            size: (self.screen.size.0 * scale, self.screen.size.1 * scale).into(),
             refresh: 60_000,
         };
-        self.output.change_current_state(
+        self.screen.output.change_current_state(
             Some(mode),
             None,
             Some(OutputScale::Integer(scale)),
             Some((0, 0).into()),
         );
-        self.output.set_preferred(mode);
+        self.screen.output.set_preferred(mode);
     }
 
     pub(super) fn apply_surface_tree_scale(root: &WlSurface, scale: f64) {
@@ -87,7 +126,7 @@ impl AppState {
         if let Some(tw) = self.windows.get(&self.focused_window_id) {
             return tw.scale_factor;
         }
-        self.display_scale
+        self.screen.display_scale
     }
 
     pub(super) fn update_output_and_xwayland_scale(&mut self) {
@@ -95,11 +134,11 @@ impl AppState {
             .windows
             .values()
             .map(|w| w.scale_factor)
-            .fold(self.display_scale, f64::max);
+            .fold(self.screen.display_scale, f64::max);
         let max_scale = sanitize_scale(max_scale);
         let new_output_scale = max_scale.ceil().max(1.0) as i32;
-        if new_output_scale != self.output_scale {
-            self.output_scale = new_output_scale;
+        if new_output_scale != self.screen.output_scale {
+            self.screen.output_scale = new_output_scale;
             self.apply_virtual_output_mode();
             debug!(
                 output_scale = new_output_scale,
@@ -108,16 +147,16 @@ impl AppState {
         }
 
         // Global XWayland HiDPI scaling: keep Smithay XWayland client_scale and Xft.dpi in sync.
-        let target_x11_scale = sanitize_scale(self.display_scale);
-        if (target_x11_scale - self.xwayland_scale).abs() > 0.005 {
-            self.xwayland_scale = target_x11_scale;
+        let target_x11_scale = sanitize_scale(self.screen.display_scale);
+        if (target_x11_scale - self.x11.scale).abs() > 0.005 {
+            self.x11.scale = target_x11_scale;
             self.apply_xwayland_scale();
         }
     }
 
     pub(super) fn apply_xwayland_scale(&self) {
-        let scale = sanitize_scale(self.xwayland_scale);
-        if let Some(client) = &self.xwayland_client {
+        let scale = sanitize_scale(self.x11.scale);
+        if let Some(client) = &self.x11.client {
             if let Some(data) = client.get_data::<XWaylandClientData>() {
                 data.compositor_state.set_client_scale(scale);
             }

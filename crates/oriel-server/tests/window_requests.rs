@@ -6,7 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent};
+use oriel_proto::config::PresenceMode;
+use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent, Options};
 use oriel_server::gpu::GpuMode;
 use tokio::sync::mpsc::UnboundedReceiver;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -108,8 +109,13 @@ fn names_and_close_requests_need_no_frame() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
-    let (compositor, mut events, _exited) =
-        start_compositor(Vec::new(), false, GpuMode::Disabled).unwrap();
+    let (compositor, mut events, _exited) = start_compositor(Options {
+        command: Vec::new(),
+        xwayland: false,
+        gpu: GpuMode::Disabled,
+        presence: PresenceMode::Client,
+    })
+    .unwrap();
 
     let stream = UnixStream::connect(dir.join(&compositor.socket_name)).unwrap();
     let conn = Connection::from_socket(stream).unwrap();

@@ -69,7 +69,7 @@ impl KeyboardTarget<AppState> for KeyboardFocusTarget {
         match self {
             Self::Wayland(s) => {
                 KeyboardTarget::enter(s, seat, data, keys, serial);
-                data.text_inputs.set_focus(Some(s));
+                data.text_fields.inputs.set_focus(Some(s));
                 data.text_field_changed();
             }
             Self::X11(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
@@ -79,7 +79,7 @@ impl KeyboardTarget<AppState> for KeyboardFocusTarget {
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial) {
         match self {
             Self::Wayland(s) => {
-                data.text_inputs.set_focus(None);
+                data.text_fields.inputs.set_focus(None);
                 data.text_field_changed();
                 KeyboardTarget::leave(s, seat, data, serial);
             }
@@ -402,7 +402,7 @@ impl DndFocus<AppState> for PointerFocusTarget {
         serial: &Serial,
     ) -> Option<PointerOfferData<S>> {
         data.note_drag_source(&source);
-        if data.x11_drag_settling.is_some() && matches!(self, Self::X11(_)) {
+        if data.drags.x11_settling.is_some() && matches!(self, Self::X11(_)) {
             // Entering an X11 window would unmap smithay's XDND proxy; see
             // `AppState::settle_x11_drag`. The drag enters it once the file list is read.
             return None;

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use calloop::channel::{self, Channel, Sender as CalloopSender};
+use oriel_proto::config::PresenceMode;
 use tokio::sync::mpsc;
 use tracing::error;
 
@@ -28,12 +29,21 @@ pub type CommandSender = CalloopSender<CompositorCommand>;
 /// The session cannot go on without it: its apps have lost their display.
 pub type CompositorExited = tokio::sync::oneshot::Receiver<()>;
 
-/// Start the headless Smithay Wayland compositor on a background OS thread
-/// and optionally launch `command` in the session.
+/// How to run the compositor.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Launched in the session once that is ready, unless empty.
+    pub command: Vec<String>,
+    /// Run XWayland for X11 apps.
+    pub xwayland: bool,
+    pub gpu: GpuMode,
+    /// Whose activity keeps the user from counting as away.
+    pub presence: PresenceMode,
+}
+
+/// Start the headless Smithay Wayland compositor on a background OS thread.
 pub fn start_compositor(
-    command: Vec<String>,
-    enable_xwayland: bool,
-    gpu_mode: GpuMode,
+    options: Options,
 ) -> Result<(
     CompositorHandle,
     mpsc::UnboundedReceiver<CompositorEvent>,
@@ -52,15 +62,9 @@ pub fn start_compositor(
         .name("oriel-comp".into())
         .spawn(move || {
             let _alive = alive_tx;
-            if let Err(err) = run_compositor_loop(
-                event_tx,
-                cmd_rx,
-                cmd_tx_loop,
-                ready_tx.clone(),
-                command,
-                enable_xwayland,
-                gpu_mode,
-            ) {
+            if let Err(err) =
+                run_compositor_loop(options, event_tx, cmd_rx, cmd_tx_loop, ready_tx.clone())
+            {
                 error!(error = %err, "headless compositor exited with error");
                 let _ = ready_tx.send(Err(err));
             }

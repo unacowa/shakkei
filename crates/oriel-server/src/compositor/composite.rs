@@ -1,5 +1,6 @@
 //! Puts the surfaces of a window together into the picture clients are sent.
 
+use crate::downscale::BoxDownscaler;
 use std::sync::Arc;
 
 use oriel_proto::{FrameRect, WindowId};
@@ -24,6 +25,25 @@ use super::surface_tree::{
 };
 use super::xdg::toplevel_names;
 use super::AppState;
+
+/// Frames made smaller for a client whose screen shows them so.
+pub(super) struct Downscale {
+    /// See `CompositorCommand::SetServerDownscale`.
+    pub(super) enabled: bool,
+    scaler: BoxDownscaler,
+    /// Recent downscaled frames, reused once nothing else holds them.
+    pool: Vec<Arc<Vec<u8>>>,
+}
+
+impl Default for Downscale {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scaler: BoxDownscaler::default(),
+            pool: Vec::new(),
+        }
+    }
+}
 
 /// Everything a composite of a surface tree depends on, cheap to compute without touching pixels.
 /// Clients such as Firefox commit at vsync rate without attaching new buffers (to drive frame
@@ -97,9 +117,9 @@ impl AppState {
                     (ox + loc.x, oy + loc.y)
                 };
                 let id = surf.id();
-                if let Some((sw, sh, _)) = self.surface_buffers.get(&id) {
+                if let Some((sw, sh, _)) = self.buffers.frames.get(&id) {
                     let (log_w, log_h) = surface_logical_size_from_states(states, *sw, *sh);
-                    let gen = self.surface_buffer_gens.get(&id).copied().unwrap_or(0);
+                    let gen = self.buffers.gens.get(&id).copied().unwrap_or(0);
                     out.push(SurfaceSignature {
                         id,
                         gen,
@@ -128,7 +148,7 @@ impl AppState {
         let any_in_vram = layers
             .iter()
             .any(|(pixels, ..)| matches!(pixels, FramePixels::Gpu(_)));
-        if let Some(gpu) = self.gpu.as_mut().filter(|_| any_in_vram) {
+        if let Some(gpu) = self.gpu.importer.as_mut().filter(|_| any_in_vram) {
             if let Some(handle) = gpu.composite(width, height, layers) {
                 self.ensure_gpu_trim_timer();
                 return FramePixels::Gpu(handle);
@@ -180,7 +200,7 @@ impl AppState {
         prev: Option<&FramePixels>,
         damage: &FrameDamage,
     ) -> FramePixels {
-        if let (FramePixels::Gpu(handle), Some(gpu)) = (frame, self.gpu.as_mut()) {
+        if let (FramePixels::Gpu(handle), Some(gpu)) = (frame, self.gpu.importer.as_mut()) {
             if let Some(scaled) = gpu.downscale(handle, out.0, out.1) {
                 return FramePixels::Gpu(scaled);
             }
@@ -199,33 +219,38 @@ impl AppState {
 
         // Reuse a pooled buffer nothing else holds any more.
         let free = self
-            .downscale_pool
+            .downscale
+            .pool
             .iter()
             .position(|b| Arc::strong_count(b) == 1 && b.len() == len);
         let mut buf = free
-            .and_then(|i| Arc::try_unwrap(self.downscale_pool.swap_remove(i)).ok())
+            .and_then(|i| Arc::try_unwrap(self.downscale.pool.swap_remove(i)).ok())
             .unwrap_or_else(|| vec![0u8; len]);
 
         match (prev, damage) {
             (Some(FramePixels::Cpu(prev)), FrameDamage::Rects(rects)) if prev.len() == len => {
                 buf.copy_from_slice(prev);
-                self.downscaler
+                self.downscale
+                    .scaler
                     .downscale_rects(&src, src_size, &mut buf, out, rects);
             }
-            _ => self.downscaler.downscale(&src, src_size, &mut buf, out),
+            _ => self
+                .downscale
+                .scaler
+                .downscale(&src, src_size, &mut buf, out),
         }
 
         let buf = Arc::new(buf);
-        self.downscale_pool.push(Arc::clone(&buf));
-        if self.downscale_pool.len() > DOWNSCALE_POOL_SIZE {
-            self.downscale_pool.remove(0);
+        self.downscale.pool.push(Arc::clone(&buf));
+        if self.downscale.pool.len() > DOWNSCALE_POOL_SIZE {
+            self.downscale.pool.remove(0);
         }
         FramePixels::Cpu(buf)
     }
 
     pub(super) fn recomposite_window(&mut self, window_id: WindowId, root_surface: &WlSurface) {
         let root_id = root_surface.id();
-        let Some((surf_w, surf_h, _)) = self.surface_buffers.get(&root_id) else {
+        let Some((surf_w, surf_h, _)) = self.buffers.frames.get(&root_id) else {
             return;
         };
         let surf_w = *surf_w;
@@ -264,7 +289,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, _)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, _)) = self.buffers.frames.get(&surf.id()) {
                     let dst_x = (nx as f64 * root_sx).round() as i32;
                     let dst_y = (ny as f64 * root_sy).round() as i32;
                     if surf != root_surface {
@@ -292,7 +317,7 @@ impl AppState {
                 .windows
                 .get(&window_id)
                 .map(|w| w.scale_factor)
-                .unwrap_or(self.display_scale);
+                .unwrap_or(self.screen.display_scale);
             (scale, scale)
         } else {
             (root_sx, root_sy)
@@ -309,12 +334,12 @@ impl AppState {
         // An app rendering above its window's display scale (an integer-scale app on a
         // fractional-scale display) is downscaled to that scale here: the client would scale
         // it down anyway, after it crossed the network.
-        let downscale_to = if self.downscale_hidpi && !mixed_scale {
+        let downscale_to = if self.downscale.enabled && !mixed_scale {
             let display_scale = self
                 .windows
                 .get(&window_id)
                 .map(|w| w.scale_factor)
-                .unwrap_or(self.display_scale);
+                .unwrap_or(self.screen.display_scale);
             downscale_target(
                 (root_log_w, root_log_h),
                 (surf_w, surf_h),
@@ -361,7 +386,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, spixels)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, spixels)) = self.buffers.frames.get(&surf.id()) {
                     let (sub_log_w, sub_log_h) = surface_logical_size_from_states(states, *sw, *sh);
                     let dst_x = (nx as f64 * comp_sx).round() as i32;
                     let dst_y = (ny as f64 * comp_sy).round() as i32;
@@ -409,7 +434,7 @@ impl AppState {
         if damage.is_empty() && announced && metadata_unchanged {
             if !has_subsurfaces && downscale_to.is_none() {
                 // Drop the old buffer for the identical new one, so it can be reused.
-                let pixels = self.surface_buffers[&root_id].2.clone();
+                let pixels = self.buffers.frames[&root_id].2.clone();
                 self.ledger.replace_pixels(window_id, pixels);
             }
             return;
@@ -417,7 +442,7 @@ impl AppState {
 
         let composite: FramePixels = if !has_subsurfaces {
             // Zero-copy fast path for single-surface windows (both VRAM Dmabuf and SHM).
-            self.surface_buffers[&root_id].2.clone()
+            self.buffers.frames[&root_id].2.clone()
         } else {
             let layers: Vec<CompositeLayer> = layers.into_iter().map(|(_, layer)| layer).collect();
             let started = std::time::Instant::now();
@@ -508,7 +533,7 @@ impl AppState {
         };
         let root_surface = popup.surface.wl_surface().clone();
         let root_id = root_surface.id();
-        let Some((surf_w, surf_h, _)) = self.surface_buffers.get(&root_id) else {
+        let Some((surf_w, surf_h, _)) = self.buffers.frames.get(&root_id) else {
             return;
         };
         let surf_w = *surf_w;
@@ -539,7 +564,7 @@ impl AppState {
         let opaque = self.tree_opaque_rect(&root_surface, root_log_w, root_log_h);
         let (pop_phys_w, pop_phys_h) = (surf_w, surf_h);
         // Downscaled like its toplevel (see `recomposite_window`).
-        let downscale_to = if self.downscale_hidpi {
+        let downscale_to = if self.downscale.enabled {
             downscale_target(
                 (root_log_w, root_log_h),
                 (surf_w, surf_h),
@@ -589,7 +614,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, spixels)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, spixels)) = self.buffers.frames.get(&surf.id()) {
                     let sbgra = spixels.to_cpu_bgra();
                     let (sub_log_w, sub_log_h) = surface_logical_size_from_states(states, *sw, *sh);
                     let dst_x = (nx as f64 * root_sx).round() as i32;
@@ -621,7 +646,8 @@ impl AppState {
 
         if let Some(out) = downscale_to {
             let mut scaled = vec![0u8; (out.0 * out.1 * 4) as usize];
-            self.downscaler
+            self.downscale
+                .scaler
                 .downscale(&bgra, (pop_phys_w, pop_phys_h), &mut scaled, out);
             bgra = scaled;
         }

@@ -33,33 +33,27 @@ pub use activation::WindowInfo;
 pub use commands::CompositorCommand;
 pub(crate) use events::Replay;
 pub use events::{CompositorEvent, SelectionFetcher};
-pub use handle::{start_compositor, CommandSender, CompositorExited, CompositorHandle};
+pub use handle::{start_compositor, CommandSender, CompositorExited, CompositorHandle, Options};
 pub(crate) use selection::{write_fd_idle, SELECTION_IO_TIMEOUT};
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::Instant;
 
-use calloop::channel::Sender as CalloopSender;
+use anyhow::{Context, Result};
 use calloop::LoopHandle;
-use oriel_proto::text_input::TextField;
 use oriel_proto::WindowId;
 use smithay::delegate_dispatch2;
 use smithay::desktop::{PopupManager, Space, Window};
-use smithay::input::tablet::{Tablet, TabletDescriptor};
+use smithay::input::keyboard::XkbConfig;
 use smithay::input::{Seat, SeatState};
-use smithay::output::Output;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDefaultDecorationMode;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
-use smithay::wayland::drm_syncobj::DrmSyncobjState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
-use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::presentation::PresentationState;
@@ -73,165 +67,175 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::viewporter::ViewporterState;
-use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
-use smithay::xwayland::xwm::X11Window;
-use smithay::xwayland::X11Wm;
 use tokio::sync::mpsc;
 
-use crate::downscale::BoxDownscaler;
-use crate::gpu::{FramePixels, GpuImporter};
-use crate::shm_frames::ShmFrames;
-use crate::text_input::TextInputs;
+use crate::gpu::FramePixels;
+use crate::text_input::TextInputData;
 use crate::windows::Ledger;
 
-use activation::PendingClick;
-use buffers::{ShmUpload, SurfaceDamageState};
-use drag::{HostDragState, OutgoingDrag};
-use readback::ReadbackJob;
-use selection::{ClipboardRequest, HostClipboard, SelectionOwner};
-use tablet::ServerTabletTool;
-use x11::{TrackedX11Popup, TrackedX11Window};
+use activation::Activation;
+use buffers::Buffers;
+use composite::Downscale;
+use cursor::Cursor;
+use drag::Drags;
+use idle::Presence;
+use keyboard::KEY_REPEAT_DELAY_MS;
+use launches::Launches;
+use readback::Gpu;
+use scale::Screen;
+use selection::Selections;
+use tablet::Tablets;
+use text_field::TextFields;
+use x11::X11;
 use xdg::{TrackedPopup, TrackedWindow};
 
-#[allow(dead_code)]
+/// The session as its apps see it. One thread owns it, and changes it on what apps, the client
+/// and timers bring; the parts only this or that role needs are in structs of their own.
 struct AppState {
     display_handle: DisplayHandle,
     loop_handle: LoopHandle<'static, Self>,
     socket_name: OsString,
-    cmd_tx: CalloopSender<CompositorCommand>,
+    cmd_tx: CommandSender,
+    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    start_time: Instant,
+
     compositor_state: CompositorState,
     shm_state: ShmState,
-    dmabuf_state: DmabufState,
-    /// `zwp_linux_dmabuf_v1` global, present only when a GPU is available.
-    dmabuf_global: Option<DmabufGlobal>,
-    /// Offscreen GPU renderer reading client dmabufs back into CPU frames.
-    gpu: Option<GpuImporter>,
-    /// Whether the on-demand idle GPU trim timer is currently armed.
-    gpu_trim_timer_armed: bool,
-    /// `wp_linux_drm_syncobj_v1` (explicit sync), when the GPU's kernel driver supports it.
-    syncobj_state: Option<DrmSyncobjState>,
-    /// Dmabuf readbacks for commits not yet applied, by job id.
-    readback_jobs: HashMap<u64, ReadbackJob>,
-    next_readback_job: u64,
-    /// Readback job ids per surface, in commit order.
-    surface_readbacks: HashMap<ObjectId, VecDeque<u64>>,
     xdg_shell_state: XdgShellState,
-    xdg_decoration_state: XdgDecorationState,
-    _xdg_dialog_state: XdgDialogState,
     kde_decoration_state: KdeDecorationState,
     seat_state: SeatState<Self>,
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     data_control_state: DataControlState,
-    cursor_shape_state: CursorShapeManagerState,
-    _tablet_manager_state: TabletManagerState,
-    fractional_scale_manager_state: FractionalScaleManagerState,
-    viewporter_state: ViewporterState,
-    _presentation_state: PresentationState,
-    text_inputs: TextInputs,
-    /// The text field the client was last told of, and its window.
-    sent_text_field: Option<(WindowId, TextField)>,
-    /// The pointer's cursor, the session's clipboard and its primary selection as clients
-    /// were last told, for those that connect later.
-    sent_cursor: Option<CompositorEvent>,
-    sent_clipboard: Option<CompositorEvent>,
-    sent_primary: Option<CompositorEvent>,
-    /// Counts the primary selections there have been.
-    primary_serial: u64,
-    _pointer_constraints_state: PointerConstraintsState,
-    /// Absent if apps are not to know when the user is away.
-    idle_notifier_state: Option<IdleNotifierState<Self>>,
-    idle_inhibitors: crate::idle_inhibit::IdleInhibitors,
-    output_manager_state: OutputManagerState,
     xwayland_shell_state: XWaylandShellState,
-    xdg_activation_state: XdgActivationState,
-    /// See [`PendingClick`].
-    pending_clicks: Vec<PendingClick>,
-    /// When each window was last activated (a counter), for raising an app's most recent one.
-    focus_order: HashMap<WindowId, u64>,
-    focus_counter: u64,
-    xwm: Option<X11Wm>,
-    /// The client's drag in progress over the session's apps, see `start_host_drag`.
-    host_drag: Option<Arc<HostDragState>>,
-    /// A session app's drag continued on the client's desktop: our id for its data and the
-    /// app's source, which the client reads from (see `CompositorCommand::ReadSelection`).
-    outgoing_drag: Option<OutgoingDrag>,
-    /// The source of the drag in the session that `note_drag_source` last looked at (its
-    /// address), so each drag is looked at once.
-    seen_drag_source: Option<usize>,
-    /// An X11 app's drag whose file list is being read: set once read (see
-    /// `settle_x11_drag`).
-    x11_drag_settling: Option<Arc<AtomicBool>>,
-    /// The client's last pointer move (window, surface-local position).
-    last_pointer_motion: Option<(WindowId, f64, f64)>,
-    /// The embedded XWayland, for reading X11 selections `xwm` cannot convert.
-    x11_display: Option<crate::x11_selection::X11Display>,
-    xwayland_client: Option<Client>,
-    output: Output,
-    output_size: (i32, i32),
-    output_scale: i32,
-    display_scale: f64,
-    xwayland_scale: f64,
-    /// See [`CompositorCommand::SetServerDownscale`].
-    downscale_hidpi: bool,
-    downscaler: BoxDownscaler,
-    /// Recent downscaled frames, reused once nothing else holds them.
-    downscale_pool: Vec<Arc<Vec<u8>>>,
-    seat: Seat<Self>,
-    space: Space<Window>,
-    popups: PopupManager,
-    next_window_id: WindowId,
-    focused_window_id: WindowId,
-    last_focused_x11_window_id: Option<WindowId>,
-    /// Pointer buttons a client has pressed and not yet released.
-    pressed_buttons: HashSet<u32>,
-    next_x11_pos: (i32, i32),
-    cursor_surface: Option<WlSurface>,
-    last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
-    tablets: HashMap<u32, (TabletDescriptor, Tablet)>,
-    tablet_tools: HashMap<u32, ServerTabletTool>,
-    clipboard_owner: SelectionOwner,
-    clipboard_data: Option<HostClipboard>,
-    /// Our id for the session app's current clipboard selection, as offered to the client.
-    owned_clipboard_offer: Option<u64>,
-    pending_clipboard: Option<ClipboardRequest>,
-    primary_owner: SelectionOwner,
-    primary_data: Option<HostClipboard>,
-    pending_primary_mime: Option<String>,
-    /// The command to launch once [`Self::initial_x11_settled`] and
-    /// [`Self::initial_session_ready`] (see [`AppState::maybe_launch_initial_command`]).
-    pending_initial_command: Vec<String>,
-    /// XWayland is ready, failed, or not used, so X11 apps find their `DISPLAY`.
-    initial_x11_settled: bool,
-    /// [`CompositorCommand::SessionReady`] arrived.
-    initial_session_ready: bool,
-    start_time: Instant,
-    /// Map from `WlSurface::id()` (`ObjectId`, unique across clients) -> WindowId (for toplevels & popups).
-    surface_to_window: HashMap<ObjectId, WindowId>,
-    /// Cached CPU or VRAM-resident frame per `WlSurface::id()`.
-    surface_buffers: HashMap<ObjectId, (u32, u32, FramePixels)>,
-    /// Generation of each entry in `surface_buffers`, bumped whenever a new buffer is stored.
-    surface_buffer_gens: HashMap<ObjectId, u64>,
-    next_buffer_gen: u64,
-    /// Damage reported per `WlSurface::id()` since its frame was last composited.
-    surface_damage: HashMap<ObjectId, SurfaceDamageState>,
-    /// Reusable frames of each surface that commits `wl_shm` buffers.
-    shm_frames: HashMap<ObjectId, ShmFrames>,
-    /// Surfaces with large `wl_shm` buffers, which may be taken into VRAM.
-    shm_uploads: HashMap<ObjectId, ShmUpload>,
-    /// KDE server-decoration modes set on a `WlSurface` before `xdg_surface.get_toplevel`.
-    pending_kde_decorations: HashMap<ObjectId, bool>,
+
+    /// What clients are told of each window and popup in the maps here and in `x11`.
+    ledger: Ledger<FramePixels>,
     windows: HashMap<WindowId, TrackedWindow>,
     popup_windows: HashMap<WindowId, TrackedPopup>,
-    x11_windows: HashMap<WindowId, TrackedX11Window>,
-    x11_popups: HashMap<WindowId, TrackedX11Popup>,
-    /// What clients are told of each window and popup in the four maps above.
-    ledger: Ledger<FramePixels>,
-    x11_id_by_win: HashMap<X11Window, WindowId>,
-    /// The process groups of the apps started for the client that still run.
-    launched_groups: HashSet<i32>,
-    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    /// The windows and popups by their `WlSurface::id()`, which is unique across clients.
+    surface_to_window: HashMap<ObjectId, WindowId>,
+    next_window_id: WindowId,
+    focused_window_id: WindowId,
+    popups: PopupManager,
+    space: Space<Window>,
+    /// KDE server-decoration modes set on a `WlSurface` before `xdg_surface.get_toplevel`.
+    pending_kde_decorations: HashMap<ObjectId, bool>,
+
+    seat: Seat<Self>,
+    /// Pointer buttons a client has pressed and not yet released.
+    pressed_buttons: HashSet<u32>,
+    /// The client's last pointer move (window, surface-local position).
+    last_pointer_motion: Option<(WindowId, f64, f64)>,
+    cursor: Cursor,
+
+    screen: Screen,
+    gpu: Gpu,
+    buffers: Buffers,
+    downscale: Downscale,
+    tablets: Tablets,
+    text_fields: TextFields,
+    selections: Selections,
+    drags: Drags,
+    activation: Activation,
+    presence: Presence,
+    launches: Launches,
+    x11: X11,
+}
+
+impl AppState {
+    /// The state of an empty session, with its globals on `dh`. Nothing runs yet: apps get in,
+    /// and the client is heard, once their sources are in the loop (see [`run`]).
+    fn new(
+        dh: &DisplayHandle,
+        loop_handle: LoopHandle<'static, Self>,
+        socket_name: OsString,
+        options: &Options,
+        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        cmd_tx: CommandSender,
+    ) -> Result<Self> {
+        let compositor_state = CompositorState::new::<Self>(dh);
+        let shm_state = ShmState::new::<Self>(dh, vec![]);
+        let gpu = Gpu::open(dh, &options.gpu)?;
+        let xdg_shell_state = XdgShellState::new::<Self>(dh);
+        let kde_decoration_state =
+            KdeDecorationState::new::<Self>(dh, KdeDefaultDecorationMode::Server);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(dh);
+        // For apps that share their clipboard without a focused window: clipboard managers,
+        // nested compositors, `wl-paste --watch`.
+        let data_control_state =
+            DataControlState::new::<Self, _>(dh, Some(&primary_selection_state), |_| true);
+
+        // What these keep is of no use here; the globals stay.
+        XdgDecorationState::new::<Self>(dh);
+        XdgDialogState::new::<Self>(dh);
+        CursorShapeManagerState::new::<Self>(dh);
+        TabletManagerState::new::<Self>(dh);
+        FractionalScaleManagerState::new::<Self>(dh);
+        ViewporterState::new::<Self>(dh);
+        PresentationState::new::<Self>(dh, libc::CLOCK_MONOTONIC as u32);
+        PointerConstraintsState::new::<Self>(dh);
+        OutputManagerState::new_with_xdg_output::<Self>(dh);
+        dh.create_global::<Self, ZwpTextInputManagerV3, _>(1, TextInputData);
+
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(dh, "oriel-seat");
+        // A repeat rate of 0 tells apps (and Xwayland) not to repeat keys themselves: the
+        // client repeats held keys at its local delay and rate and sends each repeat
+        // (`CompositorCommand::KeyRepeat`), so a release delayed by the network cannot make
+        // apps repeat a key that was only tapped.
+        seat.add_keyboard(XkbConfig::default(), KEY_REPEAT_DELAY_MS, 0)
+            .context("failed to add virtual keyboard to seat")?;
+        seat.add_pointer();
+
+        let screen = Screen::new(dh);
+        let mut space = Space::default();
+        space.map_output(&screen.output, (0, 0));
+
+        Ok(Self {
+            display_handle: dh.clone(),
+            loop_handle: loop_handle.clone(),
+            socket_name,
+            cmd_tx,
+            event_tx,
+            start_time: Instant::now(),
+            compositor_state,
+            shm_state,
+            xdg_shell_state,
+            kde_decoration_state,
+            seat_state,
+            data_device_state: DataDeviceState::new::<Self>(dh),
+            primary_selection_state,
+            data_control_state,
+            xwayland_shell_state: XWaylandShellState::new::<Self>(dh),
+            ledger: Ledger::default(),
+            windows: HashMap::new(),
+            popup_windows: HashMap::new(),
+            surface_to_window: HashMap::new(),
+            next_window_id: 1,
+            focused_window_id: 1,
+            popups: PopupManager::default(),
+            space,
+            pending_kde_decorations: HashMap::new(),
+            seat,
+            pressed_buttons: HashSet::new(),
+            last_pointer_motion: None,
+            cursor: Cursor::default(),
+            screen,
+            gpu,
+            buffers: Buffers::default(),
+            downscale: Downscale::default(),
+            tablets: Tablets::default(),
+            text_fields: TextFields::default(),
+            selections: Selections::default(),
+            drags: Drags::default(),
+            activation: Activation::new(dh),
+            presence: Presence::new(dh, loop_handle, options.presence),
+            launches: Launches::new(options.command.clone()),
+            x11: X11::default(),
+        })
+    }
 }
 
 delegate_dispatch2!(AppState);

@@ -1,5 +1,7 @@
 //! Takes in the buffers apps commit, and what changed in them.
 
+use crate::shm_frames::ShmFrames;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +31,22 @@ use super::readback::ReadbackJobState;
 use super::run::ClientState;
 use super::surface_tree::surface_logical_size;
 use super::AppState;
+
+/// What surfaces show, by `WlSurface::id()`.
+#[derive(Default)]
+pub(super) struct Buffers {
+    /// The frame of each surface, on the CPU or in VRAM.
+    pub(super) frames: HashMap<ObjectId, ImportedFrame>,
+    /// Generation of each entry in `frames`, bumped whenever a new buffer is stored.
+    pub(super) gens: HashMap<ObjectId, u64>,
+    next_gen: u64,
+    /// Damage reported since the surface's frame was last composited.
+    damage: HashMap<ObjectId, SurfaceDamageState>,
+    /// Reusable frames of each surface that commits `wl_shm` buffers.
+    shm_frames: HashMap<ObjectId, ShmFrames>,
+    /// Surfaces with large `wl_shm` buffers, which may be taken into VRAM.
+    shm_uploads: HashMap<ObjectId, ShmUpload>,
+}
 
 /// Damage a surface's clients reported since its frame was last composited.
 #[derive(Default)]
@@ -162,10 +180,10 @@ impl CompositorHandler for AppState {
                 }
             };
             if shm_damage.is_none() {
-                self.shm_frames.remove(&surface.id());
+                self.buffers.shm_frames.remove(&surface.id());
             }
             if !shm_uploaded {
-                if let Some(state) = self.shm_uploads.get_mut(&surface.id()) {
+                if let Some(state) = self.buffers.shm_uploads.get_mut(&surface.id()) {
                     state.texture_current = false;
                 }
             }
@@ -185,7 +203,7 @@ impl CompositorHandler for AppState {
                 // The stored frame stays behind the client's, which the next commit's
                 // damage is relative to.
                 None => {
-                    self.surface_damage.entry(surface.id()).or_default().pending =
+                    self.buffers.damage.entry(surface.id()).or_default().pending =
                         FrameDamage::Full;
                 }
             }
@@ -198,9 +216,9 @@ impl CompositorHandler for AppState {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.forget_surface_buffer(&surface.id());
         self.pending_kde_decorations.remove(&surface.id());
-        if let Some(jobs) = self.surface_readbacks.remove(&surface.id()) {
+        if let Some(jobs) = self.gpu.jobs_of_surface.remove(&surface.id()) {
             for id in jobs {
-                if let Some(mut job) = self.readback_jobs.remove(&id) {
+                if let Some(mut job) = self.gpu.jobs.remove(&id) {
                     if let Some(token) = job.source_token.take() {
                         self.loop_handle.remove(token);
                     }
@@ -244,7 +262,7 @@ impl AppState {
         exact: Option<FrameDamage>,
         view: SurfaceView,
     ) {
-        let entry = self.surface_damage.entry(surface.id()).or_default();
+        let entry = self.buffers.damage.entry(surface.id()).or_default();
         let frame_damage = if entry.view.as_ref() == Some(&view) {
             exact.unwrap_or_else(|| surface_damage_to_frame(damage, &view))
         } else {
@@ -256,7 +274,8 @@ impl AppState {
 
     /// Take the damage pending for the surface `id`.
     pub(super) fn take_surface_damage(&mut self, id: &ObjectId) -> FrameDamage {
-        self.surface_damage
+        self.buffers
+            .damage
             .get_mut(id)
             .map(|state| std::mem::replace(&mut state.pending, FrameDamage::empty()))
             .unwrap_or(FrameDamage::Full)
@@ -264,11 +283,11 @@ impl AppState {
 
     /// Drop the stored frame of the surface `id` and everything derived from it.
     pub(super) fn forget_surface_buffer(&mut self, id: &ObjectId) {
-        self.surface_buffers.remove(id);
-        self.surface_buffer_gens.remove(id);
-        self.surface_damage.remove(id);
-        self.shm_frames.remove(id);
-        self.shm_uploads.remove(id);
+        self.buffers.frames.remove(id);
+        self.buffers.gens.remove(id);
+        self.buffers.damage.remove(id);
+        self.buffers.shm_frames.remove(id);
+        self.buffers.shm_uploads.remove(id);
     }
 
     /// While much of a large `wl_shm` surface keeps changing, take its frames into VRAM, where
@@ -285,9 +304,10 @@ impl AppState {
         if u64::from(w) * u64::from(h) < SHM_UPLOAD_MIN_PIXELS {
             return None;
         }
-        let gpu = self.gpu.as_mut()?;
+        let gpu = self.gpu.importer.as_mut()?;
         let same_view = self
-            .surface_damage
+            .buffers
+            .damage
             .get(&surface.id())
             .is_some_and(|state| state.view.as_ref() == Some(view));
         let rects = if same_view {
@@ -300,7 +320,7 @@ impl AppState {
         });
 
         let now = std::time::Instant::now();
-        let state = self.shm_uploads.entry(surface.id()).or_default();
+        let state = self.buffers.shm_uploads.entry(surface.id()).or_default();
         let since_large = state.last_large.map(|at| now.duration_since(at));
         if area >= u64::from(w) * u64::from(h) / 4 {
             state.streak = match since_large {
@@ -360,7 +380,8 @@ impl AppState {
     ) -> Option<(Arc<Vec<u8>>, FrameDamage)> {
         let started = std::time::Instant::now();
         let same_view = self
-            .surface_damage
+            .buffers
+            .damage
             .get(&surface.id())
             .is_some_and(|state| state.view.as_ref() == Some(view));
         let damage = if same_view {
@@ -368,7 +389,7 @@ impl AppState {
         } else {
             FrameDamage::Full
         };
-        let frames = self.shm_frames.entry(surface.id()).or_default();
+        let frames = self.buffers.shm_frames.entry(surface.id()).or_default();
         let imported = shm_source(buffer, |src| frames.import(src, &damage)).flatten();
         debug!(
             width = view.frame_size.0,
@@ -381,27 +402,17 @@ impl AppState {
 
     fn store_surface_buffer(&mut self, surface: &WlSurface, (w, h, pixels): ImportedFrame) {
         if w > 0 && h > 0 {
-            self.next_buffer_gen += 1;
-            self.surface_buffer_gens
-                .insert(surface.id(), self.next_buffer_gen);
-            self.surface_buffers.insert(surface.id(), (w, h, pixels));
+            self.buffers.next_gen += 1;
+            self.buffers
+                .gens
+                .insert(surface.id(), self.buffers.next_gen);
+            self.buffers.frames.insert(surface.id(), (w, h, pixels));
         }
     }
 
     /// Re-emit the cursor or recomposite the window owning `surface` after its contents changed.
     fn surface_contents_updated(&mut self, surface: &WlSurface) {
-        if self.cursor_surface.as_ref().is_some_and(|cs| cs == surface) {
-            self.emit_cursor_surface_bitmap(surface);
-        }
-        let matching_tools: Vec<u32> = self
-            .tablet_tools
-            .iter()
-            .filter(|(_, t)| t.cursor_surface.as_ref().is_some_and(|cs| cs == surface))
-            .map(|(&id, _)| id)
-            .collect();
-        for tool_id in matching_tools {
-            self.emit_tablet_cursor_surface_bitmap(tool_id, surface);
-        }
+        self.cursor_surface_updated(surface);
 
         let Some(window_id) = self.window_for_surface(surface) else {
             return;
@@ -415,9 +426,9 @@ impl AppState {
             }
         } else if self.popup_windows.contains_key(&window_id) {
             self.recomposite_popup(window_id);
-        } else if self.x11_windows.contains_key(&window_id) {
+        } else if self.x11.windows.contains_key(&window_id) {
             self.recomposite_x11_window(window_id, surface);
-        } else if self.x11_popups.contains_key(&window_id) {
+        } else if self.x11.popups.contains_key(&window_id) {
             self.recomposite_x11_popup(window_id, surface);
         }
     }

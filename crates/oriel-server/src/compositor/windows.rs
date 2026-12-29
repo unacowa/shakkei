@@ -41,8 +41,8 @@ impl AppState {
                 let surf_id = popup.surface.wl_surface().id();
                 self.surface_to_window.remove(&surf_id);
                 self.forget_surface_buffer(&surf_id);
-            } else if let Some(xpop) = self.x11_popups.remove(&popup_id) {
-                self.x11_id_by_win.retain(|_, id| *id != popup_id);
+            } else if let Some(xpop) = self.x11.popups.remove(&popup_id) {
+                self.x11.id_by_win.retain(|_, id| *id != popup_id);
                 if let Some(wl) = xpop.surface.wl_surface() {
                     self.surface_to_window.remove(&wl.id());
                     self.forget_surface_buffer(&wl.id());
@@ -142,7 +142,7 @@ impl AppState {
                 });
                 toplevel.send_pending_configure();
             }
-        } else if let Some(xwin) = self.x11_windows.get_mut(&window_id) {
+        } else if let Some(xwin) = self.x11.windows.get_mut(&window_id) {
             let w = width.max(1) as i32;
             let h = height.max(1) as i32;
             let mut geo = xwin.geo;
@@ -159,7 +159,7 @@ impl AppState {
             }
             let _ = surf.configure(geo);
             if activated && !has_child_popup {
-                if let Some(xwm) = self.xwm.as_mut() {
+                if let Some(xwm) = self.x11.wm.as_mut() {
                     let _ = xwm.raise_window(&surf);
                 }
                 if let Some(keyboard) = self.seat.get_keyboard() {
@@ -185,15 +185,16 @@ impl AppState {
                 Self::apply_surface_tree_scale(&pop_surf, scale);
             }
             if self.focused_window_id == window_id {
-                if let Some(cs) = self.cursor_surface.clone() {
+                if let Some(cs) = self.cursor.surface.clone() {
                     Self::apply_surface_tree_scale(&cs, scale);
                 }
             }
             let tool_cursor_surfs: Vec<WlSurface> = self
-                .tablet_tools
+                .tablets
+                .tools
                 .values()
                 .filter(|t| t.current_window_id == Some(window_id))
-                .filter_map(|t| t.cursor_surface.clone())
+                .filter_map(|t| t.cursor.surface.clone())
                 .collect();
             for cs in tool_cursor_surfs {
                 Self::apply_surface_tree_scale(&cs, scale);
@@ -219,12 +220,12 @@ impl AppState {
             });
             DialogOf { parent_id, modal }
         } else {
-            let xwin = self.x11_windows.get(&window_id)?;
+            let xwin = self.x11.windows.get(&window_id)?;
             let parent_id = xwin
                 .surface
                 .is_transient_for()
-                .and_then(|w| self.x11_id_by_win.get(&w).copied())
-                .filter(|pid| self.x11_windows.contains_key(pid));
+                .and_then(|w| self.x11.id_by_win.get(&w).copied())
+                .filter(|pid| self.x11.windows.contains_key(pid));
             // Smithay never records `_NET_WM_STATE_MODAL` (its `is_popup` is always
             // false), so modality is what the window asked for when it was mapped.
             DialogOf {
@@ -247,7 +248,7 @@ impl AppState {
         let ids: Vec<WindowId> = self
             .windows
             .keys()
-            .chain(self.x11_windows.keys())
+            .chain(self.x11.windows.keys())
             .copied()
             .collect();
         for window_id in ids {

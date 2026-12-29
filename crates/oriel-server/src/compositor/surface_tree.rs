@@ -33,7 +33,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, _)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, _)) = self.buffers.frames.get(&surf.id()) {
                     let (sub_w, sub_h) = surface_logical_size_from_states(states, *sw, *sh);
                     let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                     let o = opaque_region_rect(
@@ -78,7 +78,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, _)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, _)) = self.buffers.frames.get(&surf.id()) {
                     let (sub_w, sub_h) = surface_logical_size_from_states(states, *sw, *sh);
                     let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                     let b =
@@ -134,7 +134,7 @@ impl AppState {
                     let loc = sub_state.current().location;
                     (ox + loc.x, oy + loc.y)
                 };
-                if let Some((sw, sh, _)) = self.surface_buffers.get(&surf.id()) {
+                if let Some((sw, sh, _)) = self.buffers.frames.get(&surf.id()) {
                     let (log_w, log_h) = surface_logical_size_from_states(states, *sw, *sh);
                     let lx = ix - nx;
                     let ly = iy - ny;

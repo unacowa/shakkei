@@ -83,7 +83,7 @@ impl XdgShellHandler for AppState {
         });
         surface.send_configure();
 
-        let initial_scale = sanitize_scale(self.display_scale);
+        let initial_scale = sanitize_scale(self.screen.display_scale);
         let wl_surface = surface.wl_surface().clone();
         Self::apply_surface_tree_scale(&wl_surface, initial_scale);
         let window = Window::new_wayland_window(surface);
@@ -250,7 +250,7 @@ impl XdgShellHandler for AppState {
             .windows
             .get(&parent_id)
             .map(|w| w.scale_factor)
-            .unwrap_or(self.display_scale);
+            .unwrap_or(self.screen.display_scale);
         Self::apply_surface_tree_scale(surface.wl_surface(), parent_scale);
 
         let geo = positioner.get_geometry();

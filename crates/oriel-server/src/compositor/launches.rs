@@ -7,37 +7,86 @@ use std::process::Command;
 
 use anyhow::Result;
 use calloop::channel::Sender as CalloopSender;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::commands::CompositorCommand;
 use super::AppState;
+
+/// The apps started for the client, and the one the session starts with.
+pub(super) struct Launches {
+    /// The process groups of the apps started for the client that still run.
+    pub(super) groups: HashSet<i32>,
+    /// The command to launch once `x11_settled` and `session_ready` (see
+    /// [`AppState::maybe_launch_initial_command`]).
+    pub(super) initial_command: Vec<String>,
+    /// XWayland is ready, failed, or not used, so X11 apps find their `DISPLAY`.
+    pub(super) x11_settled: bool,
+    /// [`CompositorCommand::SessionReady`] arrived.
+    pub(super) session_ready: bool,
+}
+
+impl Launches {
+    pub(super) fn new(initial_command: Vec<String>) -> Self {
+        Self {
+            groups: HashSet::new(),
+            initial_command,
+            x11_settled: true,
+            session_ready: false,
+        }
+    }
+
+    /// Hold the initial command until XWayland is ready.
+    pub(super) fn wait_for_x11(&mut self) {
+        self.x11_settled = false;
+    }
+}
 
 impl AppState {
     /// Start `exec` in the session, in a process group of its own.
     pub(super) fn launch_app(&mut self, exec: &str) {
         match spawn_gui_shell(&self.socket_name, exec, self.cmd_tx.clone()) {
             Ok(pgid) => {
-                self.launched_groups.insert(pgid);
+                self.launches.groups.insert(pgid);
             }
             Err(err) => error!(error = %err, exec, "failed to launch remote application"),
         }
     }
 
+    /// XWayland is ready, or will not be.
+    pub(super) fn x11_settled(&mut self) {
+        self.launches.x11_settled = true;
+        self.maybe_launch_initial_command();
+    }
+
+    /// Launch the initial command also if XWayland or the session never reported ready.
+    pub(super) fn launch_initial_command_anyway(&mut self) {
+        if self.launches.initial_command.is_empty() {
+            return;
+        }
+        warn!(
+            xwayland_ready = self.launches.x11_settled,
+            session_ready = self.launches.session_ready,
+            "timed out waiting for XWayland/session startup; launching initial command anyway"
+        );
+        let cmd = std::mem::take(&mut self.launches.initial_command);
+        spawn_gui_command(&self.socket_name, &cmd);
+    }
+
     /// Launch the initial command once XWayland has settled and the session is ready.
     pub(super) fn maybe_launch_initial_command(&mut self) {
-        if self.initial_x11_settled
-            && self.initial_session_ready
-            && !self.pending_initial_command.is_empty()
+        if self.launches.x11_settled
+            && self.launches.session_ready
+            && !self.launches.initial_command.is_empty()
         {
-            let cmd = std::mem::take(&mut self.pending_initial_command);
+            let cmd = std::mem::take(&mut self.launches.initial_command);
             spawn_gui_command(&self.socket_name, &cmd);
         }
     }
 }
 
-pub(super) fn spawn_gui_command(socket_name: &OsString, command: &[String]) {
+fn spawn_gui_command(socket_name: &OsString, command: &[String]) {
     if let Err(err) = crate::audio::ensure_virtual_audio_devices() {
-        tracing::warn!(error = %err, "no virtual audio devices; apps cannot be heard");
+        warn!(error = %err, "no virtual audio devices; apps cannot be heard");
     }
     let mut proc = Command::new(&command[0]);
     proc.args(&command[1..]);
@@ -54,7 +103,7 @@ fn spawn_gui_shell(
     cmd_tx: CalloopSender<CompositorCommand>,
 ) -> Result<i32> {
     if let Err(err) = crate::audio::ensure_virtual_audio_devices() {
-        tracing::warn!(error = %err, "no virtual audio devices; apps cannot be heard");
+        warn!(error = %err, "no virtual audio devices; apps cannot be heard");
     }
     let mut proc = Command::new("/bin/sh");
     proc.arg("-c").arg(exec);

@@ -347,16 +347,19 @@ impl AppState {
     pub(super) fn snapshot_events(&self) -> Vec<CompositorEvent> {
         let mut events: Vec<CompositorEvent> =
             self.ledger.snapshot().into_iter().map(Into::into).collect();
-        events.extend(self.sent_cursor.clone());
-        let tools = self.tablet_tools.values();
-        events.extend(tools.filter_map(|tool| tool.sent_cursor.clone()));
+        events.extend(self.cursor.sent.clone());
+        let tools = self.tablets.tools.values();
+        events.extend(tools.filter_map(|tool| tool.cursor.sent.clone()));
         // Also that there is none: the client may have missed that it went away.
-        let (window_id, field) = match &self.sent_text_field {
+        let (window_id, field) = match &self.text_fields.sent {
             Some((window_id, field)) => (*window_id, Some(field.clone())),
             None => (self.focused_window_id, None),
         };
         events.push(CompositorEvent::TextField { window_id, field });
-        let selections = [&self.sent_clipboard, &self.sent_primary];
+        let selections = [
+            &self.selections.sent_clipboard,
+            &self.selections.sent_primary,
+        ];
         let current = |event: &&CompositorEvent| self.is_current_selection(event);
         events.extend(selections.into_iter().flatten().filter(current).cloned());
         // Also of those that do not: the client may have missed that one stopped.
@@ -364,7 +367,7 @@ impl AppState {
         events.extend(
             toplevels.map(|(window_id, _)| CompositorEvent::IdleInhibit {
                 window_id,
-                active: self.idle_inhibitors.holds(window_id),
+                active: self.presence.inhibitors.holds(window_id),
             }),
         );
         events

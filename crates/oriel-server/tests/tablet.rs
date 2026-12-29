@@ -6,12 +6,13 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use oriel_proto::config::PresenceMode;
 use oriel_proto::{
     TabletToolFrame, TabletToolType, MAX_TABLET_EVENTS_PER_FRAME, MAX_TABLET_STR_LEN,
     TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER,
     TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
-use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent};
+use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent, Options};
 use oriel_server::gpu::GpuMode;
 use tokio::sync::mpsc;
 use wayland_client::protocol::{
@@ -490,8 +491,13 @@ impl Dispatch<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ()> for TabletTe
 #[test]
 fn tablet_native_delivery_cursor_and_pointer_fallback() {
     let rt_dir = PrivateRuntimeDir::new();
-    let (handle, mut event_rx, _exited) =
-        start_compositor(Vec::new(), false, GpuMode::Disabled).unwrap();
+    let (handle, mut event_rx, _exited) = start_compositor(Options {
+        command: Vec::new(),
+        xwayland: false,
+        gpu: GpuMode::Disabled,
+        presence: PresenceMode::Client,
+    })
+    .unwrap();
     let sock_path = rt_dir.path().join(&handle.socket_name);
 
     let drain_for = |event_rx: &mut mpsc::UnboundedReceiver<CompositorEvent>,

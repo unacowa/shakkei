@@ -32,6 +32,22 @@ use super::selection::{
 };
 use super::AppState;
 
+/// The drags that cross between the session and the client.
+#[derive(Default)]
+pub(super) struct Drags {
+    /// The client's drag in progress over the session's apps, see `start_host_drag`.
+    host: Option<Arc<HostDragState>>,
+    /// A session app's drag continued on the client's desktop: our id for its data and the
+    /// app's source, which the client reads from (see `CompositorCommand::ReadSelection`).
+    pub(super) outgoing: Option<OutgoingDrag>,
+    /// The source of the drag in the session that `note_drag_source` last looked at (its
+    /// address), so each drag is looked at once.
+    seen_source: Option<usize>,
+    /// An X11 app's drag whose file list is being read: set once read (see
+    /// `settle_x11_drag`).
+    pub(super) x11_settling: Option<Arc<AtomicBool>>,
+}
+
 impl AppState {
     /// Drag the client's files over the session's apps: a compositor-side drag that the
     /// client moves and drops (`DragMotion`, `DragDrop`).
@@ -54,7 +70,7 @@ impl AppState {
             return;
         }
         let (focus, location) = self.pointer_target(window_id, x, y);
-        self.host_drag = Some(source.state.clone());
+        self.drags.host = Some(source.state.clone());
         let grab = DnDGrab::new_pointer(
             &self.display_handle,
             PointerGrabStartData {
@@ -91,14 +107,15 @@ impl AppState {
     /// position, and the client's pointer moves are held back, so the app sends no new one.
     fn settle_x11_drag(&mut self) -> Arc<AtomicBool> {
         let settled = Arc::new(AtomicBool::new(false));
-        self.x11_drag_settling = Some(Arc::clone(&settled));
+        self.drags.x11_settling = Some(Arc::clone(&settled));
         let flag = Arc::clone(&settled);
         let deadline = Instant::now() + X11_DRAG_SETTLE_MAX;
         let inserted = self.loop_handle.insert_source(
             Timer::from_duration(X11_DRAG_SETTLE_POLL),
             move |_, _, state| {
                 let current = state
-                    .x11_drag_settling
+                    .drags
+                    .x11_settling
                     .as_ref()
                     .is_some_and(|f| Arc::ptr_eq(f, &flag));
                 if !current {
@@ -107,14 +124,14 @@ impl AppState {
                 if !flag.load(Ordering::Acquire) && Instant::now() < deadline {
                     return TimeoutAction::ToDuration(X11_DRAG_SETTLE_POLL);
                 }
-                state.x11_drag_settling = None;
+                state.drags.x11_settling = None;
                 state.resume_x11_drag();
                 TimeoutAction::Drop
             },
         );
         if let Err(err) = inserted {
             warn!(error = %err, "cannot hold an X11 drag while reading its files");
-            self.x11_drag_settling = None;
+            self.drags.x11_settling = None;
         }
         settled
     }
@@ -126,7 +143,8 @@ impl AppState {
             return;
         };
         if self
-            .outgoing_drag
+            .drags
+            .outgoing
             .as_ref()
             .is_some_and(|d| d.outside || d.ending)
         {
@@ -147,7 +165,7 @@ impl AppState {
     /// the app's surfaces maps smithay's XDND proxy over everything; once XWayland has
     /// mapped it, a small move makes the app pick the proxy, which refuses drops.
     pub(super) fn outgoing_drag_left(&mut self, serial: Serial, time_ms: u32) {
-        let Some(drag) = self.outgoing_drag.as_mut() else {
+        let Some(drag) = self.drags.outgoing.as_mut() else {
             return;
         };
         drag.outside = true;
@@ -158,7 +176,7 @@ impl AppState {
             return;
         }
         self.after_xdnd_retarget(offer_id, |state, serial, time_ms| {
-            if state.outgoing_drag.as_ref().is_some_and(|d| d.outside) {
+            if state.drags.outgoing.as_ref().is_some_and(|d| d.outside) {
                 state.pointer_to_nowhere_moved(serial, time_ms, (1.0, 0.0));
             }
         });
@@ -172,7 +190,7 @@ impl AppState {
     /// connection, which XWayland can handle before the move, and an app that never saw
     /// the proxy as its target drops on its own window.
     pub(super) fn end_outgoing_drag(&mut self, serial: Serial, time_ms: u32) {
-        let Some(drag) = self.outgoing_drag.as_mut().filter(|d| !d.ending) else {
+        let Some(drag) = self.drags.outgoing.as_mut().filter(|d| !d.ending) else {
             return;
         };
         drag.ending = true;
@@ -205,7 +223,7 @@ impl AppState {
     /// Whether the client's pointer input must not reach the session's apps: a drag that
     /// ended outside the remote windows has yet to end in the session.
     pub(super) fn outgoing_drag_ending(&self) -> bool {
-        self.outgoing_drag.as_ref().is_some_and(|d| d.ending)
+        self.drags.outgoing.as_ref().is_some_and(|d| d.ending)
     }
 
     /// Run `step` after [`XDND_RETARGET_DELAY`], if the outgoing drag `offer_id` is still
@@ -221,7 +239,8 @@ impl AppState {
             Timer::from_duration(XDND_RETARGET_DELAY),
             move |_, _, state| {
                 let current = state
-                    .outgoing_drag
+                    .drags
+                    .outgoing
                     .as_ref()
                     .is_some_and(|d| d.offer_id == offer_id);
                 if let Some(step) = timed_step.take().filter(|_| current) {
@@ -244,7 +263,8 @@ impl AppState {
     /// Whether the client's drag over the session's apps is in progress (not yet dropped
     /// or cancelled).
     pub(super) fn host_drag_active(&self) -> bool {
-        self.host_drag
+        self.drags
+            .host
             .as_ref()
             .is_some_and(|d| d.active.load(Ordering::Acquire))
     }
@@ -252,7 +272,7 @@ impl AppState {
     /// End an active host drag without dropping (it left the window).
     pub(super) fn cancel_host_drag(&mut self, serial: Serial, time_ms: u32) {
         if !self.host_drag_active() {
-            self.host_drag = None;
+            self.drags.host = None;
             return;
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -270,7 +290,7 @@ impl AppState {
             pointer.unset_grab(self, serial, InputTime::from_millis(time_ms));
             pointer.frame(self);
         }
-        self.host_drag = None;
+        self.drags.host = None;
     }
 
     /// A drag in the session met its first target (`DndFocus::enter`): if a session app
@@ -283,11 +303,11 @@ impl AppState {
             return;
         }
         let addr = Arc::as_ptr(source) as *const () as usize;
-        if self.seen_drag_source == Some(addr) {
+        if self.drags.seen_source == Some(addr) {
             return;
         }
-        self.seen_drag_source = Some(addr);
-        self.outgoing_drag = None;
+        self.drags.seen_source = Some(addr);
+        self.drags.outgoing = None;
         let mime_types = source
             .metadata()
             .map(|meta| meta.mime_types)
@@ -299,7 +319,8 @@ impl AppState {
             .iter()
             .any(|m| m == oriel_proto::xfer::URI_LIST_MIME);
         let x11 = self
-            .xwm
+            .x11
+            .wm
             .as_ref()
             .is_some_and(|xwm| source.is_client_local(&xwm.id()));
         let source: Arc<dyn Source> = source.clone();
@@ -329,7 +350,7 @@ impl AppState {
             (DragData::Source(source), uri_list)
         };
         let offer_id = oriel_proto::xfer::random_u64();
-        self.outgoing_drag = Some(OutgoingDrag {
+        self.drags.outgoing = Some(OutgoingDrag {
             offer_id,
             data,
             outside: false,
@@ -620,11 +641,11 @@ impl DndGrabHandler for AppState {
 impl AppState {
     /// A drag grab in the session ended (dropped or cancelled).
     fn end_session_drag(&mut self) {
-        self.outgoing_drag = None;
-        self.seen_drag_source = None;
-        self.x11_drag_settling = None;
+        self.drags.outgoing = None;
+        self.drags.seen_source = None;
+        self.drags.x11_settling = None;
         if !self.host_drag_active() {
-            self.host_drag = None;
+            self.drags.host = None;
         }
     }
 }

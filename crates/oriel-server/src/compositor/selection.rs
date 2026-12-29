@@ -25,9 +25,29 @@ use super::commands::CompositorCommand;
 use super::events::{CompositorEvent, SelectionFetcher};
 use super::AppState;
 
+/// The session's clipboard and primary selection.
+#[derive(Default)]
+pub(super) struct Selections {
+    pub(super) clipboard_owner: SelectionOwner,
+    pub(super) clipboard_data: Option<HostClipboard>,
+    /// Our id for the session app's current clipboard selection, as offered to the client.
+    pub(super) owned_offer: Option<u64>,
+    pending_clipboard: Option<ClipboardRequest>,
+    /// The clipboard and the primary selection as clients were last told, for those that
+    /// connect later.
+    pub(super) sent_clipboard: Option<CompositorEvent>,
+    pub(super) sent_primary: Option<CompositorEvent>,
+    pub(super) primary_owner: SelectionOwner,
+    pub(super) primary_data: Option<HostClipboard>,
+    /// Counts the primary selections there have been.
+    pub(super) primary_serial: u64,
+    pending_primary_mime: Option<String>,
+}
+
 /// Tracks which source currently owns a selection (Wayland client, X11 client, or remote host).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SelectionOwner {
+    #[default]
     None,
     RemoteHost,
     WaylandClient,
@@ -40,9 +60,11 @@ impl AppState {
     pub(super) fn is_current_selection(&self, event: &CompositorEvent) -> bool {
         match event {
             CompositorEvent::ClipboardOffer { offer_id, .. } => {
-                self.owned_clipboard_offer == Some(*offer_id)
+                self.selections.owned_offer == Some(*offer_id)
             }
-            CompositorEvent::PrimarySelectionText { serial, .. } => *serial == self.primary_serial,
+            CompositorEvent::PrimarySelectionText { serial, .. } => {
+                *serial == self.selections.primary_serial
+            }
             _ => false,
         }
     }
@@ -60,11 +82,11 @@ impl AppState {
     /// Make the client's clipboard contents the session's clipboard selection.
     pub(super) fn set_host_clipboard(&mut self, data: HostClipboard) {
         let mimes = data.clip.mime_types();
-        self.clipboard_owner = SelectionOwner::RemoteHost;
-        self.clipboard_data = Some(data);
-        self.owned_clipboard_offer = None;
+        self.selections.clipboard_owner = SelectionOwner::RemoteHost;
+        self.selections.clipboard_data = Some(data);
+        self.selections.owned_offer = None;
         set_data_device_selection(&self.display_handle, &self.seat, mimes.clone(), ());
-        if let Some(xwm) = self.xwm.as_mut() {
+        if let Some(xwm) = self.x11.wm.as_mut() {
             let _ = xwm.new_selection(SelectionTarget::Clipboard, Some(mimes));
         }
     }
@@ -73,8 +95,8 @@ impl AppState {
     /// held data right away, anything else fetched from the client.
     pub(super) fn serve_host_selection(&self, ty: SelectionTarget, mime: &str, fd: OwnedFd) {
         let data = match ty {
-            SelectionTarget::Clipboard => &self.clipboard_data,
-            SelectionTarget::Primary => &self.primary_data,
+            SelectionTarget::Clipboard => &self.selections.clipboard_data,
+            SelectionTarget::Primary => &self.selections.primary_data,
         };
         let Some(data) = data else {
             return;
@@ -91,7 +113,7 @@ impl AppState {
 
     /// Have the session app owning the clipboard write type `mime` to `fd`.
     pub(super) fn request_owned_clipboard(&mut self, mime: String, fd: OwnedFd) {
-        match self.clipboard_owner {
+        match self.selections.clipboard_owner {
             SelectionOwner::WaylandClient => {
                 let _ = request_data_device_client_selection(&self.seat, mime, fd);
                 let _ = self.display_handle.flush_clients();
@@ -104,7 +126,7 @@ impl AppState {
     /// Have the X11 clipboard owner write type `mime` to `fd`, over our own X connection
     /// (see `x11_selection` for why not `X11Wm::send_selection`).
     fn request_x11_clipboard(&self, mime: String, fd: OwnedFd) {
-        let Some(display) = self.x11_display.clone() else {
+        let Some(display) = self.x11.display.clone() else {
             return;
         };
         std::thread::spawn(move || display.read_clipboard_to(&mime, &fd, usize::MAX));
@@ -297,17 +319,17 @@ impl SelectionHandler for AppState {
     ) {
         let is_clipboard = ty == SelectionTarget::Clipboard;
         if is_clipboard {
-            self.clipboard_data = None;
-            self.owned_clipboard_offer = None;
-            self.clipboard_owner = if source.is_some() {
+            self.selections.clipboard_data = None;
+            self.selections.owned_offer = None;
+            self.selections.clipboard_owner = if source.is_some() {
                 SelectionOwner::WaylandClient
             } else {
                 SelectionOwner::None
             };
         } else {
-            self.primary_data = None;
-            self.primary_serial += 1;
-            self.primary_owner = if source.is_some() {
+            self.selections.primary_data = None;
+            self.selections.primary_serial += 1;
+            self.selections.primary_owner = if source.is_some() {
                 SelectionOwner::WaylandClient
             } else {
                 SelectionOwner::None
@@ -316,19 +338,23 @@ impl SelectionHandler for AppState {
 
         if let Some(src) = source {
             let mime_types = src.mime_types();
-            if let Some(xwm) = self.xwm.as_mut() {
+            if let Some(xwm) = self.x11.wm.as_mut() {
                 let _ = xwm.new_selection(ty, Some(mime_types.clone()));
             }
             // Note: Smithay invokes `SelectionHandler::new_selection` BEFORE storing the new
             // `OfferReplySource::Client(source)` into `SeatData`.
             // Defer requesting client selection until right after dispatch finishes.
             if is_clipboard {
-                self.pending_clipboard = ClipboardRequest::for_mimes(&mime_types);
-                self.owned_clipboard_offer = self.pending_clipboard.as_ref().map(|r| r.offer_id);
+                self.selections.pending_clipboard = ClipboardRequest::for_mimes(&mime_types);
+                self.selections.owned_offer = self
+                    .selections
+                    .pending_clipboard
+                    .as_ref()
+                    .map(|r| r.offer_id);
             } else if let Some(mime) = pick_preferred_text_mime(&mime_types) {
-                self.pending_primary_mime = Some(mime);
+                self.selections.pending_primary_mime = Some(mime);
             }
-        } else if let Some(xwm) = self.xwm.as_mut() {
+        } else if let Some(xwm) = self.x11.wm.as_mut() {
             let _ = xwm.new_selection(ty, None);
         }
     }
@@ -342,8 +368,8 @@ impl SelectionHandler for AppState {
         _user_data: &Self::SelectionUserData,
     ) {
         let owner = match ty {
-            SelectionTarget::Clipboard => self.clipboard_owner,
-            SelectionTarget::Primary => self.primary_owner,
+            SelectionTarget::Clipboard => self.selections.clipboard_owner,
+            SelectionTarget::Primary => self.selections.primary_owner,
         };
         match owner {
             SelectionOwner::RemoteHost => self.serve_host_selection(ty, &mime_type, fd),
@@ -351,7 +377,7 @@ impl SelectionHandler for AppState {
                 self.request_x11_clipboard(mime_type, fd);
             }
             SelectionOwner::X11Client => {
-                if let Some(xwm) = self.xwm.as_mut() {
+                if let Some(xwm) = self.x11.wm.as_mut() {
                     if let Err(err) = xwm.send_selection(ty, mime_type, fd) {
                         debug!(error = ?err, ?ty, "X11Wm::send_selection failed for Wayland client");
                     }
@@ -364,19 +390,19 @@ impl SelectionHandler for AppState {
 
 impl AppState {
     pub(super) fn poll_pending_selections(&mut self) {
-        if let Some(req) = self.pending_clipboard.take() {
+        if let Some(req) = self.selections.pending_clipboard.take() {
             let seat = self.seat.clone();
             req.spawn_reader(self.cmd_tx.clone(), |mime, fd| {
                 request_data_device_client_selection(&seat, mime, fd).is_ok()
             });
             let _ = self.display_handle.flush_clients();
         }
-        if let Some(mime) = self.pending_primary_mime.take() {
+        if let Some(mime) = self.selections.pending_primary_mime.take() {
             if let Ok((read_pipe, write_pipe)) = std::io::pipe() {
                 let write_fd: OwnedFd = write_pipe.into();
                 if request_primary_client_selection(&self.seat, mime, write_fd).is_ok() {
                     let _ = self.display_handle.flush_clients();
-                    let (read, serial) = (self.cmd_tx.clone(), self.primary_serial);
+                    let (read, serial) = (self.cmd_tx.clone(), self.selections.primary_serial);
                     let read_fd: OwnedFd = read_pipe.into();
                     std::thread::spawn(move || {
                         if let Some(text) = read_selection_fd_bounded(read_fd) {

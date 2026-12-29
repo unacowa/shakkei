@@ -1,5 +1,7 @@
 //! Which window comes to the front: activation tokens, and clicks on notifications.
 
+use smithay::reexports::wayland_server::DisplayHandle;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -14,6 +16,27 @@ use tracing::{debug, info, warn};
 use super::events::CompositorEvent;
 use super::launches::launch_owning_process;
 use super::AppState;
+
+/// Who may bring a window to the front, and in which order they were there.
+pub(super) struct Activation {
+    state: XdgActivationState,
+    /// See [`PendingClick`].
+    clicks: Vec<PendingClick>,
+    /// When each window was last activated (a counter), for raising an app's most recent one.
+    focus_order: HashMap<WindowId, u64>,
+    focus_counter: u64,
+}
+
+impl Activation {
+    pub(super) fn new(dh: &DisplayHandle) -> Self {
+        Self {
+            state: XdgActivationState::new::<AppState>(dh),
+            clicks: Vec::new(),
+            focus_order: HashMap::new(),
+            focus_counter: 0,
+        }
+    }
+}
 
 /// How long after a notification click its app may activate a window.
 const CLICK_ACTIVATION_WINDOW: Duration = Duration::from_secs(10);
@@ -54,20 +77,25 @@ pub struct WindowInfo {
 
 impl AppState {
     pub(super) fn note_activated(&mut self, window_id: WindowId) {
-        self.focus_counter += 1;
-        self.focus_order.insert(window_id, self.focus_counter);
-        if self.focus_order.len() > 1024 {
-            let (windows, x11) = (&self.windows, &self.x11_windows);
-            self.focus_order
+        self.activation.focus_counter += 1;
+        self.activation
+            .focus_order
+            .insert(window_id, self.activation.focus_counter);
+        if self.activation.focus_order.len() > 1024 {
+            let (windows, x11) = (&self.windows, &self.x11.windows);
+            self.activation
+                .focus_order
                 .retain(|id, _| windows.contains_key(id) || x11.contains_key(id));
         }
     }
 
     /// Forget clicks and session tokens too old to activate anything.
     fn expire_activations(&mut self) {
-        self.pending_clicks
+        self.activation
+            .clicks
             .retain(|c| c.at.elapsed() < CLICK_ACTIVATION_WINDOW);
-        self.xdg_activation_state
+        self.activation
+            .state
             .retain_tokens(|_, data| data.timestamp.elapsed() < CLICK_ACTIVATION_WINDOW);
     }
 
@@ -80,9 +108,9 @@ impl AppState {
         local_token: String,
     ) -> String {
         self.expire_activations();
-        let (token, _) = self.xdg_activation_state.create_external_token(None);
+        let (token, _) = self.activation.state.create_external_token(None);
         let token = token.clone();
-        self.pending_clicks.push(PendingClick {
+        self.activation.clicks.push(PendingClick {
             session_token: token.clone(),
             local_token,
             pid: pid.and_then(|p| i32::try_from(p).ok()),
@@ -98,7 +126,8 @@ impl AppState {
     pub(super) fn schedule_click_fallback(&mut self, session_token: String) {
         let token = XdgActivationToken::from(session_token);
         if !self
-            .pending_clicks
+            .activation
+            .clicks
             .iter()
             .any(|c| c.session_token == token && c.default_action)
         {
@@ -117,7 +146,8 @@ impl AppState {
     /// recently focused window.
     fn raise_for_unanswered_click(&mut self, token: &XdgActivationToken) {
         let Some(click) = self
-            .pending_clicks
+            .activation
+            .clicks
             .iter_mut()
             .find(|c| &c.session_token == token && !c.fallback_done)
         else {
@@ -158,7 +188,7 @@ impl AppState {
                         .map(|creds| creds.pid);
                     return Some((id, pid));
                 }
-                let w = self.x11_windows.get(&id)?;
+                let w = self.x11.windows.get(&id)?;
                 // Not every X11 app sets `_NET_WM_PID`; the X server knows its clients' processes.
                 let pid = w.surface.pid().or_else(|| w.surface.get_client_pid().ok());
                 let pid = pid.and_then(|p| i32::try_from(p).ok());
@@ -187,7 +217,12 @@ impl AppState {
     /// the launch `pid` belongs to (a Flatpak app's bus traffic comes from its D-Bus proxy).
     fn most_recent_window_of(&self, pid: i32) -> Option<WindowId> {
         let windows = self.window_pids();
-        let rank = |id: &WindowId| (self.focus_order.get(id).copied().unwrap_or(0), *id);
+        let rank = |id: &WindowId| {
+            (
+                self.activation.focus_order.get(id).copied().unwrap_or(0),
+                *id,
+            )
+        };
         let best = |ids: Vec<WindowId>| ids.into_iter().max_by_key(rank);
         let same_pid: Vec<WindowId> = windows
             .iter()
@@ -197,13 +232,13 @@ impl AppState {
         if !same_pid.is_empty() {
             return best(same_pid);
         }
-        let launch = launch_owning_process(&self.launched_groups, pid)?;
+        let launch = launch_owning_process(&self.launches.groups, pid)?;
         best(
             windows
                 .iter()
                 .filter(|(_, p)| {
                     p.is_some_and(|p| {
-                        launch_owning_process(&self.launched_groups, p) == Some(launch)
+                        launch_owning_process(&self.launches.groups, p) == Some(launch)
                     })
                 })
                 .map(|(id, _)| *id)
@@ -214,14 +249,14 @@ impl AppState {
     /// Whether processes `a` and `b` are one app: the same process, or the same launch.
     fn same_app(&self, a: i32, b: i32) -> bool {
         a == b
-            || launch_owning_process(&self.launched_groups, a)
-                .is_some_and(|l| launch_owning_process(&self.launched_groups, b) == Some(l))
+            || launch_owning_process(&self.launches.groups, a)
+                .is_some_and(|l| launch_owning_process(&self.launches.groups, b) == Some(l))
     }
 }
 
 impl XdgActivationHandler for AppState {
     fn activation_state(&mut self) -> &mut XdgActivationState {
-        &mut self.xdg_activation_state
+        &mut self.activation.state
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, _data: XdgActivationTokenData) -> bool {
@@ -237,7 +272,7 @@ impl XdgActivationHandler for AppState {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        self.xdg_activation_state.remove_token(&token);
+        self.activation.state.remove_token(&token);
         self.expire_activations();
         let Some(window_id) = self
             .windows
@@ -259,7 +294,8 @@ impl XdgActivationHandler for AppState {
         // The click this token came with, else the newest pending click from the app
         // activating its own window with a token of its own.
         let pos = self
-            .pending_clicks
+            .activation
+            .clicks
             .iter()
             .position(|c| c.session_token == token)
             .or_else(|| {
@@ -267,7 +303,8 @@ impl XdgActivationHandler for AppState {
                     return None;
                 }
                 let surface_pid = surface_pid?;
-                self.pending_clicks
+                self.activation
+                    .clicks
                     .iter()
                     .rposition(|c| c.pid.is_some_and(|p| self.same_app(p, surface_pid)))
             });
@@ -278,8 +315,8 @@ impl XdgActivationHandler for AppState {
             );
             return;
         };
-        let click = self.pending_clicks.remove(pos);
-        self.xdg_activation_state.remove_token(&click.session_token);
+        let click = self.activation.clicks.remove(pos);
+        self.activation.state.remove_token(&click.session_token);
         info!(
             window_id,
             default_action = click.default_action,

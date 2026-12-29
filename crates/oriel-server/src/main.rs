@@ -455,8 +455,12 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         }
     };
 
-    let (comp_handle, event_rx, comp_exited) =
-        compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
+    let (comp_handle, event_rx, comp_exited) = compositor::start_compositor(compositor::Options {
+        command: cli.command,
+        xwayland: !cli.no_xwayland,
+        gpu: cli.gpu.mode(),
+        presence: oriel_proto::config::get().presence,
+    })?;
     info!(
         socket = ?comp_handle.socket_name,
         session_dir = %session_guard.runtime_dir().display(),
