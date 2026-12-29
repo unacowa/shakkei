@@ -25,12 +25,13 @@ use super::link_rate::LinkRate;
 use super::quality::{VideoQualityInput, VideoQualityState};
 use super::VideoSettings;
 
-/// Maximum number of unacknowledged video frames allowed in flight per window.
-/// Allows 60 FPS encode/send/decode overlap on heavy panning or rotating frames while keeping
-/// latency bounded.
-pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 3;
+/// The most frames of a window that the client has received and not decoded yet. Allows
+/// receiving and decoding to overlap at 60 fps, and keeps what waits for the decoder short.
+const MAX_UNDECODED_FRAMES: usize = 3;
 
-const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
+/// Frames of a window that may be on their way at once, however short the round trip: encoding,
+/// sending and decoding overlap.
+const LEAST_FRAMES_UNDERWAY: usize = 3;
 
 pub(crate) fn prune_acked_pts(in_flight_pts: &mut VecDeque<u64>, acked_pts: u64) {
     while in_flight_pts.front().is_some_and(|&pts| pts <= acked_pts) {
@@ -138,8 +139,6 @@ pub(crate) struct SentFrame {
     pub(crate) used_lossy: bool,
     pub(crate) is_refresh: bool,
     pub(crate) ack_timed_out: bool,
-    /// How long writing it took, with the wait for the bandwidth cap.
-    pub(crate) send_elapsed: Duration,
     /// What `Pacer::sending` returned for it.
     pub(crate) budget: Option<f64>,
     /// What `Pacer::recently_congested` said before it was written.
@@ -163,12 +162,14 @@ pub(crate) struct Pacer {
     max_frames_per_round_trip: usize,
     link_rate: Arc<Mutex<LinkRate>>,
     in_flight_pts: VecDeque<u64>,
+    /// Refinements on their way while their bytes are limited and not their number: they
+    /// count only towards what the client has not decoded yet.
+    refinement_pts: VecDeque<u64>,
     quality: VideoQualityState,
     last_congestion: Option<Instant>,
     prev_lost_packets: u64,
     prev_congestion_events: u64,
     net_min_rtt: Duration,
-    min_rtt_sample_at: Instant,
     link: LinkHistory,
 }
 
@@ -180,7 +181,6 @@ impl Pacer {
         max_quality: u8,
         link_rate: Arc<Mutex<LinkRate>>,
         path: &PathStats,
-        now: Instant,
     ) -> Self {
         Self {
             window_id,
@@ -188,12 +188,12 @@ impl Pacer {
             max_frames_per_round_trip: settings.max_frames_in_flight,
             link_rate,
             in_flight_pts: VecDeque::new(),
+            refinement_pts: VecDeque::new(),
             quality: VideoQualityState::new(settings, max_quality),
             last_congestion: None,
             prev_lost_packets: path.lost_packets,
             prev_congestion_events: path.congestion_events,
             net_min_rtt: path.shortest_rtt(),
-            min_rtt_sample_at: now,
             link: LinkHistory::default(),
         }
     }
@@ -217,11 +217,13 @@ impl Pacer {
     /// The client decoded the frames up to `pts_ns`.
     pub(crate) fn acked(&mut self, pts_ns: u64) {
         prune_acked_pts(&mut self.in_flight_pts, pts_ns);
+        prune_acked_pts(&mut self.refinement_pts, pts_ns);
     }
 
     /// The client's answers are overdue: stop waiting for them.
     pub(crate) fn ack_overdue(&mut self) {
         self.in_flight_pts.pop_front();
+        self.refinement_pts.clear();
         self.link_rate().forget_all();
     }
 
@@ -237,11 +239,6 @@ impl Pacer {
     fn since_congestion(&self, now: Instant) -> Option<Duration> {
         self.last_congestion
             .map(|t| now.saturating_duration_since(t))
-    }
-
-    fn congestion_cooled(&self, now: Instant) -> bool {
-        self.since_congestion(now)
-            .is_none_or(|t| t >= CONGESTION_COOLDOWN)
     }
 
     /// Whether the next frame must wait for earlier ones to arrive. `live_rtt` is the latest
@@ -272,8 +269,15 @@ impl Pacer {
         // What is in the network is limited by its bytes (see `has_room`). Counting those frames
         // too would leave a link unused whose reports take longer than its shortest round trip,
         // as on mobile networks. The client must still keep up with decoding what arrived.
-        let undecoded = arrived_undecoded(&self.in_flight_pts, &self.link_rate(), self.window_id);
-        undecoded.saturating_add(more) >= MAX_IN_FLIGHT_FRAMES
+        // That goes for refinements too: they come faster than a slow client decodes them, and
+        // the next frame would wait behind them all.
+        let undecoded = {
+            let link = self.link_rate();
+            arrived_undecoded(&self.in_flight_pts, &link, self.window_id).saturating_add(
+                arrived_undecoded(&self.refinement_pts, &link, self.window_id),
+            )
+        };
+        undecoded.saturating_add(more) >= MAX_UNDECODED_FRAMES
             || underway >= self.max_frames_per_round_trip
     }
 
@@ -288,12 +292,12 @@ impl Pacer {
     fn max_in_flight_frames(&self, at: &Moment, resizing: bool, live_rtt: Duration) -> usize {
         let live_queue_delay = self.link.queue_delay(live_rtt, self.net_min_rtt);
         let recently_congested = self.recently_congested(at);
-        // Once the network's rate is known, `has_room` keeps the queue short.
+        // Once the network's rate is known, `has_room` keeps the queue short. Before that, round
+        // trips that got longer are the only sign that the frames are too large for the link:
+        // then each waits for the one before, until enough of them arrived to tell the rate.
         let rate_known = self.link_rate().bytes_per_second().is_some();
         let queueing = !rate_known && live_queue_delay > Duration::from_millis(10);
-        if resizing
-            || (recently_congested && queueing)
-            || (at.audio_active && live_queue_delay > Duration::from_millis(10))
+        if resizing || queueing || (at.audio_active && live_queue_delay > Duration::from_millis(10))
         {
             1
         } else if recently_congested {
@@ -304,53 +308,49 @@ impl Pacer {
             frames_per_round_trip(
                 self.net_min_rtt,
                 2,
-                MAX_IN_FLIGHT_FRAMES,
+                LEAST_FRAMES_UNDERWAY,
                 self.max_frames_per_round_trip,
             )
         }
     }
 
-    /// The window changes again after `idle_for` without a frame. If that was long and without
-    /// recent congestion, restore quality so a past burst never leaves the window stuck in
-    /// low-quality mode. While audio is active on a link that has already seen congestion, wait
-    /// longer and keep the proven ceiling so scrolling bursts don't repeatedly re-flood the link.
+    /// The window changes again after `idle_for` without a frame. While the link's rate is not
+    /// known, a long pause without recent congestion restores the quality, so that a past burst
+    /// never leaves the window coarse; with audio playing on a link that has seen congestion,
+    /// only a longer one. Once the rate is known, it says what the next frame can be: raising
+    /// the quality here would send one frame the link has to queue.
     pub(crate) fn rested(&mut self, at: &Moment, idle_for: Duration, max_quality: u8) {
         const IDLE_QUALITY_RESET: Duration = Duration::from_millis(1500);
         const IDLE_QUALITY_RESET_AUDIO_CONGESTED: Duration = Duration::from_secs(6);
-        let keep_ceiling = at.audio_active && self.last_congestion.is_some();
-        let idle_reset_delay = if keep_ceiling {
+        let idle_reset_delay = if at.audio_active && self.last_congestion.is_some() {
             IDLE_QUALITY_RESET_AUDIO_CONGESTED
         } else {
             IDLE_QUALITY_RESET
         };
-        if idle_for >= idle_reset_delay
+        let rate_known = self.link_rate().frame_budget().is_some();
+        if !rate_known
+            && idle_for >= idle_reset_delay
             && self
                 .since_congestion(at.now)
                 .is_none_or(|t| t >= idle_reset_delay)
         {
-            self.quality.rested(max_quality, keep_ceiling);
+            self.quality.rested(max_quality);
         }
         self.quality.apply_max_quality(max_quality);
     }
 
-    /// The window got its exact pixels. `waited`: they had to wait for room on the network.
-    pub(crate) fn refined(&mut self, now: Instant, max_quality: u8, waited: bool) {
-        self.quality
-            .refined(max_quality, !waited && self.congestion_cooled(now));
-    }
-
-    /// A frame is about to be written. Returns how large a frame the link carries in a frame's
-    /// time, once that is known.
+    /// A frame is about to be written, `paced` if in pieces with pauses between them. Returns
+    /// how large a frame the link carries in a frame's time, once that is known.
     pub(crate) fn sending(
         &mut self,
         at: &Moment,
-        congested: bool,
+        paced: bool,
         pts_ns: u64,
         bytes: usize,
     ) -> Option<f64> {
-        // The pacing for audio stretches the frame, not the link. A frame that the congestion
-        // window holds back is still sent as fast as the link takes it, as far as QUIC knows.
-        let burst = !(at.audio_active && congested);
+        // Pauses stretch the frame, not the link. A frame that the congestion window holds
+        // back is still sent as fast as the link takes it, as far as QUIC knows.
+        let burst = !paced;
         let at_ns = at.now.saturating_duration_since(self.session_start);
         let at_ns = u64::try_from(at_ns.as_nanos()).unwrap_or(u64::MAX);
         let mut link = self.link_rate();
@@ -361,17 +361,7 @@ impl Pacer {
     /// A frame was written: learn from how that went, and adapt the quality of the next ones.
     pub(crate) fn sent(&mut self, at: &Moment, path: &PathStats, frame: SentFrame) -> SentReport {
         let now = at.now;
-        let sample_rtt = if path.min_rtt.is_zero() {
-            path.rtt
-        } else {
-            path.min_rtt
-        };
-        if sample_rtt < self.net_min_rtt
-            || now.saturating_duration_since(self.min_rtt_sample_at) >= Duration::from_secs(30)
-        {
-            self.net_min_rtt = path.shortest_rtt();
-            self.min_rtt_sample_at = now;
-        }
+        self.net_min_rtt = self.net_min_rtt.min(path.shortest_rtt());
         self.link
             .record(now, path.rtt, path.sent_packets, path.lost_packets);
         let net_queue_delay = self.link.queue_delay(path.rtt, self.net_min_rtt);
@@ -386,14 +376,13 @@ impl Pacer {
             delta_lost,
             delta_ce,
         };
-        // A lost packet counts as a congestion event too, so stray losses are neither.
-        let (delta_lost, delta_ce) = if delta_lost > 0 && !self.link.loses_packets() {
-            (0, 0)
+        // Stray losses, as on Wi-Fi, are not congestion.
+        let delta_lost = if self.link.loses_packets() {
+            delta_lost
         } else {
-            (delta_lost, delta_ce)
+            0
         };
         if !frame.is_refresh {
-            let congestion_cooled = self.congestion_cooled(now);
             let fits = frame
                 .budget
                 .map(|budget| budget / frame.bytes.max(1) as f64);
@@ -401,12 +390,7 @@ impl Pacer {
                 max_quality: frame.max_quality,
                 used_lossy: frame.used_lossy,
                 ack_timed_out: frame.ack_timed_out,
-                send_elapsed: frame.send_elapsed,
-                net_queue_delay,
                 delta_lost,
-                delta_ce,
-                congestion_cooled,
-                audio_active: at.audio_active,
                 fits,
             }) {
                 self.last_congestion = Some(now);
@@ -421,7 +405,9 @@ impl Pacer {
         // are limited and not their number, which would leave a fast but distant link unused.
         let by_bytes =
             frame.is_refresh && frame.budget.is_some() && !at.audio_active && !frame.congested;
-        if !by_bytes {
+        if by_bytes {
+            self.refinement_pts.push_back(frame.pts_ns);
+        } else {
             self.in_flight_pts.push_back(frame.pts_ns);
         }
         report
@@ -460,13 +446,45 @@ mod tests {
     }
 
     #[test]
+    fn only_frames_sent_with_pauses_are_left_out_of_the_rate() {
+        const MS: u64 = 1_000_000;
+        let start = Instant::now();
+        let settings = VideoSettings::from(&oriel_proto::config::Config::DEFAULT.performance);
+        let link_rate = Arc::new(Mutex::new(LinkRate::default()));
+        let path = PathStats {
+            rtt: Duration::from_millis(20),
+            min_rtt: Duration::from_millis(20),
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+        };
+        let mut pacer = Pacer::new(1, start, &settings, 90, Arc::clone(&link_rate), &path);
+        // Audio plays. A frame too small to be spread out for it shows the link's rate.
+        let at = Moment {
+            now: start,
+            audio_active: true,
+        };
+        assert!(pacer.sending(&at, false, 1, 60_000).is_none());
+        pacer.link_rate().arrived(1, 1, 10 * MS, 18 * MS, false);
+        let rate = pacer.link_rate().bytes_per_second();
+        assert!(rate.is_some_and(|rate| (7e6..8e6).contains(&rate)));
+        // One sent in pieces every 6 ms does not.
+        assert!(pacer.sending(&at, true, 2, 60_000).is_some());
+        pacer.link_rate().arrived(1, 2, 30 * MS, 54 * MS, false);
+        assert_eq!(pacer.link_rate().bytes_per_second(), rate);
+    }
+
+    #[test]
     fn long_round_trips_allow_more_frames_on_their_way() {
         let ms = Duration::from_millis;
-        assert_eq!(frames_per_round_trip(ms(2), 2, MAX_IN_FLIGHT_FRAMES, 8), 3);
+        assert_eq!(frames_per_round_trip(ms(2), 2, LEAST_FRAMES_UNDERWAY, 8), 3);
         assert_eq!(frames_per_round_trip(ms(2), 1, 2, 8), 2);
-        assert_eq!(frames_per_round_trip(ms(45), 2, MAX_IN_FLIGHT_FRAMES, 8), 5);
         assert_eq!(
-            frames_per_round_trip(ms(120), 2, MAX_IN_FLIGHT_FRAMES, 8),
+            frames_per_round_trip(ms(45), 2, LEAST_FRAMES_UNDERWAY, 8),
+            5
+        );
+        assert_eq!(
+            frames_per_round_trip(ms(120), 2, LEAST_FRAMES_UNDERWAY, 8),
             8
         );
     }

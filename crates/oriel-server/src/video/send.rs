@@ -90,7 +90,6 @@ impl VideoSender {
             max_quality,
             link_rate,
             &path_stats(&conn.stats().path),
-            Instant::now(),
         );
         Self {
             window_id,
@@ -201,20 +200,20 @@ impl VideoSender {
             Duration::ZERO
         };
         let send_start = Instant::now();
-        let budget = self.pacer.sending(
-            &Moment {
-                now: send_start,
-                audio_active,
-            },
-            recently_congested,
-            frame.pts_ns,
-            frame.data.len(),
-        );
         // When audio is playing over a recently congested link, spread medium/large frames
         // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
         // instead of getting dropped in a single burst over weak Wi-Fi.
         let pace = (audio_active && recently_congested && frame.data.len() > 24 * 1024)
             .then_some((16 * 1024, Duration::from_millis(6)));
+        let budget = self.pacer.sending(
+            &Moment {
+                now: send_start,
+                audio_active,
+            },
+            pace.is_some(),
+            frame.pts_ns,
+            frame.data.len(),
+        );
         if let Err(err) =
             oriel_proto::write_video_frame_paced(&mut self.stream, &hdr, &frame.data, pace).await
         {
@@ -240,7 +239,6 @@ impl VideoSender {
                 used_lossy: frame.used_lossy,
                 is_refresh: out.is_refresh,
                 ack_timed_out: out.ack_timed_out,
-                send_elapsed,
                 budget,
                 congested: recently_congested,
                 max_quality: self.max_quality(),
