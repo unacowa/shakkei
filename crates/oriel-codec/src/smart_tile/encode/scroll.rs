@@ -1,8 +1,17 @@
 //! Finding by how much a part of the window has scrolled.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::smart_tile::pixels::CopyRectOp;
+
+/// The move that most lines made, with their number. Of several the shortest, as lines that repeat
+/// also match further away.
+pub(crate) fn most_voted(votes: HashMap<isize, usize>) -> Option<(isize, usize)> {
+    votes
+        .into_iter()
+        .max_by_key(|&(d, v)| (v, Reverse(d.unsigned_abs()), d))
+}
 
 fn hash_row_strip(
     bgra: &[u8],
@@ -485,7 +494,7 @@ fn detect_vertical_scroll_band(
         }
     }
 
-    let (best_dy, best_votes) = votes.into_iter().max_by_key(|&(_, v)| v)?;
+    let (best_dy, best_votes) = most_voted(votes)?;
     if best_votes < 24 {
         return None;
     }
@@ -639,7 +648,7 @@ fn detect_horizontal_scroll(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Opti
         }
     }
 
-    let (best_dx, best_votes) = votes.into_iter().max_by_key(|&(_, v)| v)?;
+    let (best_dx, best_votes) = most_voted(votes)?;
     if best_votes < 24 {
         return None;
     }
