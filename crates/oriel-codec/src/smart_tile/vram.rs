@@ -2933,6 +2933,29 @@ fn detect_exact_1d_shift(summaries: &[u32], len: usize) -> Option<isize> {
     None
 }
 
+/// How much the bytes of `a` differ from those of `b`, up to the end of the shorter one.
+fn sum_of_differences(a: &[u8], b: &[u8]) -> u32 {
+    #[inline(always)]
+    fn any(a: &[u8], b: &[u8]) -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2(a: &[u8], b: &[u8]) -> u32 {
+            any(a, b)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { with_avx2(a, b) };
+        }
+    }
+    any(a, b)
+}
+
 fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)> {
     // 1. Exact hash vote pass
     if let Some(d) = detect_exact_1d_shift(summaries, len) {
@@ -2982,7 +3005,6 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)>
         }
         jobs.push(move || {
             let (prev, cur) = (profile(2, s), profile(3, s));
-            let diff = |(a, b): (&u8, &u8)| u32::from(a.abs_diff(*b));
             *all = (-max_fuzzy..=max_fuzzy)
                 .map(|d| {
                     let from = lo.max(d.max(0) as usize);
@@ -2991,19 +3013,21 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)>
                         return 0;
                     }
                     let moved = &prev[(from as isize - d) as usize..(to as isize - d) as usize];
-                    cur[from..to].iter().zip(moved).map(diff).sum()
+                    sum_of_differences(&cur[from..to], moved)
                 })
                 .collect();
+            // Every fourth line, next to each other: of `prev` once for each line to start from.
+            let every_4th = |bytes: &[u8]| bytes.iter().step_by(4).copied().collect::<Vec<_>>();
+            let prev: [_; 4] = std::array::from_fn(|i| every_4th(&prev[i..]));
+            let cur = every_4th(&cur[lo..hi]);
             *coarse = (-usual..=usual)
                 .map(|d| {
-                    (lo..hi)
-                        .step_by(4)
-                        .filter_map(|i| {
-                            let from = usize::try_from(i as isize - d).ok()?;
-                            Some((&cur[i], prev.get(from)?))
-                        })
-                        .map(diff)
-                        .sum()
+                    let first = lo as isize - d;
+                    // Lines that came from above the picture.
+                    let skip = (-first).max(0).unsigned_abs().div_ceil(4);
+                    let from = first.wrapping_add_unsigned(skip * 4).unsigned_abs();
+                    let prev = &prev[from % 4];
+                    sum_of_differences(&cur[skip..], &prev[(from / 4).min(prev.len())..])
                 })
                 .collect();
         });
