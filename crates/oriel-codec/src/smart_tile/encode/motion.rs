@@ -95,7 +95,7 @@ pub(crate) fn tile_equals(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tile_equals_shifted(
+pub(crate) fn tile_equals_shifted(
     src_fb: &[u8],
     dst_fb: &[u8],
     fb_w: u32,

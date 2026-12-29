@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::smart_tile::color::{
     bgra_tile_to_alpha, bgra_tile_to_alpha_half, bgra_tile_to_alpha_quarter, bgra_tile_to_ycbcr420,
-    bgra_tile_to_ycbcr420_half, bgra_tile_to_ycbcr420_quarter, ycbcr420_half_to_bgra_tile,
-    ycbcr420_quarter_to_bgra_tile, ycbcr420_to_bgra_tile,
+    bgra_tile_to_ycbcr420_half, bgra_tile_to_ycbcr420_hpel, bgra_tile_to_ycbcr420_quarter,
+    ycbcr420_cfl_to_bgra_tile, ycbcr420_half_to_bgra_tile, ycbcr420_quarter_to_bgra_tile,
+    ycbcr420_to_bgra_tile,
 };
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::compression::compress_packet_adaptive;
@@ -15,7 +16,7 @@ use crate::smart_tile::decode::SmartTileDecoder;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
 use crate::smart_tile::encode::lossless::count_identical_pixels;
-use crate::smart_tile::encode::motion::tile_equals;
+use crate::smart_tile::encode::motion::{tile_equals, tile_equals_shifted};
 use crate::smart_tile::encode::screen::tile_is_opaque;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
@@ -699,6 +700,81 @@ fn simd_kernels_match_scalar_bit_for_bit() {
         d_half_simd, d_half_scal, d_half_scal.as_secs_f64() / d_half_simd.as_secs_f64().max(1e-9),
         pkt_half_bytes, lz4_half_bytes,
     );
+}
+
+/// Predicting from between two pixels, chroma predicted from luma, and comparing with a tile that
+/// moved.
+#[test]
+fn prediction_kernels_match_scalar() {
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = |len: usize| -> Vec<u8> {
+        let next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 32) as u8
+        };
+        std::iter::repeat_with(next).take(len).collect()
+    };
+    const FB_W: u32 = 140;
+    let len = (FB_W * FB_W * 4) as usize;
+    let (src, dst) = (noise(len), noise(len));
+    let new_planes = || ([0i32; 64 * 64], [0i32; 32 * 32], [0i32; 32 * 32]);
+    for (x0, y0, tw, th) in [
+        (0, 0, 64, 64),
+        (12, 7, 64, 53),
+        (65, 64, 45, 37),
+        (3, 2, 1, 1),
+    ] {
+        for (hx, hy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (x, y) = (x0 * 2 + hx, y0 * 2 + hy);
+            let (mut fast, mut plain) = (new_planes(), new_planes());
+            let (py, cb, cr) = (&mut fast.0, &mut fast.1, &mut fast.2);
+            bgra_tile_to_ycbcr420_hpel(&src, FB_W, x, y, tw, th, py, cb, cr);
+            let (py, cb, cr) = (&mut plain.0, &mut plain.1, &mut plain.2);
+            simd::bgra_tile_to_ycbcr420_hpel_scalar(&src, FB_W, x, y, tw, th, py, cb, cr);
+            assert!(fast == plain, "{tw}x{th} at half pixels {x},{y}");
+        }
+
+        let (mut py, mut cb, mut cr) = new_planes();
+        bgra_tile_to_ycbcr420(&src, FB_W, x0, y0, tw, th, &mut py, &mut cb, &mut cr);
+        let mut alpha = [0i32; 64 * 64];
+        bgra_tile_to_alpha(&src, FB_W, x0, y0, tw, th, &mut alpha);
+        for (acb, acr) in [(0, 0), (17, -23), (64, -64), (127, -128)] {
+            for alpha in [None, Some(&alpha)] {
+                let (mut fast, mut plain) = (dst.clone(), dst.clone());
+                ycbcr420_cfl_to_bgra_tile(
+                    &py, &cb, &cr, alpha, acb, acr, &mut fast, FB_W, x0, y0, tw, th,
+                );
+                simd::ycbcr420_cfl_to_bgra_tile_scalar(
+                    &py, &cb, &cr, alpha, acb, acr, &mut plain, FB_W, x0, y0, tw, th,
+                );
+                assert!(fast == plain, "{tw}x{th} with alphas {acb},{acr}");
+            }
+        }
+
+        // The tile moved, and then a single byte of it differs.
+        let (sx, sy) = (x0 + 9, y0 + 5);
+        let at = |x: u32, y: u32| ((y * FB_W + x) * 4) as usize;
+        let mut moved = dst.clone();
+        for row in 0..th {
+            let from = at(sx, sy + row)..at(sx + tw, sy + row);
+            moved[at(x0, y0 + row)..at(x0 + tw, y0 + row)].copy_from_slice(&src[from]);
+        }
+        let equals = |moved: &[u8]| {
+            let fast = tile_equals_shifted(&src, moved, FB_W, sx, sy, x0, y0, tw, th);
+            let plain = simd::tile_equals_shifted_scalar(&src, moved, FB_W, sx, sy, x0, y0, tw, th);
+            assert_eq!(fast, plain, "{tw}x{th} from {sx},{sy}");
+            fast
+        };
+        assert!(equals(&moved));
+        for (x, y) in [(0, 0), (tw - 1, 0), (tw / 2, th / 2), (tw - 1, th - 1)] {
+            let byte = at(x0 + x, y0 + y) + 3;
+            moved[byte] ^= 1;
+            assert!(!equals(&moved));
+            moved[byte] ^= 1;
+        }
+    }
 }
 
 #[cfg(feature = "gpu-encoder")]
