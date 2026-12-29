@@ -15,7 +15,18 @@
     clippy::unwrap_used
 )]
 
-use super::*;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use oriel_proto::{ControlMessage, WindowId};
+use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::shell::WaylandSurface;
+use tokio::sync::mpsc;
+
+use super::drag::IncomingDragEvent;
+use super::remote::RemoteWindow;
+use super::{ClientApp, ClientUiEvent};
 use crate::link::{Look, FIRST_WINDOW_WAIT, LOST, LOST_TITLE, POOR};
 
 /// A clipboard offer this soon after connecting again is the server repeating its last one.

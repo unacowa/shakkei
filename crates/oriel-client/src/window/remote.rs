@@ -1,0 +1,291 @@
+//! A remote window or popup as it is shown here.
+
+use std::time::Instant;
+
+use oriel_proto::{ControlMessage, FrameRect, WindowId};
+use smithay_client_toolkit::compositor::{CompositorState, Region};
+use smithay_client_toolkit::seat::pointer::CursorIcon;
+use smithay_client_toolkit::shell::{
+    xdg::{popup::Popup, window::Window, XdgSurface},
+    WaylandSurface,
+};
+use tracing::warn;
+use wayland_client::protocol::wl_surface;
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
+    viewporter::client::wp_viewport::WpViewport,
+};
+use wayland_protocols::xdg::{
+    dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
+    shell::client::{xdg_surface, xdg_toplevel::ResizeEdge},
+};
+
+use crate::shm_buffers::SurfaceBuffers;
+use crate::video::{Frame, FrameShape};
+
+use super::icons::AppliedWindowIcon;
+use super::stats_overlay::StatsOverlay;
+
+pub(super) struct RemoteWindow {
+    pub(super) window: Window,
+    pub(super) viewport: Option<WpViewport>,
+    pub(super) fractional_scale: Option<WpFractionalScaleV1>,
+    pub(super) raw_scale: f64,
+    pub(super) effective_scale: f64,
+    pub(super) has_fractional_scale: bool,
+    pub(super) title: String,
+    pub(super) app_id: String,
+    pub(super) applied_icon: Option<AppliedWindowIcon>,
+    pub(super) has_pixel_icon: bool,
+    pub(super) configured: bool,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) maximized: bool,
+    pub(super) fullscreen: bool,
+    pub(super) activated: bool,
+    pub(super) tiled: bool,
+    pub(super) resizing: bool,
+    pub(super) last_configure_sent: Option<Instant>,
+    pub(super) awaiting_resize_frame: bool,
+    pub(super) deferred_configure: Option<ControlMessage>,
+    pub(super) pending_frame: Option<Frame>,
+    pub(super) pending_resize_prev: Option<((u32, u32), Instant)>,
+    pub(super) shm_buffers: SurfaceBuffers,
+    /// Logical size of the last frame shown, and the window and input rectangles inside
+    /// it. Frames include the app's drop shadow around the window rectangle.
+    pub(super) frame_size: (u32, u32),
+    pub(super) geometry: FrameRect,
+    pub(super) input_bounds: Option<FrameRect>,
+    pub(super) opaque: Option<FrameRect>,
+    /// The remote window this one is a dialog of, kept while the link can't be made yet
+    /// (see [`ClientApp::dialog_link_target`]) so it is made once it can.
+    pub(super) dialog_parent: Option<WindowId>,
+    /// The parent the host compositor has for this window: the one last set with
+    /// `xdg_toplevel.set_parent`, moved up when that parent closes as xdg-shell does.
+    pub(super) host_parent: Option<WindowId>,
+    pub(super) modal: bool,
+    /// The `xdg_dialog_v1` marking this window a dialog, while it has a parent.
+    pub(super) xdg_dialog: Option<XdgDialogV1>,
+    pub(super) stats_overlay: Option<StatsOverlay>,
+}
+
+impl RemoteWindow {
+    /// Tells the server the size, scale and state the window has here.
+    pub(super) fn configured_message(&self, window_id: WindowId) -> ControlMessage {
+        ControlMessage::WindowConfigured {
+            window_id,
+            width: self.width,
+            height: self.height,
+            scale_factor: self.effective_scale,
+            maximized: self.maximized,
+            fullscreen: self.fullscreen,
+            activated: self.activated,
+            tiled: self.tiled,
+            resizing: self.resizing,
+        }
+    }
+
+    /// Whether the app takes pointer input outside its window rectangle: the resize margin
+    /// apps that draw their own shadow (GTK, libadwaita, Firefox, Chromium) keep there, to
+    /// start edge resizes themselves.
+    fn app_has_resize_margin(&self) -> bool {
+        let input = self
+            .input_bounds
+            .unwrap_or(FrameRect::full(self.frame_size.0, self.frame_size.1));
+        input_reaches_past(input, self.geometry)
+    }
+
+    /// The edge to resize from when the pointer is at `(x, y)` (surface-local), for windows
+    /// without a resize margin of their own: a band along the window rectangle's edges.
+    pub(super) fn border_resize_edge(&self, x: f64, y: f64) -> Option<(ResizeEdge, CursorIcon)> {
+        if self.maximized || self.fullscreen || self.tiled || self.app_has_resize_margin() {
+            return None;
+        }
+        let g = self.geometry;
+        if g.is_empty() {
+            return border_resize_edge(x, y, self.width, self.height);
+        }
+        border_resize_edge(x - g.x as f64, y - g.y as f64, g.width, g.height)
+    }
+
+    /// See [`apply_frame_rects`]; also remembers the frame's size and window rectangle.
+    pub(super) fn apply_frame_rects(&mut self, compositor: &CompositorState, shape: &FrameShape) {
+        let shape = FrameShape {
+            logical_width: shape.logical_width.max(1),
+            logical_height: shape.logical_height.max(1),
+            ..*shape
+        };
+        apply_frame_rects(
+            self.window.xdg_surface(),
+            self.window.wl_surface(),
+            compositor,
+            &shape,
+            &mut self.input_bounds,
+            &mut self.opaque,
+        );
+        self.frame_size = (shape.logical_width, shape.logical_height);
+        self.geometry = shape.geometry;
+    }
+}
+
+impl Drop for RemoteWindow {
+    fn drop(&mut self) {
+        self.stats_overlay = None;
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        if let Some(dialog) = self.xdg_dialog.take() {
+            dialog.destroy();
+        }
+    }
+}
+
+pub(super) struct RemotePopup {
+    pub(super) popup: Popup,
+    pub(super) viewport: Option<WpViewport>,
+    pub(super) configured: bool,
+    pub(super) pending_frame: Option<Frame>,
+    pub(super) shm_buffers: SurfaceBuffers,
+    pub(super) next_token: u32,
+    /// Input region last set on the popup's surface (`None`: the whole surface).
+    pub(super) input_bounds: Option<FrameRect>,
+    pub(super) opaque: Option<FrameRect>,
+}
+
+impl Drop for RemotePopup {
+    fn drop(&mut self) {
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+    }
+}
+
+/// Point the host compositor at the window rectangle inside a frame of `shape`, and limit
+/// pointer input to its input bounds so clicks on the app's outer shadow reach whatever is
+/// below. `applied` tracks the input region last set on `surface`, and
+/// `applied_opaque` its opaque region.
+pub(super) fn apply_frame_rects(
+    xdg_surface: &xdg_surface::XdgSurface,
+    surface: &wl_surface::WlSurface,
+    compositor: &CompositorState,
+    shape: &FrameShape,
+    applied: &mut Option<FrameRect>,
+    applied_opaque: &mut Option<FrameRect>,
+) {
+    let &FrameShape {
+        logical_width,
+        logical_height,
+        geometry,
+        input_bounds,
+        opaque,
+    } = shape;
+    xdg_surface.set_window_geometry(
+        geometry.x,
+        geometry.y,
+        geometry.width.max(1) as i32,
+        geometry.height.max(1) as i32,
+    );
+    let full = FrameRect::full(logical_width, logical_height);
+    let input_bounds = if input_bounds == full {
+        None
+    } else {
+        Some(input_bounds)
+    };
+    if input_bounds != *applied {
+        match input_bounds {
+            Some(b) => match Region::new(compositor) {
+                Ok(region) => {
+                    // An empty region: the surface takes no input (click-through).
+                    if !b.is_empty() {
+                        region.add(b.x, b.y, b.width as i32, b.height as i32);
+                    }
+                    surface.set_input_region(Some(region.wl_region()));
+                }
+                Err(err) => warn!(error = %err, "failed to create input region"),
+            },
+            None => surface.set_input_region(None),
+        }
+        *applied = input_bounds;
+    }
+    let opaque = (!opaque.is_empty()).then_some(opaque);
+    if opaque != *applied_opaque {
+        match opaque.map(|o| (o, Region::new(compositor))) {
+            Some((o, Ok(region))) => {
+                region.add(o.x, o.y, o.width as i32, o.height as i32);
+                surface.set_opaque_region(Some(region.wl_region()));
+            }
+            Some((_, Err(err))) => {
+                warn!(error = %err, "failed to create opaque region");
+                surface.set_opaque_region(None);
+            }
+            None => surface.set_opaque_region(None),
+        }
+        *applied_opaque = opaque;
+    }
+}
+
+/// Whether the `input` rectangle extends past the window rectangle `geometry` on any side.
+fn input_reaches_past(input: FrameRect, geometry: FrameRect) -> bool {
+    let g = geometry;
+    !input.is_empty()
+        && !g.is_empty()
+        && (input.x < g.x
+            || input.y < g.y
+            || input.x + input.width as i32 > g.x + g.width as i32
+            || input.y + input.height as i32 > g.y + g.height as i32)
+}
+
+pub(super) fn border_resize_edge(
+    x: f64,
+    y: f64,
+    width: u32,
+    height: u32,
+) -> Option<(ResizeEdge, CursorIcon)> {
+    const BORDER: f64 = 5.0;
+    let w = width as f64;
+    let h = height as f64;
+    let left = x < BORDER;
+    let right = x >= (w - BORDER).max(0.0);
+    let top = y < BORDER;
+    let bottom = y >= (h - BORDER).max(0.0);
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeEdge::TopLeft, CursorIcon::NwResize)),
+        (_, true, true, _) => Some((ResizeEdge::TopRight, CursorIcon::NeResize)),
+        (true, _, _, true) => Some((ResizeEdge::BottomLeft, CursorIcon::SwResize)),
+        (_, true, _, true) => Some((ResizeEdge::BottomRight, CursorIcon::SeResize)),
+        (true, _, _, _) => Some((ResizeEdge::Left, CursorIcon::WResize)),
+        (_, true, _, _) => Some((ResizeEdge::Right, CursorIcon::EResize)),
+        (_, _, true, _) => Some((ResizeEdge::Top, CursorIcon::NResize)),
+        (_, _, _, true) => Some((ResizeEdge::Bottom, CursorIcon::SResize)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_margin_means_input_past_the_window_rectangle() {
+        let rect = |x, y, width, height| FrameRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let window = rect(25, 25, 700, 616);
+        // GTK-style: input covers a resize margin inside the shadow.
+        assert!(input_reaches_past(rect(13, 13, 724, 640), window));
+        // Shadow drawn, but input limited to the window: no margin of its own.
+        assert!(!input_reaches_past(window, window));
+        // No shadow at all.
+        let full = FrameRect::full(700, 616);
+        assert!(!input_reaches_past(full, full));
+        // Click-through.
+        assert!(!input_reaches_past(FrameRect::NONE, window));
+    }
+}
