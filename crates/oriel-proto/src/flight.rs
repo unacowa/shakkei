@@ -124,7 +124,120 @@ pub fn take() -> Option<Vec<u8>> {
             .extend_from_slice(data);
     });
     let trace = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
-    Some(trace)
+    without_command_lines(&trace)
+}
+
+/// One field of a protobuf message: its number, all its bytes, and what it holds if that is
+/// bytes (a string or a message).
+struct Field<'a> {
+    number: u64,
+    whole: &'a [u8],
+    held: Option<&'a [u8]>,
+}
+
+/// The fields of a protobuf message, or `None` if it is not one.
+fn fields(mut message: &[u8]) -> Option<Vec<Field<'_>>> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut found = Vec::new();
+    while !message.is_empty() {
+        let start = message;
+        let tag = varint(&mut message)?;
+        let mut held = None;
+        match tag & 7 {
+            0 => {
+                varint(&mut message)?;
+            }
+            1 => message = message.get(8..)?,
+            2 => {
+                let len = usize::try_from(varint(&mut message)?).ok()?;
+                held = Some(message.get(..len)?);
+                message = message.get(len..)?;
+            }
+            5 => message = message.get(4..)?,
+            _ => return None,
+        }
+        found.push(Field {
+            number: tag >> 3,
+            whole: &start[..start.len() - message.len()],
+            held,
+        });
+    }
+    Some(found)
+}
+
+/// What becomes of a field.
+enum Kept {
+    AsIs,
+    Not,
+    As(Vec<u8>),
+}
+
+/// `message` with what `keep` makes of each field, or `None` where it cannot tell.
+fn rebuilt(message: &[u8], mut keep: impl FnMut(&Field<'_>) -> Option<Kept>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(message.len());
+    for field in fields(message)? {
+        match keep(&field)? {
+            Kept::AsIs => out.extend_from_slice(field.whole),
+            Kept::Not => {}
+            Kept::As(bytes) => {
+                for mut value in [field.number << 3 | 2, bytes.len() as u64] {
+                    while value >= 0x80 {
+                        out.push(value as u8 | 0x80);
+                        value >>= 7;
+                    }
+                    out.push(value as u8);
+                }
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `message` with its fields `number` remade by `inner`.
+fn with_inner(
+    message: &[u8],
+    number: u64,
+    inner: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    rebuilt(message, |field| match field.held {
+        Some(held) if field.number == number => Some(Kept::As(inner(held)?)),
+        _ => Some(Kept::AsIs),
+    })
+}
+
+/// The trace without what Perfetto says of the process on its own: the command line, which
+/// can hold an address or a token, and the program's path. `None` if the trace cannot be read,
+/// so that nothing unseen gets out.
+fn without_command_lines(trace: &[u8]) -> Option<Vec<u8>> {
+    const PACKET: u64 = 1;
+    const TRACK_DESCRIPTOR: u64 = 60;
+    const PROCESS: u64 = 3;
+    const CMDLINE: u64 = 2;
+    const PROCESS_NAME: u64 = 6;
+    with_inner(trace, PACKET, |packet| {
+        with_inner(packet, TRACK_DESCRIPTOR, |descriptor| {
+            with_inner(descriptor, PROCESS, |process| {
+                rebuilt(process, |field| {
+                    Some(match field.number {
+                        CMDLINE | PROCESS_NAME => Kept::Not,
+                        _ => Kept::AsIs,
+                    })
+                })
+            })
+        })
+    })
 }
 
 /// Whether anything is recorded: for work that only the record needs.
@@ -188,4 +301,48 @@ pub fn stage(
             ctx.set_named_track(lane.name, lane.id, parent);
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_not_in_the_record() {
+        // A packet with a timestamp and a track descriptor, whose process has a pid, two
+        // arguments and a name; then a packet of another kind.
+        let process = [
+            &[0x08, 31][..],
+            b"\x12\x05--uri",
+            b"\x12\x06secret",
+            b"\x32\x03bin",
+        ]
+        .concat();
+        let descriptor = [&[0x08, 7, 0x1a, process.len() as u8][..], &process].concat();
+        let packet = [
+            &[0x40, 99, 0xe2, 0x03, descriptor.len() as u8][..],
+            &descriptor,
+        ]
+        .concat();
+        let other = [0x40, 100, 0x5a, 0x02, 0x08, 0x01];
+        let trace = [
+            &[0x0a, packet.len() as u8][..],
+            &packet,
+            &[0x0a, other.len() as u8],
+            &other,
+        ]
+        .concat();
+        let cleaned = without_command_lines(&trace).unwrap();
+        let expected = [
+            &[
+                0x0a, 11, 0x40, 99, 0xe2, 0x03, 6, 0x08, 7, 0x1a, 2, 0x08, 31,
+            ][..],
+            &[0x0a, other.len() as u8],
+            &other,
+        ]
+        .concat();
+        assert_eq!(cleaned, expected);
+        // What cannot be read is not passed on.
+        assert!(without_command_lines(&trace[..trace.len() - 1]).is_none());
+    }
 }
