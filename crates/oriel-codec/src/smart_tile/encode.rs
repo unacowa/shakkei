@@ -1,17 +1,14 @@
 //! The encoder of one window: it keeps the picture the client has, and sends what differs.
 
 use std::collections::HashMap;
-#[cfg(feature = "gpu-encoder")]
-use std::collections::VecDeque;
-#[cfg(any(test, feature = "gpu-encoder"))]
+#[cfg(test)]
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(feature = "gpu-encoder")]
-use crate::h264;
 use crate::smart_tile::caches::TileRingCache;
 #[cfg(feature = "gpu-encoder")]
-use crate::smart_tile::encode::picture::{H264Done, PendingPicture, PictureTile};
+use crate::smart_tile::encode::picture::Pictures;
+use crate::smart_tile::encode::scaling::Scaling;
 use crate::smart_tile::encode::spectral::EncoderSpectralTile;
 use crate::smart_tile::encode::track::TileTrack;
 use crate::smart_tile::format::FLAG_FRAME_MV;
@@ -29,6 +26,7 @@ pub(super) mod motion;
 pub(super) mod picture;
 pub(super) mod plane;
 pub(super) mod refresh;
+mod scaling;
 pub(super) mod screen;
 pub(super) mod scroll;
 pub(super) mod spectral;
@@ -81,20 +79,10 @@ pub struct SmartTileEncoder {
     pub(super) vram_resident: bool,
     pub(super) tiles: Vec<TileTrack>,
     pub(super) scratch_packet: Vec<u8>,
-    /// Hysteresis latch for 2x2 half-res mode on HiDPI (enter under congestion/full-screen video,
-    /// exit when uncongested so normal scrolling stays sharp at full resolution).
-    pub(super) in_half_res: bool,
-    /// Hysteresis latch for 4x4 quarter-res congestion mode (enter <= 28, exit >= 40)
-    /// to prevent oscillating across the quarter-res <-> half-res bandwidth cliff.
-    pub(super) in_quarter_res: bool,
+    pub(super) scaling: Scaling,
     /// Consecutive full-screen (>= 80% dirty) frames with no scroll detected;
     /// throttles scroll probing to 1-in-8 frames during full-screen video playback.
     no_scroll_streak: u8,
-    /// Consecutive non-scroll full-screen (`>= 50%` dirty) motion frames within `MOTION_WINDOW`;
-    /// prevents one-shot UI tab switches at `57..=68` from dropping immediately into Half-Res blur.
-    pub(super) full_screen_video_streak: u8,
-    /// Timestamp of the last non-scroll full-screen motion frame.
-    pub(super) last_full_screen_motion: Option<Instant>,
     /// Adaptive compressed bytes-per-tile estimate for VRAM Stage-1 DCT batches (`0` = uninitialized).
     #[cfg(feature = "gpu-encoder")]
     vram_stage1_bytes_per_tile: usize,
@@ -106,60 +94,8 @@ pub struct SmartTileEncoder {
     pub(super) spectral_pending: HashMap<usize, EncoderSpectralTile>,
     /// Deterministic 512-slot Persistent Tile Cache kept in lockstep with `SmartTileDecoder`.
     pub(super) tile_cache: Box<TileRingCache>,
-    /// Send changes of a large part of the window as H.264 pictures (`set_h264`).
     #[cfg(feature = "gpu-encoder")]
-    pub(super) h264_enabled: bool,
-    #[cfg(feature = "gpu-encoder")]
-    pub(super) h264: Option<h264::Encoder>,
-    /// The encoder of the pictures of half the size, a stream of their own.
-    #[cfg(feature = "gpu-encoder")]
-    h264_half: Option<h264::Encoder>,
-    /// See [`Self::set_slow_network`].
-    #[cfg(feature = "gpu-encoder")]
-    slow_network: bool,
-    /// The picture being encoded in the background.
-    #[cfg(feature = "gpu-encoder")]
-    h264_job: Option<std::sync::mpsc::Receiver<H264Done>>,
-    #[cfg(feature = "gpu-encoder")]
-    pending_picture: Option<PendingPicture>,
-    /// The client lacks a picture that failed in the background, or the reference lacks one that
-    /// the client has. Either way they differ, and the next frame must be whole.
-    #[cfg(feature = "gpu-encoder")]
-    pub(super) picture_lost: bool,
-    #[cfg(feature = "gpu-encoder")]
-    background_pictures: bool,
-    /// The last picture had half the size.
-    #[cfg(feature = "gpu-encoder")]
-    h264_last_half: bool,
-    /// A fast scroll is being sent in pictures of half the size.
-    #[cfg(feature = "gpu-encoder")]
-    pub(super) in_fast_scroll: bool,
-    #[cfg(feature = "gpu-encoder")]
-    pub(super) half_size_min_pixels: u64,
-    /// See [`Self::set_half_size`].
-    #[cfg(feature = "gpu-encoder")]
-    half_size_scroll: Option<f32>,
-    /// See [`Self::set_half_size`].
-    #[cfg(feature = "gpu-encoder")]
-    preview_after: Option<Duration>,
-    /// How long the last VRAM scan took, for the log.
-    #[cfg(feature = "gpu-encoder")]
-    scan_took: Duration,
-    /// When an H.264 picture was last sent.
-    #[cfg(feature = "gpu-encoder")]
-    last_picture: Option<Instant>,
-    /// The last frame went out in half the size only, and its full picture must follow.
-    detail_pending: bool,
-    /// When the last VRAM frame was encoded.
-    #[cfg(feature = "gpu-encoder")]
-    last_vram_frame: Option<Instant>,
-    /// Pixels moved and the time they took in 1/60 s, newest first.
-    #[cfg(feature = "gpu-encoder")]
-    recent_moves: VecDeque<(f32, f32)>,
-    /// Tiles last sent in an H.264 picture whose pixels the VRAM reference lacks so far (empty
-    /// for none). Every further picture repeats them, so its reconstruction has them all.
-    #[cfg(feature = "gpu-encoder")]
-    h264_tiles: Vec<PictureTile>,
+    pub(super) pictures: Pictures,
     /// The rows of the last VRAM pass were packed in parallel.
     #[cfg(feature = "gpu-encoder")]
     pub(super) packed_in_parallel: bool,
@@ -207,7 +143,10 @@ impl SmartTileEncoder {
     /// Whether the last frame went out in half the size only, and [`Self::encode_detail`] must
     /// follow.
     pub fn detail_pending(&self) -> bool {
-        self.detail_pending
+        #[cfg(feature = "gpu-encoder")]
+        return self.pictures.detail_pending;
+        #[cfg(not(feature = "gpu-encoder"))]
+        false
     }
 
     /// Update whether the client is actively performing an interactive resize drag.

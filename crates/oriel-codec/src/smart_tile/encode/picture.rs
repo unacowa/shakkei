@@ -1,5 +1,6 @@
 //! Large changes sent as one H.264 picture, and bringing the reference up to date with it.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -41,18 +42,59 @@ impl PendingPicture {
     }
 }
 
+/// Changes of a large part of the window sent as H.264 pictures.
+#[derive(Default)]
+pub(in crate::smart_tile) struct Pictures {
+    /// See [`SmartTileEncoder::set_h264`].
+    pub(in crate::smart_tile) enabled: bool,
+    pub(in crate::smart_tile) encoder: Option<h264::Encoder>,
+    /// The encoder of the pictures of half the size, a stream of their own.
+    pub(super) half_encoder: Option<h264::Encoder>,
+    /// See [`SmartTileEncoder::set_slow_network`].
+    slow_network: bool,
+    /// The picture being encoded in the background.
+    pub(super) job: Option<std::sync::mpsc::Receiver<H264Done>>,
+    pending: Option<PendingPicture>,
+    /// The client lacks a picture that failed in the background, or the reference lacks one that
+    /// the client has. Either way they differ, and the next frame must be whole.
+    pub(in crate::smart_tile) lost: bool,
+    pub(super) background: bool,
+    /// The last picture had half the size.
+    last_half: bool,
+    /// A fast scroll is being sent in pictures of half the size.
+    pub(in crate::smart_tile) in_fast_scroll: bool,
+    pub(in crate::smart_tile) half_size_min_pixels: u64,
+    /// See [`SmartTileEncoder::set_half_size`].
+    pub(super) half_size_scroll: Option<f32>,
+    /// See [`SmartTileEncoder::set_half_size`].
+    pub(super) preview_after: Option<Duration>,
+    /// How long the last VRAM scan took, for the log.
+    pub(super) scan_took: Duration,
+    /// When a picture was last sent.
+    pub(super) last: Option<Instant>,
+    /// The last frame went out in half the size only, and its full picture must follow.
+    pub(super) detail_pending: bool,
+    /// When the last VRAM frame was encoded.
+    pub(super) last_vram_frame: Option<Instant>,
+    /// Pixels moved and the time they took in 1/60 s, newest first.
+    pub(super) recent_moves: VecDeque<(f32, f32)>,
+    /// Tiles last sent in a picture whose pixels the VRAM reference lacks so far (empty for
+    /// none). Every further picture repeats them, so its reconstruction has them all.
+    pub(super) tiles: Vec<PictureTile>,
+}
+
 impl SmartTileEncoder {
     /// On a slow network it pays to spend a little more time on making H.264 pictures smaller.
     /// A change takes a picture without a reference, so it must not go back and forth.
     pub fn set_slow_network(&mut self, slow: bool) {
-        self.slow_network = slow;
+        self.pictures.slow_network = slow;
     }
 
     /// Send changes of a large part of a GPU window as H.264 pictures instead of tiles. They have
     /// the full size unless [`Self::set_half_size`] says otherwise.
     pub fn set_h264(&mut self, enabled: bool) {
-        self.h264_enabled = enabled;
-        self.half_size_min_pixels = HALF_SIZE_MIN_PIXELS;
+        self.pictures.enabled = enabled;
+        self.pictures.half_size_min_pixels = HALF_SIZE_MIN_PIXELS;
     }
 
     /// When H.264 pictures have half the size. Scrolls of `scroll` pixels in a 60th of a second,
@@ -60,8 +102,8 @@ impl SmartTileEncoder {
     /// comes `preview_after` the last one, like another page, is first shown so; changes in a row
     /// would only be delayed by sending each twice. `None` turns either off.
     pub fn set_half_size(&mut self, scroll: Option<f32>, preview_after: Option<Duration>) {
-        self.half_size_scroll = scroll;
-        self.preview_after = preview_after;
+        self.pictures.half_size_scroll = scroll;
+        self.pictures.preview_after = preview_after;
     }
 
     /// Encode the current VRAM frame as an H.264 picture that replaces the `dirty` tiles, with
@@ -81,11 +123,11 @@ impl SmartTileEncoder {
         let scale = 1 + u32::from(half_size);
         let size = (self.width.div_ceil(scale), self.height.div_ceil(scale));
         let encoder = if half_size {
-            &mut self.h264_half
+            &mut self.pictures.half_encoder
         } else {
-            &mut self.h264
+            &mut self.pictures.encoder
         };
-        let compact = self.slow_network;
+        let compact = self.pictures.slow_network;
         if encoder
             .as_ref()
             .is_none_or(|e| e.dimensions() != size || e.is_compact() != compact)
@@ -93,17 +135,19 @@ impl SmartTileEncoder {
             *encoder = None;
             *encoder = Some(h264::Encoder::new(size.0, size.1, compact)?);
         }
-        self.h264_last_half = half_size;
+        self.pictures.last_half = half_size;
         let t_opened = Instant::now();
-        self.h264_tiles
+        self.pictures
+            .tiles
             .resize(self.tiles.len(), PictureTile::Absent);
         for (tidx, kind) in dirty {
-            self.h264_tiles[tidx] = kind;
+            self.pictures.tiles[tidx] = kind;
         }
         let mut payload = H264_MAGIC.to_le_bytes().to_vec();
         payload.resize(4 + self.tiles.len().div_ceil(8), 0);
         let mut dirty_tiles = 0;
-        for tidx in (0..self.tiles.len()).filter(|&i| self.h264_tiles[i] != PictureTile::Absent) {
+        for tidx in (0..self.tiles.len()).filter(|&i| self.pictures.tiles[i] != PictureTile::Absent)
+        {
             payload[4 + tidx / 8] |= 1 << (tidx % 8);
             dirty_tiles += 1;
             self.spectral_pending.remove(&tidx);
@@ -120,7 +164,7 @@ impl SmartTileEncoder {
         let len_at = payload.len();
         payload.resize(len_at + 4, 0);
         if half_size {
-            payload.extend(self.h264_tiles.chunks(8).map(|tiles| {
+            payload.extend(self.pictures.tiles.chunks(8).map(|tiles| {
                 let bit = |(i, &t)| u8::from(t == PictureTile::KeepsAlpha) << i;
                 tiles.iter().enumerate().map(bit).sum::<u8>()
             }));
@@ -133,12 +177,12 @@ impl SmartTileEncoder {
             .context("failed to read the VRAM frame as YUV")?;
         let t_read = Instant::now();
         let slot = if half_size {
-            &mut self.h264_half
+            &mut self.pictures.half_encoder
         } else {
-            &mut self.h264
+            &mut self.pictures.encoder
         };
         let mut encoder = slot.take().context("no H.264 encoder")?;
-        let scan_us = self.scan_took.as_micros() as u64;
+        let scan_us = self.pictures.scan_took.as_micros() as u64;
         let encode = move || {
             let picture_at = payload.len();
             let encoded = yuv
@@ -183,8 +227,8 @@ impl SmartTileEncoder {
                     let _ = done_tx.send(done);
                 })
                 .context("no thread for the picture")?;
-            self.h264_job = Some(done_rx);
-            self.pending_picture = Some(PendingPicture(packet_rx));
+            self.pictures.job = Some(done_rx);
+            self.pictures.pending = Some(PendingPicture(packet_rx));
             Vec::new()
         } else {
             let (payload, done) = encode();
@@ -205,8 +249,8 @@ impl SmartTileEncoder {
     /// long. The next picture then goes without a reference, as the first one does.
     pub fn release_change_buffers(&mut self) {
         self.flush_h264_reference();
-        self.h264 = None;
-        self.h264_half = None;
+        self.pictures.encoder = None;
+        self.pictures.half_encoder = None;
         self.scratch_packet = Vec::new();
         if let Some(vram_state) = &mut self.vram_state {
             vram_state.release_change_buffers();
@@ -217,22 +261,22 @@ impl SmartTileEncoder {
     /// frame can be scanned meanwhile. The caller must then ask for
     /// [`Self::take_pending_picture`] after each frame.
     pub fn set_background_pictures(&mut self, enabled: bool) {
-        self.background_pictures = enabled;
+        self.pictures.background = enabled;
     }
 
     /// The payload of the packet returned last, if it is still being encoded. It must be sent
     /// before any later packet.
     pub fn take_pending_picture(&mut self) -> Option<PendingPicture> {
-        self.pending_picture.take()
+        self.pictures.pending.take()
     }
 
     /// Wait for the picture being encoded in the background, if any, and take its encoder back.
     fn finish_h264_picture(&mut self) -> Result<()> {
-        let Some(job) = self.h264_job.take() else {
+        let Some(job) = self.pictures.job.take() else {
             return Ok(());
         };
         let done = job.recv().context("the picture's thread died");
-        self.picture_lost |= done.is_err();
+        self.pictures.lost |= done.is_err();
         let done = done?;
         self.take_h264_encoder(done)
     }
@@ -242,12 +286,12 @@ impl SmartTileEncoder {
             vram_state.recycle_yuv(done.yuv);
         }
         let slot = if done.half_size {
-            &mut self.h264_half
+            &mut self.pictures.half_encoder
         } else {
-            &mut self.h264
+            &mut self.pictures.encoder
         };
         *slot = Some(done.encoder);
-        self.picture_lost |= done.result.is_err();
+        self.pictures.lost |= done.result.is_err();
         done.result
     }
 
@@ -258,12 +302,12 @@ impl SmartTileEncoder {
         if let Err(e) = self.finish_h264_picture() {
             tracing::error!("H.264 picture lost: {e:#}");
         }
-        let tiles = std::mem::take(&mut self.h264_tiles);
-        let half_size = self.h264_last_half;
+        let tiles = std::mem::take(&mut self.pictures.tiles);
+        let half_size = self.pictures.last_half;
         let encoder = if half_size {
-            &self.h264_half
+            &self.pictures.half_encoder
         } else {
-            &self.h264
+            &self.pictures.encoder
         };
         let (Some(encoder), Some(vram_state)) = (encoder, &mut self.vram_state) else {
             return;
@@ -294,7 +338,7 @@ impl SmartTileEncoder {
             Ok(picture) => picture,
             Err(e) => {
                 tracing::error!("H.264 reference lost: {e:#}");
-                self.picture_lost = true;
+                self.pictures.lost = true;
                 return;
             }
         };
@@ -337,7 +381,7 @@ impl SmartTileEncoder {
         });
         if let Err(e) = updated {
             tracing::error!("H.264 reference lost: {e:#}");
-            self.picture_lost = true;
+            self.pictures.lost = true;
         }
         tracing::debug!(
             tiles = rects.len(),
@@ -352,7 +396,7 @@ impl SmartTileEncoder {
         frame: &vram::GpuTextureFrame,
         quality: u8,
     ) -> Result<SmartTilePacket> {
-        self.detail_pending = false;
+        self.pictures.detail_pending = false;
         match self.encode_h264_after_preview(frame, quality) {
             Ok(packet) => Ok(packet),
             Err(e) => {
@@ -368,11 +412,11 @@ impl SmartTileEncoder {
         frame: &vram::GpuTextureFrame,
         quality: u8,
     ) -> Result<SmartTilePacket> {
-        let kinds = self.h264_tiles.clone();
+        let kinds = self.pictures.tiles.clone();
         if kinds.contains(&PictureTile::KeepsAlpha) {
             // A picture of the full size has no such tiles. The refresh sharpens them.
             self.flush_h264_reference();
-            if self.picture_lost {
+            if self.pictures.lost {
                 return self.encode_gpu_texture(frame, quality);
             }
         }
@@ -386,12 +430,12 @@ impl SmartTileEncoder {
     /// Start over without H.264 after a failure: the old reconstruction may be gone.
     pub(super) fn disable_h264(&mut self, e: &anyhow::Error) {
         tracing::error!("H.264 disabled for this window: {e:#}");
-        self.h264_enabled = false;
-        self.h264_job = None;
-        self.pending_picture = None;
-        self.h264 = None;
-        self.h264_half = None;
-        self.h264_tiles.clear();
+        self.pictures.enabled = false;
+        self.pictures.job = None;
+        self.pictures.pending = None;
+        self.pictures.encoder = None;
+        self.pictures.half_encoder = None;
+        self.pictures.tiles.clear();
         self.tiles.clear();
     }
 }

@@ -541,17 +541,17 @@ fn two_stage_bayer_progressive_refresh_and_half_res_hysteresis() {
 
     let p1 = enc.encode(w, h, &f1, 64);
     assert!(
-        !enc.in_half_res,
+        !enc.scaling.half,
         "single full-screen update at Q=64 must stay Full-Res (2-frame hysteresis)"
     );
-    assert_eq!(enc.full_screen_video_streak, 1);
+    assert_eq!(enc.scaling.full_screen_streak, 1);
     assert_eq!(dec.decode(w, h, &p1.payload).unwrap(), enc.ref_bgra);
 
     // Keep frame-2 within `FULL_SCREEN_VIDEO_WINDOW` even in slow unoptimized debug builds.
-    enc.last_full_screen_motion = Some(Instant::now());
+    enc.scaling.last_full_screen = Some(Instant::now());
     let p2 = enc.encode(w, h, &f2, 64);
     assert!(
-        enc.in_half_res,
+        enc.scaling.half,
         "second consecutive full-screen motion frame at Q=64 should enter Half-Res"
     );
     let d2 = dec.decode(w, h, &p2.payload).unwrap();
@@ -682,7 +682,7 @@ fn two_stage_bayer_progressive_refresh_and_half_res_hysteresis() {
             .decode(w, h, &venc.encode_gpu_texture(&gframe, 52).unwrap().payload)
             .unwrap();
         assert!(
-            venc.in_half_res,
+            venc.scaling.half,
             "Q=52 <= 56 should enter Half-Res immediately on frame 1"
         );
         assert_eq!(venc.pending_refresh_stage(), Some(RefreshStage::FastDct));
@@ -740,8 +740,11 @@ fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
 
     let frames: Vec<Vec<u8>> = (0..6).map(make_frame).collect();
     let assert_all_full_res = |enc: &SmartTileEncoder, label: &str| {
-        assert!(!enc.in_half_res, "{label}: must stay out of Half-Res");
-        assert!(!enc.in_quarter_res, "{label}: must stay out of Quarter-Res");
+        assert!(!enc.scaling.half, "{label}: must stay out of Half-Res");
+        assert!(
+            !enc.scaling.quarter,
+            "{label}: must stay out of Quarter-Res"
+        );
         for (idx, tile) in enc.tiles.iter().enumerate() {
             assert!(
                 !matches!(
@@ -767,7 +770,7 @@ fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
     enc.advance_test_clock(Duration::from_millis(16));
     let p1 = enc.encode(w, h, &frames[1], 80);
     assert_eq!(dec.decode(w, h, &p1.payload).unwrap(), enc.ref_bgra);
-    assert!(!enc.in_half_res, "frame 1 at Q80 must stay full-res");
+    assert!(!enc.scaling.half, "frame 1 at Q80 must stay full-res");
 
     enc.advance_test_clock(Duration::from_millis(16));
     let p2 = enc.encode(w, h, &frames[2], 80);
@@ -784,7 +787,7 @@ fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
     let p4 = enc.encode(w, h, &frames[4], 64);
     assert_eq!(dec.decode(w, h, &p4.payload).unwrap(), enc.ref_bgra);
     assert!(
-        enc.in_half_res,
+        enc.scaling.half,
         "CPU Q64 sustained video should enter Half-Res"
     );
 
@@ -859,7 +862,7 @@ fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
             match i {
                 2 | 3 => assert_all_full_res(&venc, &format!("VRAM frame {i} at Q80")),
                 4 => assert!(
-                    venc.in_half_res,
+                    venc.scaling.half,
                     "VRAM Q64 sustained video should enter Half-Res"
                 ),
                 5 => assert_all_full_res(&venc, "VRAM recovery frame 5 at Q80"),

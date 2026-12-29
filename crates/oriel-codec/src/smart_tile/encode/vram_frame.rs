@@ -11,11 +11,11 @@ use crate::smart_tile::compression::{compress_packet_adaptive, compress_packet_p
 use crate::smart_tile::encode::lossless::write_lossless_tile_extracted;
 use crate::smart_tile::encode::picture::PictureTile;
 use crate::smart_tile::encode::plane::encode_plane_packed;
+use crate::smart_tile::encode::scaling::FrameMotion;
 use crate::smart_tile::encode::screen::{classify_cpu_tile, write_solid_tile, CPU_SCAN_SCC};
 use crate::smart_tile::encode::track::{
-    remap_tiles_preserve_overlap, TileFidelity, TileTrack, FULL_SCREEN_VIDEO_WINDOW,
-    MOTION_STREAK_THRESHOLD, MOTION_WINDOW, RESIZE_CONGESTED_QUALITY, RESIZE_LOSSY_WINDOW,
-    SPECTRAL_BURST_MIN_TILES,
+    remap_tiles_preserve_overlap, TileFidelity, TileTrack, MOTION_STREAK_THRESHOLD, MOTION_WINDOW,
+    RESIZE_CONGESTED_QUALITY, RESIZE_LOSSY_WINDOW, SPECTRAL_BURST_MIN_TILES,
 };
 use crate::smart_tile::encode::vram_pack::{
     pack_vram_rows, pack_vram_tiles, PackEffects, VramPackInput,
@@ -93,7 +93,7 @@ impl SmartTileEncoder {
         let mut is_keyframe = width != old_w
             || height != old_h
             || self.tiles.len() != total_tiles
-            || self.picture_lost;
+            || self.pictures.lost;
 
         // `cur_buf` only holds the previous frame's source if the last frame was VRAM-encoded too.
         let cur_holds_prev_source = self.vram_resident;
@@ -108,7 +108,7 @@ impl SmartTileEncoder {
             // The overlap of the old frame may be kept.
             self.flush_h264_reference();
         }
-        let reference_lost = std::mem::take(&mut self.picture_lost);
+        let reference_lost = std::mem::take(&mut self.pictures.lost);
 
         if !is_keyframe && !self.vram_resident {
             let expected_len = (width as usize) * (height as usize) * 4;
@@ -150,22 +150,17 @@ impl SmartTileEncoder {
                 self.tiles.resize(total_tiles, TileTrack::default());
                 self.tile_cache.clear();
             }
-            if !lossy_keyframe {
-                self.in_half_res = false;
-                self.in_quarter_res = false;
-            }
+            self.scaling.reset(lossy_keyframe);
             self.no_scroll_streak = 0;
-            self.full_screen_video_streak = 0;
-            self.last_full_screen_motion = None;
             self.spectral_pending.clear();
         }
         self.vram_stage1_bytes_per_tile = 0;
         if is_keyframe {
             // A new decoder may start here.
-            self.h264_job = None;
-            self.h264 = None;
-            self.h264_half = None;
-            self.h264_tiles.clear();
+            self.pictures.job = None;
+            self.pictures.encoder = None;
+            self.pictures.half_encoder = None;
+            self.pictures.tiles.clear();
         }
         // Release any CPU-side full-frame buffers once VRAM-resident.
         if !self.ref_bgra.is_empty() {
@@ -183,17 +178,20 @@ impl SmartTileEncoder {
         // non-scroll animation (e.g. streaming agent pane) never disables scroll detection.
         let probe_scroll = !is_keyframe;
         // The scan reads the reference for the fast path, but it may still lack H.264 pictures.
-        let enable_fast_ui =
-            !is_keyframe && !self.in_half_res && !self.in_quarter_res && self.h264_tiles.is_empty();
+        let enable_fast_ui = !is_keyframe
+            && !self.scaling.half
+            && !self.scaling.quarter
+            && self.pictures.tiles.is_empty();
         let force_all_dirty = is_keyframe && !preserve_overlap;
 
         let vram_state = self.vram_state.as_mut().unwrap();
-        vram_state.strict_scroll = self.h264_enabled;
+        vram_state.strict_scroll = self.pictures.enabled;
         vram_state.expect_picture = self
-            .last_picture
+            .pictures
+            .last
             .filter(|t| !is_keyframe && now.duration_since(*t) < MOTION_WINDOW)
-            .map(|_| self.in_fast_scroll);
-        if !self.h264_tiles.is_empty() {
+            .map(|_| self.pictures.in_fast_scroll);
+        if !self.pictures.tiles.is_empty() {
             vram_state.mark_reference_stale();
         }
         let t_start = Instant::now();
@@ -228,37 +226,42 @@ impl SmartTileEncoder {
             vram_state.hold_frame(frame);
         }
         let t_scanned = Instant::now();
-        self.scan_took = t_scanned.duration_since(t_start);
-        self.detail_pending = false;
+        self.pictures.scan_took = t_scanned.duration_since(t_start);
+        self.pictures.detail_pending = false;
         // Without a move, a fast scroll goes on: one of its frames may share too little with the
         // one before.
         // A move after a skipped frame is longer, not faster.
-        let frames = self.last_vram_frame.replace(now).map_or(1.0, |last| {
-            (now.duration_since(last).as_secs_f32() * 60.0).clamp(1.0, 6.0)
-        });
+        let frames = self
+            .pictures
+            .last_vram_frame
+            .replace(now)
+            .map_or(1.0, |last| {
+                (now.duration_since(last).as_secs_f32() * 60.0).clamp(1.0, 6.0)
+            });
         // An app moves by uneven steps even when the fingers do not, so one step is no speed.
         if frames >= 6.0 {
-            self.recent_moves.clear();
+            self.pictures.recent_moves.clear();
         }
         if let Some((dx, dy)) = gpu_scroll_mv {
-            self.recent_moves.truncate(SCROLL_SPEED_MOVES - 1);
+            self.pictures.recent_moves.truncate(SCROLL_SPEED_MOVES - 1);
             let distance = f32::from(dx.unsigned_abs().max(dy.unsigned_abs()));
-            self.recent_moves.push_front((distance, frames));
+            self.pictures.recent_moves.push_front((distance, frames));
         }
-        let min_speed = self.half_size_scroll.unwrap_or(f32::INFINITY);
-        let fast_scroll = self.h264_enabled
+        let min_speed = self.pictures.half_size_scroll.unwrap_or(f32::INFINITY);
+        let fast_scroll = self.pictures.enabled
             && !is_keyframe
-            && width as u64 * height as u64 >= self.half_size_min_pixels
-            && gpu_scroll_mv.map_or(self.in_fast_scroll, |_| {
+            && width as u64 * height as u64 >= self.pictures.half_size_min_pixels
+            && gpu_scroll_mv.map_or(self.pictures.in_fast_scroll, |_| {
                 let (distance, frames) = self
+                    .pictures
                     .recent_moves
                     .iter()
                     .fold((0.0, 0.0), |sum, m| (sum.0 + m.0, sum.1 + m.1));
                 let speed = distance / frames;
-                if self.in_fast_scroll {
+                if self.pictures.in_fast_scroll {
                     speed >= min_speed / 2.0
                 } else {
-                    speed >= min_speed && self.recent_moves.len() == SCROLL_SPEED_MOVES
+                    speed >= min_speed && self.pictures.recent_moves.len() == SCROLL_SPEED_MOVES
                 }
             });
         let mut dirty_tiles = Vec::new();
@@ -335,43 +338,46 @@ impl SmartTileEncoder {
             (t.7 & vram::SCAN_FLAG_OPAQUE) != 0
         };
         let num_opaque = dirty_tiles.iter().filter(|t| opaque(t)).count();
-        let as_picture = self.h264_enabled
+        let as_picture = self.pictures.enabled
             && !is_keyframe
             && !self.resizing
             && (frame_mv.is_none() || fast_scroll)
             && num_opaque >= H264_MIN_TILES
             && num_opaque * 4 >= total_tiles;
-        self.in_fast_scroll = as_picture && fast_scroll;
+        self.pictures.in_fast_scroll = as_picture && fast_scroll;
         // The picture replaces what would have moved.
-        let frame_mv = frame_mv.filter(|_| !self.in_fast_scroll);
+        let frame_mv = frame_mv.filter(|_| !self.pictures.in_fast_scroll);
         let mut picture = None;
         if as_picture {
-            let preview = !self.in_fast_scroll
-                && width as u64 * height as u64 >= self.half_size_min_pixels
-                && self.preview_after.is_some_and(|after| {
-                    self.last_picture
+            let preview = !self.pictures.in_fast_scroll
+                && width as u64 * height as u64 >= self.pictures.half_size_min_pixels
+                && self.pictures.preview_after.is_some_and(|after| {
+                    self.pictures
+                        .last
                         .is_none_or(|t| now.duration_since(t) >= after)
                 });
             let goes_on = self
-                .last_picture
+                .pictures
+                .last
                 .replace(now)
                 .is_some_and(|t| now.duration_since(t) < MOTION_WINDOW);
-            self.detail_pending = preview;
-            let half_size = self.in_fast_scroll || preview;
+            self.pictures.detail_pending = preview;
+            let half_size = self.pictures.in_fast_scroll || preview;
             let (shown, rest): (Vec<_>, Vec<_>) = dirty_tiles
                 .iter()
                 .copied()
                 .partition(|t| half_size || opaque(t));
             // A picture of the full size has no tiles that keep their alpha.
-            if (!half_size && self.h264_tiles.contains(&PictureTile::KeepsAlpha))
+            if (!half_size && self.pictures.tiles.contains(&PictureTile::KeepsAlpha))
                 || rest.iter().any(|t| {
-                    self.h264_tiles
+                    self.pictures
+                        .tiles
                         .get(t.6)
                         .is_some_and(|&t| t != PictureTile::Absent)
                 })
             {
                 self.flush_h264_reference();
-                if self.picture_lost {
+                if self.pictures.lost {
                     return self.encode_gpu_texture(frame, quality);
                 }
             }
@@ -384,7 +390,7 @@ impl SmartTileEncoder {
                 (t.6, kind)
             });
             // Nothing may follow in the same packet, or refer to the picture right away.
-            let background = self.background_pictures && goes_on && !preview && rest.is_empty();
+            let background = self.pictures.background && goes_on && !preview && rest.is_empty();
             match self.encode_h264_picture(shown, quality, half_size, background) {
                 Ok(packet) if rest.is_empty() => return Ok(packet),
                 Ok(packet) => {
@@ -400,7 +406,7 @@ impl SmartTileEncoder {
         // The tiles behind a picture only need themselves in the reference.
         if picture.is_none() {
             self.flush_h264_reference();
-            if self.picture_lost {
+            if self.pictures.lost {
                 return self.encode_gpu_texture(frame, quality);
             }
         }
@@ -430,45 +436,21 @@ impl SmartTileEncoder {
         };
         let enable_local_mv =
             !is_keyframe && frame_mv.is_none() && massive_motion && picture.is_none();
-        let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
             !is_keyframe && frame_mv.is_none() && dirty_tiles.len() * 2 >= total_tiles;
-        if full_screen_video {
-            if self
-                .last_full_screen_motion
-                .is_some_and(|t| now.duration_since(t) <= FULL_SCREEN_VIDEO_WINDOW)
-            {
-                self.full_screen_video_streak = self.full_screen_video_streak.saturating_add(1);
-            } else {
-                self.full_screen_video_streak = 1;
-            }
-            self.last_full_screen_motion = Some(now);
-        } else {
-            self.full_screen_video_streak = 0;
-        }
-        let allow_scaled_dct = massive_motion || lossy_keyframe;
-        let sustained_full_screen_lossy = lossy_keyframe
-            || (full_screen_video && (self.resizing || self.full_screen_video_streak >= 2));
-
-        if !is_hidpi || !allow_scaled_dct {
-            self.in_half_res = false;
-        } else if quality <= 56 || (sustained_full_screen_lossy && quality <= 68) {
-            self.in_half_res = true;
-        } else if (quality >= 74 && !self.resizing && !lossy_keyframe)
-            || (quality >= 68 && !sustained_full_screen_lossy)
-        {
-            self.in_half_res = false;
-        }
-        let prefer_half_res = self.in_half_res;
-
-        if !is_hidpi || !allow_scaled_dct {
-            self.in_quarter_res = false;
-        } else if quality <= 28 {
-            self.in_quarter_res = true;
-        } else if quality >= 40 {
-            self.in_quarter_res = false;
-        }
-        let prefer_quarter_res = self.in_quarter_res;
+        self.scaling.update(
+            now,
+            &FrameMotion {
+                size: (width, height),
+                quality,
+                massive_motion,
+                full_screen_video,
+                lossy_keyframe,
+                resizing: self.resizing,
+            },
+        );
+        let prefer_half_res = self.scaling.half;
+        let prefer_quarter_res = self.scaling.quarter;
 
         let scale: u32 = if prefer_quarter_res {
             4
@@ -673,11 +655,12 @@ impl SmartTileEncoder {
 
         // Where a fast scroll's pictures of half the size have moved to.
         let is_half = |t: &TileTrack| matches!(t.fidelity, TileFidelity::HalfDct { .. });
-        let blurred: Vec<bool> = if self.h264_half.is_some() && self.tiles.iter().any(is_half) {
-            self.tiles.iter().map(is_half).collect()
-        } else {
-            Vec::new()
-        };
+        let blurred: Vec<bool> =
+            if self.pictures.half_encoder.is_some() && self.tiles.iter().any(is_half) {
+                self.tiles.iter().map(is_half).collect()
+            } else {
+                Vec::new()
+            };
         let comes_from_blurred = |x0: u32, y0: u32, tw: u32, th: u32| {
             let Some((dx, dy)) = frame_mv.filter(|_| !blurred.is_empty()) else {
                 return false;
@@ -804,7 +787,7 @@ impl SmartTileEncoder {
             let emit_scc = is_scc
                 && (frame_mv.is_some()
                     || (!in_video_cluster
-                        && !(full_screen_video && self.full_screen_video_streak >= 2)));
+                        && !(full_screen_video && self.scaling.full_screen_streak >= 2)));
             if emit_scc {
                 cflags |= vram::CMD_FLAG_SCC;
             }

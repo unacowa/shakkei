@@ -12,6 +12,7 @@ use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 use crate::smart_tile::encode::plane::encode_and_reconstruct_plane_ext;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::plane::encode_plane_packed;
+use crate::smart_tile::encode::scaling::Scaling;
 use crate::smart_tile::encode::screen::tile_is_opaque;
 use crate::smart_tile::encode::spectral::emit_and_reconstruct_spectral_hf_tile;
 use crate::smart_tile::encode::track::{TileFidelity, TileTrack};
@@ -193,7 +194,7 @@ impl SmartTileEncoder {
         #[cfg(feature = "gpu-encoder")]
         {
             self.flush_h264_reference();
-            if self.picture_lost {
+            if self.pictures.lost {
                 // The next frame may be long in coming: send the last one again.
                 let frame = self.vram_state.as_ref()?.download_cur_bgra()?;
                 return Some(self.encode(self.width, self.height, &frame, STAGE1_DCT_QUALITY));
@@ -722,11 +723,8 @@ impl SmartTileEncoder {
             }
             vram_state.commit_cur_to_ref_tiles(&rects[..refresh_count]);
             if !self.has_pending_lossless_refresh() {
-                self.in_half_res = false;
-                self.in_quarter_res = false;
+                self.scaling = Scaling::default();
                 self.no_scroll_streak = 0;
-                self.full_screen_video_streak = 0;
-                self.last_full_screen_motion = None;
                 self.vram_stage1_bytes_per_tile = 0;
             }
             let payload = match ready_payload {
@@ -838,11 +836,8 @@ impl SmartTileEncoder {
         }
 
         if !self.has_pending_lossless_refresh() {
-            self.in_half_res = false;
-            self.in_quarter_res = false;
+            self.scaling = Scaling::default();
             self.no_scroll_streak = 0;
-            self.full_screen_video_streak = 0;
-            self.last_full_screen_motion = None;
             self.source_live = false;
         }
 

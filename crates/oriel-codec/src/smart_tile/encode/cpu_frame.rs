@@ -13,6 +13,7 @@ use crate::smart_tile::encode::motion::tile_equals;
 use crate::smart_tile::encode::refresh::{
     write_fullres_dct_refinement_tile, SETTLED_REFINE_MAX_RAW_BYTES,
 };
+use crate::smart_tile::encode::scaling::FrameMotion;
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
 use crate::smart_tile::encode::spectral::{
     emit_and_reconstruct_spectral_hf_tile, EncoderSpectralTile,
@@ -20,8 +21,8 @@ use crate::smart_tile::encode::spectral::{
 use crate::smart_tile::encode::tile::encode_tile_batch;
 use crate::smart_tile::encode::track::{
     damaged_tile_mask, remap_tiles_preserve_overlap, TileFidelity, TileTrack,
-    FULL_SCREEN_VIDEO_WINDOW, MOTION_STREAK_THRESHOLD, MOTION_WINDOW, RESIZE_CONGESTED_QUALITY,
-    RESIZE_LOSSY_WINDOW, SPECTRAL_BURST_MIN_TILES,
+    MOTION_STREAK_THRESHOLD, MOTION_WINDOW, RESIZE_CONGESTED_QUALITY, RESIZE_LOSSY_WINDOW,
+    SPECTRAL_BURST_MIN_TILES,
 };
 use crate::smart_tile::encode::{SmartTileEncoder, SmartTilePacket};
 use crate::smart_tile::format::{
@@ -94,7 +95,7 @@ impl SmartTileEncoder {
             || self.ref_bgra.len() != expected_len
             || self.tiles.len() != total_tiles;
         #[cfg(feature = "gpu-encoder")]
-        let is_keyframe = std::mem::take(&mut self.picture_lost) || is_keyframe;
+        let is_keyframe = std::mem::take(&mut self.pictures.lost) || is_keyframe;
 
         let quality = quality.clamp(20, 95);
         let lossy_keyframe = is_keyframe
@@ -137,13 +138,8 @@ impl SmartTileEncoder {
             }
             self.prev_ref_stale.clear();
             self.source_stale.clear();
-            if !lossy_keyframe {
-                self.in_half_res = false;
-                self.in_quarter_res = false;
-            }
+            self.scaling.reset(lossy_keyframe);
             self.no_scroll_streak = 0;
-            self.full_screen_video_streak = 0;
-            self.last_full_screen_motion = None;
             self.spectral_pending.clear();
         }
         #[cfg(feature = "gpu-encoder")]
@@ -288,53 +284,21 @@ impl SmartTileEncoder {
             quality
         };
         let enable_local_mv = !is_keyframe && frame_mv.is_none() && massive_motion;
-        let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
             !is_keyframe && frame_mv.is_none() && dirty_tiles.len() * 2 >= total_tiles;
-        if full_screen_video {
-            if self
-                .last_full_screen_motion
-                .is_some_and(|t| now.duration_since(t) <= FULL_SCREEN_VIDEO_WINDOW)
-            {
-                self.full_screen_video_streak = self.full_screen_video_streak.saturating_add(1);
-            } else {
-                self.full_screen_video_streak = 1;
-            }
-            self.last_full_screen_motion = Some(now);
-        } else {
-            self.full_screen_video_streak = 0;
-        }
-        let allow_scaled_dct = massive_motion || lossy_keyframe;
-        let sustained_full_screen_lossy = lossy_keyframe
-            || (full_screen_video && (self.resizing || self.full_screen_video_streak >= 2));
-
-        // Congestion-driven half-res (with 2-frame motion hysteresis): keep uncongested scrolling
-        // and one-shot UI tab/page switches at crisp full-res, and drop to half-res on sustained
-        // full-screen HiDPI video (>= 2 frames) when congested (`quality <= 68`), active resizes,
-        // or moderate congestion (`quality <= 56`). Allow exiting back to full-res at `quality >= 74`
-        // once bandwidth headroom returns even while full-screen video continues playing.
-        if !is_hidpi || !allow_scaled_dct {
-            self.in_half_res = false;
-        } else if quality <= 56 || (sustained_full_screen_lossy && quality <= 68) {
-            self.in_half_res = true;
-        } else if (quality >= 74 && !self.resizing && !lossy_keyframe)
-            || (quality >= 68 && !sustained_full_screen_lossy)
-        {
-            self.in_half_res = false;
-        }
-        let prefer_half_res = self.in_half_res;
-
-        // Under sustained Wi-Fi congestion on large HiDPI video/motion/resize frames, drop to 4x4 quarter-res
-        // DCT (6 blocks per 64x64 tile) with hysteresis (enter <= 28, exit >= 40) so we don't
-        // oscillate across the quarter-res <-> half-res bandwidth cliff every few frames.
-        if !is_hidpi || !allow_scaled_dct {
-            self.in_quarter_res = false;
-        } else if quality <= 28 {
-            self.in_quarter_res = true;
-        } else if quality >= 40 {
-            self.in_quarter_res = false;
-        }
-        let prefer_quarter_res = self.in_quarter_res;
+        self.scaling.update(
+            now,
+            &FrameMotion {
+                size: (width, height),
+                quality,
+                massive_motion,
+                full_screen_video,
+                lossy_keyframe,
+                resizing: self.resizing,
+            },
+        );
+        let prefer_half_res = self.scaling.half;
+        let prefer_quarter_res = self.scaling.quarter;
         let luma_q = build_quant_table(&BASE_LUMA_QUANT, quality);
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
 

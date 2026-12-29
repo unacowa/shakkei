@@ -12,10 +12,6 @@ pub(super) const SPECTRAL_BURST_MIN_TILES: usize = 96;
 /// Window after a tile's last change during which a subsequent change increments its motion streak.
 pub(super) const MOTION_WINDOW: Duration = Duration::from_millis(220);
 
-/// Window between consecutive non-scroll full-screen updates that counts as sustained video/motion
-/// for the 2-frame Half-Res hysteresis latch.
-pub(super) const FULL_SCREEN_VIDEO_WINDOW: Duration = Duration::from_millis(500);
-
 /// Window after a dimension change during which a subsequent resize switches to lossy DCT intra
 /// keyframes so drag-resizing stays responsive on slower connections (refined losslessly when idle).
 pub(super) const RESIZE_LOSSY_WINDOW: Duration = Duration::from_millis(600);

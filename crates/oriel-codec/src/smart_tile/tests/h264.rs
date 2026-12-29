@@ -191,10 +191,10 @@ fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) 
         let fast = i >= HALF_SIZE_FROM;
         enc.advance_test_clock(Duration::from_millis(if fast { 16 } else { 50 }));
         if i == HALF_SIZE_FROM {
-            enc.half_size_min_pixels = 0;
+            enc.pictures.half_size_min_pixels = 0;
         }
         let mut pkt = enc.encode_gpu_texture(&frame, 90).unwrap();
-        if enc.in_fast_scroll {
+        if enc.pictures.in_fast_scroll {
             half_size.push(i);
         }
         if enc.detail_pending() {
@@ -234,7 +234,11 @@ fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) 
             let mse = squares.sum::<u64>() as f64 / src.len() as f64;
             let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
             eprintln!("step {i}: {} bytes, {psnr:.1} dB", pkt.payload.len());
-            let expected = if enc.in_fast_scroll { 12.0 } else { 34.0 };
+            let expected = if enc.pictures.in_fast_scroll {
+                12.0
+            } else {
+                34.0
+            };
             assert!(psnr > expected, "picture of step {i} is off: {psnr:.1} dB");
         }
         if releases {
@@ -354,7 +358,7 @@ fn a_lost_reference_starts_the_window_over() {
                 enc.vram_state.as_mut().unwrap().fail_upload = true;
             } else {
                 // It has no reconstruction yet.
-                enc.h264 = Some(h264::Encoder::new(w, h, false).unwrap());
+                enc.pictures.encoder = Some(h264::Encoder::new(w, h, false).unwrap());
             }
             enc.advance_test_clock(Duration::from_millis(16));
             let what = format!("{what} after a lost reference ({fail_upload})");
@@ -373,7 +377,7 @@ fn a_lost_reference_starts_the_window_over() {
                 let packet = enc.encode_gpu_texture(&frame, 80).unwrap();
                 dec.decode(w, h, &packet.payload).unwrap();
                 enc.flush_h264_reference();
-                if !enc.picture_lost {
+                if !enc.pictures.lost {
                     in_step(&enc, &dec.bgra);
                 }
             }
@@ -383,7 +387,7 @@ fn a_lost_reference_starts_the_window_over() {
                 in_step(&enc, &dec.bgra);
             }
             assert!(*dec.bgra == src, "{what} left wrong pixels");
-            assert!(enc.h264_enabled, "{what} gave up on pictures");
+            assert!(enc.pictures.enabled, "{what} gave up on pictures");
         }
     }
 }
