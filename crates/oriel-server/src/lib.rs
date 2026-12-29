@@ -19,4 +19,5 @@ pub mod shell_env;
 pub mod shm_frames;
 pub mod text_input;
 pub mod wallet;
+mod windows;
 pub mod x11_selection;
