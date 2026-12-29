@@ -1,6 +1,7 @@
 //! Windows that change their size.
 
-use super::super::*;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::SmartTileEncoder;
 
 #[test]
 fn lossy_resize_keyframes_shrink_bandwidth_and_refine_losslessly() {

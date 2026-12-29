@@ -1,6 +1,27 @@
 //! Lossy pictures of motion, and their way back to exact pixels.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::smart_tile::apply_test_overrides;
+use crate::smart_tile::color::bgra_tile_to_ycbcr420;
+use crate::smart_tile::decode::spectral::{decode_plane_spectral_base, decode_plane_spectral_hf};
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::plane::encode_and_reconstruct_plane_ext;
+use crate::smart_tile::encode::refresh::{
+    RefreshStage, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES, SETTLED_REFINE_DELAY,
+};
+use crate::smart_tile::encode::spectral::{
+    encode_intra_plane_spectral_pass1, encode_plane_packed_spectral_base,
+    encode_plane_packed_spectral_hf, packed_blocks_have_hf,
+};
+use crate::smart_tile::encode::track::TileFidelity;
+use crate::smart_tile::encode::{SmartTileEncoder, SmartTilePacket};
+use crate::smart_tile::format::{SPECTRAL_SPLIT, TILE_SIZE};
+use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn continuous_motion_uses_lossy_dct_and_idle_refresh_restores_exact_pixels() {

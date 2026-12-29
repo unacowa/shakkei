@@ -1,6 +1,15 @@
 //! What the decoder does to the picture it shows, not to the reference.
 
-use super::super::*;
+use std::sync::Arc;
+
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::refresh::{DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES};
+use crate::smart_tile::encode::SmartTileEncoder;
+use crate::smart_tile::format::TILE_SIZE;
+use crate::smart_tile::postfilter::cdef::{
+    apply_cdef_band, apply_cdef_video_tiles, build_cdef_lut, cdef_constrain,
+};
+use crate::smart_tile::postfilter::chroma::smooth_scaled_chroma_video_tiles;
 
 #[test]
 fn cross_tile_video_deblock_smooths_64x64_seams_without_touching_ui_or_ref() {

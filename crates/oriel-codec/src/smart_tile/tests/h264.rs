@@ -1,6 +1,14 @@
 //! Large changes sent as H.264 pictures.
 
-use super::super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::h264;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::picture::PendingPicture;
+use crate::smart_tile::encode::SmartTileEncoder;
+use crate::smart_tile::format::H264_MAGIC;
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn vram_h264_pictures_stay_in_lockstep_and_converge_losslessly() {

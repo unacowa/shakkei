@@ -1,6 +1,41 @@
 //! Tiles of text and icons: solid, palette, text ramp, copies within the tile row, small blocks.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+
+use crate::smart_tile::apply_test_overrides;
+use crate::smart_tile::caches::RowColorCache;
+use crate::smart_tile::color::{
+    bgra_tile_to_ycbcr420, ycbcr420_cfl_to_bgra_tile, ycbcr420_to_bgra_tile,
+};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::compression::compress_packet_adaptive;
+use crate::smart_tile::compression::decompress_lz4_bounded;
+use crate::smart_tile::decode::lossless::decode_lossless_residual_tile;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::choose::fit_cfl_alphas_cpu;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
+use crate::smart_tile::encode::intrabc::{hash_8x8_direct, IntraBcHashTable};
+use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::motion::tile_equals;
+use crate::smart_tile::encode::plane::{
+    encode_and_reconstruct_plane, encode_and_reconstruct_plane_ext,
+};
+use crate::smart_tile::encode::SmartTileEncoder;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::format::FLAG_PREV_REF;
+use crate::smart_tile::format::{
+    FLAG_KEYFRAME, MAX_DECODED_FRAME_BYTES, MODE_FLAG_SUBTRACT_GREEN, MODE_LOSSLESS_RESIDUAL,
+    MODE_PALETTE, PACKET_VERSION, TILE_SIZE,
+};
+use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn scc_solid_palette_cache_and_text_ramp_roundtrip_and_band_parity() {

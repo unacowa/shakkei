@@ -1,6 +1,27 @@
 //! Packets that are damaged, or cut into parts.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+#[cfg(feature = "gpu-encoder")]
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::compression::{compress_packet_adaptive, decompress_lz4_bounded};
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::SmartTileEncoder;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::format::MODE_FLAG_SUBBLOCK_MASK;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::format::MODE_MV_SKIP;
+use crate::smart_tile::format::{
+    FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_PREV_REF, MAX_FRAME_DIM, MODE_DCT_INTER, MODE_DCT_INTRA,
+    MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTRA, MODE_FLAG_ALPHA, MODE_FLAG_LOCAL_MV, MODE_FLAG_MV,
+    MODE_FLAG_SPECTRAL_BASE, MODE_FLAG_SPECTRAL_HF, MODE_INTRABC, MODE_PALETTE, MODE_SOLID,
+    MODE_TEXT_RAMP, PACKET_VERSION, PLANE_MODE_DENSE,
+};
+use crate::smart_tile::pixels::{apply_copy_rect, CopyRectOp};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, rans, vram};
 
 #[test]
 fn parallel_band_slicing_handles_non_divisible_tile_row_counts() {

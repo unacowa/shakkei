@@ -1,6 +1,25 @@
 //! Damage, scrolls and motion vectors.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::smart_tile::compression::decompress_lz4_bounded;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::refresh::{
+    RefreshStage, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES,
+};
+use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
+use crate::smart_tile::encode::track::damaged_tile_mask;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::track::TileFidelity;
+use crate::smart_tile::encode::SmartTileEncoder;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::format::TILE_SIZE;
+use crate::smart_tile::format::{FLAG_PREV_REF, MAX_DECODED_FRAME_BYTES};
+use crate::smart_tile::{apply_test_overrides, rans};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn damaged_tile_mask_marks_touched_tiles() {

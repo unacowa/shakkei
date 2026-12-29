@@ -1,6 +1,36 @@
 //! Fast versions (AVX2, NEON, shaders) against the plain ones.
 
-use super::super::*;
+use std::time::{Duration, Instant};
+
+use crate::smart_tile::color::{
+    bgra_tile_to_alpha, bgra_tile_to_alpha_half, bgra_tile_to_alpha_quarter, bgra_tile_to_ycbcr420,
+    bgra_tile_to_ycbcr420_half, bgra_tile_to_ycbcr420_quarter, ycbcr420_half_to_bgra_tile,
+    ycbcr420_quarter_to_bgra_tile, ycbcr420_to_bgra_tile,
+};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::compression::compress_packet_adaptive;
+use crate::smart_tile::compression::decompress_lz4_bounded;
+use crate::smart_tile::dct::{dct_8x8, idct_8x8};
+use crate::smart_tile::decode::SmartTileDecoder;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
+use crate::smart_tile::encode::lossless::count_identical_pixels;
+use crate::smart_tile::encode::motion::tile_equals;
+use crate::smart_tile::encode::screen::tile_is_opaque;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
+use crate::smart_tile::encode::SmartTileEncoder;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_PREV_REF, PACKET_VERSION};
+use crate::smart_tile::format::{MAX_DECODED_FRAME_BYTES, TILE_SIZE};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::gpu;
+use crate::smart_tile::loop_filter::deblock_and_sao_plane;
+use crate::smart_tile::pixels::{xor_decode_row, xor_encode_row};
+use crate::smart_tile::postfilter::cdef::{apply_cdef_band, apply_cdef_band_avx2};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
+use crate::smart_tile::{apply_test_overrides, simd, FORCE_SCALAR};
 
 #[test]
 fn simd_kernels_match_scalar_bit_for_bit() {

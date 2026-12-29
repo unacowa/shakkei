@@ -1,6 +1,18 @@
 //! Frames that stay in video memory.
 
-use super::super::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::pool;
+use crate::smart_tile::compression::decompress_lz4_bounded;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::refresh::{
+    DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES, SETTLED_REFINE_DELAY,
+};
+use crate::smart_tile::encode::track::TileFidelity;
+use crate::smart_tile::encode::SmartTileEncoder;
+use crate::smart_tile::format::{FLAG_FRAME_MV, TILE_SIZE};
+use crate::smart_tile::{gpu, vram, FORCE_SCALAR};
 
 #[test]
 fn vram_scroll_at_changing_speed_stays_in_lockstep_and_predicts_steady_moves() {

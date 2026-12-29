@@ -1,6 +1,23 @@
 //! Moving pictures beside an interface that must stay exact.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::smart_tile::compression::compress_packet_adaptive;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::choose::compute_dirty_16x16_mask;
+use crate::smart_tile::encode::refresh::{
+    DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES, SETTLED_REFINE_DELAY,
+};
+use crate::smart_tile::encode::track::TileFidelity;
+use crate::smart_tile::encode::{SmartTileEncoder, SmartTilePacket};
+use crate::smart_tile::format::{
+    FLAG_KEYFRAME, MODE_DCT_INTER, MODE_DCT_INTRA, MODE_FLAG_MV, MODE_FLAG_SUBBLOCK_MASK,
+    PACKET_VERSION, TILE_SIZE,
+};
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn subblock_16x16_mask_stops_video_spillover_onto_adjacent_ui_and_rejects_bad_masks() {

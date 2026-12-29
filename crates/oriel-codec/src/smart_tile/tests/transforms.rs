@@ -1,6 +1,46 @@
 //! Transforms, planes and the ways to code them.
 
-use super::super::*;
+#[cfg(feature = "gpu-encoder")]
+use std::sync::Arc;
+
+use crate::smart_tile::caches::{RowColorCache, TILE_CACHE_SLOTS};
+use crate::smart_tile::dct::{
+    adst_8x8, dct_16x16, dct_16x8, dct_8x16, dct_8x8, iadst_8x8, idct_16x16, idct_16x8, idct_8x16,
+    idct_8x8,
+};
+use crate::smart_tile::decode::lossless::{
+    decode_lossless_med_tile, decode_lossless_residual_tile,
+};
+use crate::smart_tile::decode::plane::decode_plane_ext;
+use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::choose::{
+    classify_luma_tx_64, compute_tile_aq_delta_q, try_select_planar_intra_pred,
+};
+use crate::smart_tile::encode::lossless::{
+    write_lossless_raw_or_med, write_lossless_refinement_tile,
+};
+use crate::smart_tile::encode::motion::try_find_quad_mvs_32x32;
+use crate::smart_tile::encode::plane::{
+    encode_and_reconstruct_plane_adst, encode_and_reconstruct_plane_ext,
+    encode_and_reconstruct_plane_rect, encode_and_reconstruct_plane_tx16, encode_plane_packed,
+    encode_plane_qblocks,
+};
+use crate::smart_tile::encode::track::MOTION_STREAK_THRESHOLD;
+use crate::smart_tile::encode::SmartTileEncoder;
+use crate::smart_tile::format::{
+    FLAG_CHROMA_444, FLAG_KEYFRAME, FLAG_PREV_REF, FLAG_TILE_AQ, MODE_DCT_INTER,
+    MODE_FLAG_CACHE_HIT, MODE_FLAG_LOCAL_MV, MODE_FLAG_LOSSLESS_MED, MODE_FLAG_SUBTRACT_GREEN,
+    MODE_LOSSLESS_RAW, MODE_LOSSLESS_RESIDUAL, MODE_MV_SKIP, PACKET_VERSION, PLANE_MODE_ADST,
+    PLANE_MODE_CBP, PLANE_MODE_PLANAR_FLAG, PLANE_MODE_TX16, PLANE_MODE_TX16X8, PLANE_MODE_TX8X16,
+    PLANE_MODE_ZERO, SUBTILE_MV_SENTINEL,
+};
+use crate::smart_tile::predict::fill_planar_pred_64;
+use crate::smart_tile::quant::{
+    build_quant_table, quantize_div, quantize_div_deadzone, BASE_LUMA_QUANT,
+};
+use crate::smart_tile::rans;
+#[cfg(feature = "gpu-encoder")]
+use crate::smart_tile::{gpu, vram};
 
 #[test]
 fn dct_idct_8x8_roundtrip_is_accurate() {
