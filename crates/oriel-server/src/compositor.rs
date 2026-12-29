@@ -36,7 +36,7 @@ pub use events::{CompositorEvent, SelectionFetcher};
 pub use handle::{start_compositor, CommandSender, CompositorExited, CompositorHandle};
 pub(crate) use selection::{write_fd_idle, SELECTION_IO_TIMEOUT};
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -88,7 +88,6 @@ use crate::windows::Ledger;
 use activation::PendingClick;
 use buffers::{ShmUpload, SurfaceDamageState};
 use drag::{HostDragState, OutgoingDrag};
-use launches::LaunchedApp;
 use readback::ReadbackJob;
 use selection::{ClipboardRequest, HostClipboard, SelectionOwner};
 use tablet::ServerTabletTool;
@@ -230,8 +229,8 @@ struct AppState {
     /// What clients are told of each window and popup in the four maps above.
     ledger: Ledger<FramePixels>,
     x11_id_by_win: HashMap<X11Window, WindowId>,
-    launched_apps: BTreeMap<u64, LaunchedApp>,
-    next_server_launch_id: u64,
+    /// The process groups of the apps started for the client that still run.
+    launched_groups: HashSet<i32>,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
 }
 

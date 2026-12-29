@@ -33,7 +33,6 @@ use super::composite::CachedFrame;
 use super::drag::DragData;
 use super::events::CompositorEvent;
 use super::focus::KeyboardFocusTarget;
-use super::launches::claim_launch_for_window;
 use super::scale::sanitize_scale;
 use super::selection::{
     pick_preferred_text_mime, read_selection_fd_bounded, ClipboardRequest, SelectionOwner,
@@ -104,7 +103,6 @@ impl AppState {
             return;
         };
         let (title, app_id) = x11_names(&xwin.surface, window_id);
-        let x11_pid = xwin.surface.pid().and_then(|p| i32::try_from(p).ok());
         let new_frame = CachedFrame {
             width: w,
             height: h,
@@ -141,13 +139,7 @@ impl AppState {
             self.ledger.replace_pixels(window_id, new_frame.pixels);
             return;
         }
-        // The Wayland client here is Xwayland, so the launch is found by the X11 pid.
-        let launched_apps = &mut self.launched_apps;
-        let events = self
-            .ledger
-            .commit(window_id, new_frame, damage, x11_scale, || {
-                claim_launch_for_window(launched_apps, x11_pid, window_id)
-            });
+        let events = self.ledger.commit(window_id, new_frame, damage);
         self.tell(events);
         if !announced {
             self.resync_dialogs();

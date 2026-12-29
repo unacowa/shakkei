@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use oriel_proto::{FrameRect, LaunchState, WindowId, WINDOW_LAUNCH_ID_BASE};
+use oriel_proto::{FrameRect, WindowId};
 
 use crate::damage::FrameDamage;
 
@@ -73,12 +73,6 @@ pub(crate) enum Event<P> {
         id: WindowId,
         dialog_of: DialogOf,
     },
-    Resized {
-        id: WindowId,
-        width: u32,
-        height: u32,
-        scale_factor: f64,
-    },
     Asked {
         id: WindowId,
         ask: Ask,
@@ -110,17 +104,6 @@ pub(crate) enum Event<P> {
     Closed {
         id: WindowId,
     },
-    /// An entry in the client's list of programs.
-    Program {
-        launch_id: u64,
-        name: String,
-        state: LaunchState,
-    },
-    /// Window `id` belongs to launch `launch_id`.
-    ProgramWindow {
-        launch_id: u64,
-        id: WindowId,
-    },
 }
 
 #[derive(Debug, Default)]
@@ -132,8 +115,6 @@ pub(crate) struct Toplevel {
     server_side_decoration: bool,
     /// As last told to clients.
     pub(crate) dialog_of: DialogOf,
-    /// Listed as a program of its own: no launch claimed it, or its launch has exited.
-    has_entry: bool,
     /// What the app asked for and no client has answered yet with a size of its own.
     asked_maximized: Option<bool>,
     asked_fullscreen: Option<bool>,
@@ -144,16 +125,6 @@ impl Toplevel {
         let maximized = self.asked_maximized.map(Ask::Maximized);
         let fullscreen = self.asked_fullscreen.map(Ask::Fullscreen);
         maximized.into_iter().chain(fullscreen)
-    }
-
-    fn entry_name(&self, id: WindowId) -> String {
-        if !self.title.is_empty() {
-            self.title.clone()
-        } else if !self.app_id.is_empty() {
-            self.app_id.clone()
-        } else {
-            format!("Window #{id}")
-        }
     }
 }
 
@@ -225,15 +196,6 @@ impl<P: Clone + PartialEq> Ledger<P> {
             };
             if entry.announced {
                 events.push(Event::Closed { id });
-            }
-            if let Kind::Toplevel(toplevel) = entry.kind {
-                if toplevel.has_entry {
-                    events.push(Event::Program {
-                        launch_id: WINDOW_LAUNCH_ID_BASE | id,
-                        name: toplevel.title,
-                        state: LaunchState::Exited(0),
-                    });
-                }
             }
             let children: Vec<WindowId> = self.popups_of(id).collect();
             popups.extend(&children);
@@ -358,37 +320,12 @@ impl<P: Clone + PartialEq> Ledger<P> {
         }
     }
 
-    /// List the window as a program of its own (its launch has exited), under `name` if
-    /// that is not empty.
-    pub(crate) fn give_entry(&mut self, id: WindowId, name: &str) -> Option<Event<P>> {
-        let (announced, toplevel) = self.toplevel_mut(id)?;
-        if !announced || toplevel.has_entry {
-            return None;
-        }
-        toplevel.has_entry = true;
-        let name = if !name.is_empty() {
-            name.to_owned()
-        } else if !toplevel.title.is_empty() {
-            toplevel.title.clone()
-        } else {
-            toplevel.app_id.clone()
-        };
-        Some(Event::Program {
-            launch_id: WINDOW_LAUNCH_ID_BASE | id,
-            name,
-            state: LaunchState::Running,
-        })
-    }
-
-    /// A new picture of toplevel `id`. The first one announces the window: `claim` then
-    /// names the launch it belongs to, if any.
+    /// A new picture of toplevel `id`. The first one announces the window.
     pub(crate) fn commit(
         &mut self,
         id: WindowId,
         frame: Frame<P>,
         damage: FrameDamage,
-        scale_factor: f64,
-        claim: impl FnOnce() -> Option<(u64, String)>,
     ) -> Vec<Event<P>> {
         let mut events = Vec::new();
         let Some(entry) = self.entries.get_mut(&id) else {
@@ -401,36 +338,15 @@ impl<P: Clone + PartialEq> Ledger<P> {
             return events;
         }
         let (width, height) = (frame.geometry.width, frame.geometry.height);
+        (toplevel.width, toplevel.height) = (width, height);
         if !entry.announced && width > 0 && height > 0 {
             entry.announced = true;
-            toplevel.width = width;
-            toplevel.height = height;
             events.push(created(id, toplevel));
             events.push(Event::Decoration {
                 id,
                 server_side: toplevel.server_side_decoration,
             });
             events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
-            if let Some((launch_id, name)) = claim() {
-                events.push(Event::Program {
-                    launch_id,
-                    name,
-                    state: LaunchState::Running,
-                });
-                events.push(Event::ProgramWindow { launch_id, id });
-            } else {
-                toplevel.has_entry = true;
-                events.push(entry_program(id, toplevel));
-            }
-        } else if (width, height) != (toplevel.width, toplevel.height) {
-            toplevel.width = width;
-            toplevel.height = height;
-            events.push(Event::Resized {
-                id,
-                width,
-                height,
-                scale_factor,
-            });
         }
         entry.frame = Some(frame.clone());
         events.push(Event::Frame { id, frame, damage });
@@ -492,13 +408,22 @@ impl<P: Clone + PartialEq> Ledger<P> {
     pub(crate) fn snapshot(&self) -> Vec<Event<P>> {
         let mut events = Vec::new();
         for (id, toplevel) in self.announced_toplevels() {
-            if toplevel.has_entry {
-                events.push(entry_program(id, toplevel));
-            }
-            self.toplevel_events(id, toplevel, None, &mut events);
+            events.push(created(id, toplevel));
+            events.push(Event::Decoration {
+                id,
+                server_side: toplevel.server_side_decoration,
+            });
+            events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
+            events.extend(self.picture_of(id));
         }
         for (&id, entry) in &self.entries {
-            self.popup_events(id, entry, &mut events);
+            let (Kind::Popup(popup), Some(frame)) = (&entry.kind, &entry.frame) else {
+                continue;
+            };
+            if entry.announced {
+                events.push(popup_created(id, popup, frame));
+                events.extend(self.picture_of(id));
+            }
         }
         // After every window is announced, so each parent already exists on the client.
         // Plain windows too: a resyncing client may have missed the message that unlinked
@@ -513,66 +438,18 @@ impl<P: Clone + PartialEq> Ledger<P> {
         events
     }
 
-    /// The events that show announced toplevel `id` and the popups on it again, as when a
-    /// client takes a detached window back. Of a popup, only its picture.
-    pub(crate) fn snapshot_of(&self, id: WindowId) -> Vec<Event<P>> {
-        let mut events = Vec::new();
-        let Some(entry) = self.entries.get(&id).filter(|e| e.announced) else {
-            return events;
-        };
-        match &entry.kind {
-            Kind::Toplevel(toplevel) => {
-                let parent = Some(toplevel.dialog_of).filter(|d| *d != DialogOf::default());
-                self.toplevel_events(id, toplevel, parent, &mut events);
-                for popup_id in self.popups_of(id) {
-                    if let Some(popup) = self.entries.get(&popup_id) {
-                        self.popup_events(popup_id, popup, &mut events);
-                    }
-                }
-            }
-            Kind::Popup(_) => {
-                events.extend(
-                    entry
-                        .frame
-                        .clone()
-                        .map(|frame| Event::PopupFrame { id, frame }),
-                );
-            }
-        }
-        events
-    }
-
-    fn toplevel_events(
-        &self,
-        id: WindowId,
-        toplevel: &Toplevel,
-        parent: Option<DialogOf>,
-        events: &mut Vec<Event<P>>,
-    ) {
-        events.push(created(id, toplevel));
-        events.push(Event::Decoration {
-            id,
-            server_side: toplevel.server_side_decoration,
-        });
-        events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
-        events.extend(parent.map(|dialog_of| Event::Parent { id, dialog_of }));
-        events.extend(self.frame(id).cloned().map(|frame| Event::Frame {
-            id,
-            frame,
-            damage: FrameDamage::Full,
-        }));
-    }
-
-    fn popup_events(&self, id: WindowId, entry: &Entry<P>, events: &mut Vec<Event<P>>) {
-        let (Kind::Popup(popup), Some(frame), true) = (&entry.kind, &entry.frame, entry.announced)
-        else {
-            return;
-        };
-        events.push(popup_created(id, popup, frame));
-        events.push(Event::PopupFrame {
-            id,
-            frame: frame.clone(),
-        });
+    /// The event that shows the picture of announced window or popup `id` again, whole.
+    pub(crate) fn picture_of(&self, id: WindowId) -> Option<Event<P>> {
+        let entry = self.entries.get(&id).filter(|e| e.announced)?;
+        let frame = entry.frame.clone()?;
+        Some(match entry.kind {
+            Kind::Toplevel(_) => Event::Frame {
+                id,
+                frame,
+                damage: FrameDamage::Full,
+            },
+            Kind::Popup(_) => Event::PopupFrame { id, frame },
+        })
     }
 }
 
@@ -583,14 +460,6 @@ fn created<P>(id: WindowId, toplevel: &Toplevel) -> Event<P> {
         app_id: toplevel.app_id.clone(),
         width: toplevel.width,
         height: toplevel.height,
-    }
-}
-
-fn entry_program<P>(id: WindowId, toplevel: &Toplevel) -> Event<P> {
-    Event::Program {
-        launch_id: WINDOW_LAUNCH_ID_BASE | id,
-        name: toplevel.entry_name(id),
-        state: LaunchState::Running,
     }
 }
 
@@ -607,8 +476,6 @@ fn popup_created<P>(id: WindowId, popup: &Popup, frame: &Frame<P>) -> Event<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     /// Pixels are a picture number.
@@ -628,7 +495,7 @@ mod tests {
     }
 
     fn commit(ledger: &mut Ledger<u32>, id: WindowId, pixels: u32) -> Events {
-        ledger.commit(id, frame(pixels, 80, 60), FrameDamage::Full, 1.0, || None)
+        ledger.commit(id, frame(pixels, 80, 60), FrameDamage::Full)
     }
 
     fn kinds(events: &Events) -> Vec<&'static str> {
@@ -638,15 +505,12 @@ mod tests {
                 Event::Created { .. } => "created",
                 Event::Decoration { .. } => "decoration",
                 Event::Parent { .. } => "parent",
-                Event::Resized { .. } => "resized",
                 Event::Asked { .. } => "asked",
                 Event::Frame { .. } => "frame",
                 Event::PopupCreated { .. } => "popup",
                 Event::PopupMoved { .. } => "popup moved",
                 Event::PopupFrame { .. } => "popup frame",
                 Event::Closed { .. } => "closed",
-                Event::Program { .. } => "program",
-                Event::ProgramWindow { .. } => "program window",
             })
             .collect()
     }
@@ -674,8 +538,6 @@ mod tests {
     struct Shown {
         windows: BTreeMap<WindowId, ShownWindow>,
         popups: BTreeMap<WindowId, ShownPopup>,
-        /// The windows listed as programs of their own.
-        entries: BTreeSet<WindowId>,
     }
 
     impl Shown {
@@ -710,13 +572,15 @@ mod tests {
                         }
                         self.window(id).dialog_of = dialog_of;
                     }
-                    Event::Resized {
-                        id, width, height, ..
-                    } => self.window(id).size = (width, height),
                     Event::Asked { id, .. } => {
                         self.window(id);
                     }
-                    Event::Frame { id, frame, .. } => self.window(id).picture = Some(frame.pixels),
+                    // A client takes a window's size from its pictures.
+                    Event::Frame { id, frame, .. } => {
+                        let window = self.window(id);
+                        window.size = (frame.geometry.width, frame.geometry.height);
+                        window.picture = Some(frame.pixels);
+                    }
                     Event::PopupCreated {
                         id,
                         parent_id,
@@ -747,22 +611,6 @@ mod tests {
                             self.windows.remove(&id).is_some() || self.popups.remove(&id).is_some();
                         assert!(known, "{id} closed, which was not announced");
                     }
-                    Event::Program {
-                        launch_id, state, ..
-                    } => {
-                        if launch_id & WINDOW_LAUNCH_ID_BASE == 0 {
-                            continue;
-                        }
-                        let id = launch_id & !WINDOW_LAUNCH_ID_BASE;
-                        if matches!(state, LaunchState::Exited(_)) {
-                            self.entries.remove(&id);
-                        } else {
-                            self.entries.insert(id);
-                        }
-                    }
-                    Event::ProgramWindow { id, .. } => {
-                        self.window(id);
-                    }
                 }
             }
         }
@@ -773,7 +621,6 @@ mod tests {
             named.apply(snapshot);
             self.windows.retain(|id, _| named.windows.contains_key(id));
             self.popups.retain(|id, _| named.popups.contains_key(id));
-            self.entries.retain(|id| named.entries.contains(id));
             self.apply(snapshot);
         }
     }
@@ -785,10 +632,7 @@ mod tests {
         assert_eq!(ledger.set_names(1, "a".into(), "app".into()), None);
         assert_eq!(ledger.snapshot(), vec![]);
         let events = commit(&mut ledger, 1, 7);
-        assert_eq!(
-            kinds(&events),
-            ["created", "decoration", "program", "frame"]
-        );
+        assert_eq!(kinds(&events), ["created", "decoration", "frame"]);
         assert_eq!(
             events[0],
             Event::Created {
@@ -801,45 +645,12 @@ mod tests {
         );
         assert_eq!(kinds(&commit(&mut ledger, 1, 7)), [] as [&str; 0]);
         assert_eq!(kinds(&commit(&mut ledger, 1, 8)), ["frame"]);
-        let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full, 2.0, || None);
-        assert_eq!(kinds(&resized), ["resized", "frame"]);
-        assert_eq!(
-            kinds(&ledger.snapshot()),
-            ["program", "created", "decoration", "frame", "parent"]
-        );
-    }
-
-    #[test]
-    fn a_window_of_a_launch_is_not_a_program_of_its_own_until_the_launch_exits() {
-        let mut ledger = Ledger::default();
-        ledger.add_toplevel(1, false);
-        let claim = || Some((5, "launched".to_owned()));
-        let events = ledger.commit(1, frame(1, 80, 60), FrameDamage::Full, 1.0, claim);
-        assert_eq!(
-            kinds(&events),
-            [
-                "created",
-                "decoration",
-                "program",
-                "program window",
-                "frame"
-            ]
-        );
+        let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full);
+        assert_eq!(kinds(&resized), ["frame"]);
         assert_eq!(
             kinds(&ledger.snapshot()),
             ["created", "decoration", "frame", "parent"]
         );
-        let entry = ledger.give_entry(1, "launched");
-        assert_eq!(
-            entry,
-            Some(Event::Program {
-                launch_id: WINDOW_LAUNCH_ID_BASE | 1,
-                name: "launched".into(),
-                state: LaunchState::Running,
-            })
-        );
-        assert_eq!(ledger.give_entry(1, "launched"), None);
-        assert_eq!(kinds(&ledger.remove(1).1), ["closed", "program"]);
     }
 
     #[test]
@@ -874,14 +685,6 @@ mod tests {
         assert!(ledger.set_names(2, "t".into(), String::new()).is_some());
         assert_eq!(ledger.set_names(2, "t".into(), String::new()), None);
         assert_eq!(ledger.snapshot().last(), Some(&parent));
-        assert_eq!(
-            kinds(&ledger.snapshot_of(2)),
-            ["created", "decoration", "parent", "frame"]
-        );
-        assert_eq!(
-            kinds(&ledger.snapshot_of(1)),
-            ["created", "decoration", "frame"]
-        );
     }
 
     #[test]
@@ -896,7 +699,6 @@ mod tests {
         let announced = commit(&mut ledger, 1, 1);
         assert_eq!(announced[2], asked);
         assert!(ledger.snapshot().contains(&asked));
-        assert!(ledger.snapshot_of(1).contains(&asked));
         ledger.answered(1);
         assert!(!ledger.snapshot().contains(&asked));
         let fullscreen = Ask::Fullscreen(false);
@@ -946,15 +748,12 @@ mod tests {
         assert_eq!(ledger.move_popup(1, (0, 0), (26, 36)), None);
         assert_eq!(ledger.popups_of(1).collect::<Vec<_>>(), [2]);
         assert_eq!(ledger.parent_of(3), Some(2));
-        // Taking a window back shows the popups on it, not the ones on those.
-        assert_eq!(
-            kinds(&ledger.snapshot_of(1)),
-            ["created", "decoration", "frame", "popup", "popup frame"]
-        );
-        assert_eq!(kinds(&ledger.snapshot_of(2)), ["popup frame"]);
+        let picture = |id| ledger.picture_of(id).into_iter().collect();
+        assert_eq!(kinds(&picture(1)), ["frame"]);
+        assert_eq!(kinds(&picture(2)), ["popup frame"]);
         let (popups, events) = ledger.remove(1);
         assert_eq!(popups, [2, 3]);
-        assert_eq!(kinds(&events), ["closed", "program", "closed", "closed"]);
+        assert_eq!(kinds(&events), ["closed", "closed", "closed"]);
         assert_eq!(ledger.snapshot(), vec![]);
     }
 
@@ -1009,7 +808,7 @@ mod tests {
         let popup = random.pick(&popups);
         let small = |random: &mut Random| u32::try_from(random.below(3)).unwrap();
         let place = |random: &mut Random| i32::try_from(random.below(4)).unwrap();
-        match random.below(15) {
+        match random.below(14) {
             0 if ids.len() < 12 => {
                 *next_id += 1;
                 ledger.add_toplevel(*next_id, random.below(2) == 0);
@@ -1041,12 +840,8 @@ mod tests {
                 ledger.set_dialog_of(id, dialog_of).into_iter().collect()
             }
             5..=7 => {
-                let claim = || {
-                    step.is_multiple_of(5)
-                        .then(|| (u64::from(step), "launch".to_owned()))
-                };
                 let frame = frame(step, 10 + small(random), 10);
-                ledger.commit(id, frame, FrameDamage::Full, 1.0, claim)
+                ledger.commit(id, frame, FrameDamage::Full)
             }
             8 | 9 => ledger.commit_popup(popup, frame(step, 5 + small(random), 5)),
             10 => {
@@ -1066,8 +861,7 @@ mod tests {
                 }
                 ledger.ask(id, ask).into_iter().collect()
             }
-            12 => ledger.give_entry(id, "").into_iter().collect(),
-            13 => {
+            12 => {
                 let gone = random.pick(&ids);
                 let mut events = ledger.remove(gone).1;
                 // As the compositor: dialogs of a window that is gone are unlinked.

@@ -118,10 +118,6 @@ impl Drop for AudioPlaybackSink {
 }
 
 impl AudioPlaybackSink {
-    pub fn new() -> Result<Self> {
-        Self::new_for_app("Oriel", "Oriel Audio", "", "Music")
-    }
-
     pub fn new_for_app(
         app_name: &str,
         media_name: &str,

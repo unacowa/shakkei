@@ -197,12 +197,14 @@ impl AppState {
         if !same_pid.is_empty() {
             return best(same_pid);
         }
-        let launch = launch_owning_process(&self.launched_apps, pid)?;
+        let launch = launch_owning_process(&self.launched_groups, pid)?;
         best(
             windows
                 .iter()
                 .filter(|(_, p)| {
-                    p.is_some_and(|p| launch_owning_process(&self.launched_apps, p) == Some(launch))
+                    p.is_some_and(|p| {
+                        launch_owning_process(&self.launched_groups, p) == Some(launch)
+                    })
                 })
                 .map(|(id, _)| *id)
                 .collect(),
@@ -212,8 +214,8 @@ impl AppState {
     /// Whether processes `a` and `b` are one app: the same process, or the same launch.
     fn same_app(&self, a: i32, b: i32) -> bool {
         a == b
-            || launch_owning_process(&self.launched_apps, a)
-                .is_some_and(|l| launch_owning_process(&self.launched_apps, b) == Some(l))
+            || launch_owning_process(&self.launched_groups, a)
+                .is_some_and(|l| launch_owning_process(&self.launched_groups, b) == Some(l))
     }
 }
 

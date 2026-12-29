@@ -216,7 +216,6 @@ pub async fn connect_and_auth(
     token: String,
     enable_audio_bridge: bool,
     initial_scale: f64,
-    start_detached: bool,
 ) -> Result<Connected> {
     let conn = connect_raw(server_addr, fingerprint_sha256).await?;
 
@@ -235,7 +234,6 @@ pub async fn connect_and_auth(
             supported_codecs: vec![VideoCodec::SmartTile, VideoCodec::Lz4Delta],
             enable_audio_bridge,
             initial_scale,
-            start_detached,
         },
     )
     .await?;
@@ -305,5 +303,5 @@ pub(crate) async fn connect_display(
     fingerprint_sha256: String,
     token: String,
 ) -> Result<Connected> {
-    connect_and_auth(server_addr, fingerprint_sha256, token, true, 1.0, false).await
+    connect_and_auth(server_addr, fingerprint_sha256, token, true, 1.0).await
 }

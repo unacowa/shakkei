@@ -436,7 +436,6 @@ pub fn spawn_stream_acceptor(
                         )
                         .await;
                     }
-                    Ok(other) => debug!(?other, "ignoring unexpected stream from server"),
                     Err(err) => warn!(error = %err, "failed to read stream header from server"),
                 }
             });

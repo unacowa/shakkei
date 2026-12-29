@@ -146,7 +146,7 @@ pub async fn stay_connected(
     loop {
         let since = Instant::now();
         let watcher = tokio::spawn(watch(connected.0.clone(), ui_tx.clone()));
-        let end = quic::run_session(connected, true, ui_tx.clone(), ctrl_rx, None).await;
+        let end = quic::run_session(connected, true, ui_tx.clone(), ctrl_rx).await;
         watcher.abort();
         // A watcher that is just reporting must not do so after `LinkLost`.
         let _ = watcher.await;

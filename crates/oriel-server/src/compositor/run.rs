@@ -1,6 +1,6 @@
 //! Sets the compositor up and runs its event loop.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -368,8 +368,7 @@ pub(super) fn run_compositor_loop(
         x11_popups: HashMap::new(),
         ledger: Ledger::default(),
         x11_id_by_win: HashMap::new(),
-        launched_apps: BTreeMap::new(),
-        next_server_launch_id: 1_000_000,
+        launched_groups: HashSet::new(),
         event_tx,
     };
 

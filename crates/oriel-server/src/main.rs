@@ -143,11 +143,6 @@ enum ServerSubcommand {
         /// Override the live trace Unix socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
-
-        /// Buffer trailing lines in memory until the user clicks "Mark Issue", then flush them
-        /// with a 2-second post-mark tail and exit.
-        #[arg(long)]
-        until_mark: bool,
     },
     /// Show the settings in effect (from `~/.config/oriel/config.toml`) and any mistakes in
     /// them. Fails if there are any.
@@ -254,7 +249,6 @@ fn main() -> Result<()> {
         filter,
         duration,
         socket,
-        until_mark,
     }) = cli.subcommand
     {
         let sock_path = match socket {
@@ -263,12 +257,7 @@ fn main() -> Result<()> {
                 oriel_proto::live_trace::SERVER_TRACE_SOCKET_NAME,
             )?,
         };
-        return oriel_proto::live_trace::run_trace_client(
-            &sock_path,
-            Some(filter),
-            duration,
-            until_mark,
-        );
+        return oriel_proto::live_trace::run_trace_client(&sock_path, Some(filter), duration);
     }
     // A server started by hand, from a service or from cron gets the login-shell environment
     // here, before the runtime starts any threads (`attach` resolves it for its own daemon).
@@ -528,7 +517,6 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             comp_handle,
             event_rx,
             xfer_mount.clone(),
-            Arc::clone(&wallet_mgr),
             session_guard.desktop(),
         ) => res,
         _ = sigterm.recv() => {

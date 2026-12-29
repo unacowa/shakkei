@@ -5,7 +5,6 @@ pub mod desktop;
 pub mod heap;
 pub mod live_trace;
 pub mod rate_limit;
-pub mod resources;
 pub mod selection;
 pub mod text_input;
 pub mod transfers;
@@ -17,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 51;
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,7 +478,6 @@ pub enum StreamHeader {
         window_id: WindowId,
         codec: VideoCodec,
     },
-    AudioPlayback,
     AudioPlaybackApp {
         stream_id: u32,
         app_name: String,
@@ -490,15 +488,9 @@ pub enum StreamHeader {
     AudioCapture,
 }
 
-/// High-bit tag of the `launch_id` of a window listed as a program of its own (one no
-/// launch claimed): `WINDOW_LAUNCH_ID_BASE | window_id`.
-pub const WINDOW_LAUNCH_ID_BASE: u64 = 1u64 << 62;
-
 /// Identifies the role of a newly opened secondary bidirectional QUIC stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BidiStreamHeader {
-    /// Not used: keeps the numbers of the kinds below on the wire.
-    Reserved,
     /// List a directory inside a file offer (see [`ControlMessage::ClipboardOffer`]). The
     /// owner replies with one [`xfer::FileListReply`] frame.
     FileList {
@@ -539,14 +531,6 @@ pub struct RemoteAppEntry {
     pub icon_symbolic: bool,
 }
 
-/// Lifecycle state of a launched remote application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LaunchState {
-    Launching,
-    Running,
-    Exited(i32),
-}
-
 /// What an authenticated connection is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRole {
@@ -568,9 +552,6 @@ pub enum ControlMessage {
         /// Initial effective display scale factor (>= 1.0) so the server can configure
         /// its virtual output and XWayland DPI before the first app launches.
         initial_scale: f64,
-        /// When `true`, any remote GUI windows already open on the server start detached
-        /// (hidden on the client until explicitly attached).
-        start_detached: bool,
     },
     /// Server -> Client authentication result.
     AuthResponse {
@@ -796,21 +777,7 @@ pub enum ControlMessage {
     /// Server -> Client: list of discovered `.desktop` applications with optional icons.
     AppList { apps: Vec<RemoteAppEntry> },
     /// Client -> Server: launch a remote GUI application inside the headless Wayland session.
-    LaunchApp {
-        launch_id: u64,
-        name: Option<String>,
-        exec: String,
-    },
-    /// Server -> Client: lifecycle state update for a launched remote application.
-    AppState {
-        launch_id: u64,
-        name: String,
-        state: LaunchState,
-    },
-    /// Server -> Client: launched program `launch_id` showed its window `window_id`. Sent
-    /// after the program's [`ControlMessage::AppState`]. Windows that no launch claims are
-    /// listed as programs of their own instead ([`WINDOW_LAUNCH_ID_BASE`]).
-    AppWindow { launch_id: u64, window_id: WindowId },
+    LaunchApp { exec: String },
     /// Client -> Server: hold (`paused`) or release the server's reads of file `path` of
     /// offer `offer_id`, which the client offered. Reads must be paused where they happen:
     /// a reader waiting on a sender that stopped would time out.
@@ -819,8 +786,6 @@ pub enum ControlMessage {
         path: Vec<String>,
         paused: bool,
     },
-    /// Client -> Server: terminate a launched remote application (`SIGTERM`, or `SIGKILL` if `force`).
-    TerminateApp { launch_id: u64, force: bool },
     /// Client -> Server: XDG `org.freedesktop.appearance` `color-scheme` preference
     /// (`0` = no preference, `1` = prefer dark, `2` = prefer light).
     ColorScheme { scheme: u32 },
@@ -910,15 +875,6 @@ pub enum ControlMessage {
     /// Client -> Server: maximum video quality and separate streaming / file-transfer
     /// bandwidth caps (`0` = unlimited). Applies live to the session.
     StreamLimits(StreamLimits),
-    /// Server -> Client: periodic process CPU/RAM/GPU/VRAM usage of `oriel-server`.
-    ResourceUsage(resources::ResourceUsage),
-    /// Server -> Client: whether a live trace reader is currently attached to `oriel-server`.
-    TraceStatus { active: bool },
-    /// Client -> Server: enable or disable live trace attachment to `oriel-server`.
-    SetTracingAllowed { allowed: bool },
-    /// Client -> Server: drop a user-triggered issue marker into active server live traces.
-    MarkIssue,
-
     /// Server -> Client: a remote app posted (or, for an `id` already shown, updated) a
     /// desktop notification (`org.freedesktop.Notifications.Notify`). The client shows it
     /// with its own desktop's notification service.
@@ -947,32 +903,9 @@ pub enum ControlMessage {
         window_id: WindowId,
         activation_token: String,
     },
-    /// Server -> Client: current state of the host's `org.freedesktop.secrets` service,
-    /// pushed after authentication and whenever it changes. `error` carries the reason if
-    /// the last [`ControlMessage::StartSecretsService`] or
-    /// [`ControlMessage::StopSecretsService`] failed.
-    SecretsStatus {
-        state: SecretsServiceState,
-        error: Option<String>,
-    },
-    /// Client -> Server: start a hosted secrets service on the host user bus with prompts
-    /// shown inside this Oriel session, when none is already running.
-    StartSecretsService,
-    /// Client -> Server: lock all collections and stop the secrets service hosted by Oriel.
-    /// Does nothing when the running service belongs to an external session.
-    StopSecretsService,
-    /// Client -> Server: detach an individual remote GUI window (close locally and stop
-    /// streaming frames while keeping the window alive on the server).
-    DetachWindow { window_id: WindowId },
-    /// Client -> Server: reattach a previously detached remote GUI window.
-    AttachWindow { window_id: WindowId },
     /// Client -> Server: a frame of this window or popup could not be decoded, so everything
     /// after it is lost, too. Send the whole picture again, over a new stream.
     ResendWindow { window_id: WindowId },
-    /// Not used: keeps the number of the message below on the wire.
-    Reserved,
-    /// Server -> Client: reports whether remote GUI window `window_id` is currently detached.
-    WindowDetached { window_id: WindowId, detached: bool },
 
     /// Tray items of the session's apps, and what the user does with them
     /// (see [`desktop::TrayMessage`] for the direction of each).
@@ -983,8 +916,8 @@ pub enum ControlMessage {
     IdleInhibit(desktop::IdleInhibit),
 }
 
-/// Availability and running state of the host's `org.freedesktop.secrets` service,
-/// reported in [`ControlMessage::SecretsStatus`].
+/// Availability and running state of the host's `org.freedesktop.secrets` service, as
+/// `oriel-server secrets` prints it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretsServiceState {
     /// Oriel cannot host a secrets service (no host user bus, or no supported secrets
@@ -1715,7 +1648,7 @@ mod tests {
     #[tokio::test]
     async fn audio_stream_roundtrip() {
         let (mut tx, mut rx) = tokio::io::duplex(4096);
-        let stream_hdr = StreamHeader::AudioPlayback;
+        let stream_hdr = StreamHeader::AudioCapture;
         write_stream_header(&mut tx, &stream_hdr).await.unwrap();
 
         let pkt_hdr = AudioPacketHeader {
@@ -1784,15 +1717,6 @@ mod tests {
             streaming_bps: 12_500_000,
             transfer_bps: 6_250_000,
         });
-        let resource_usage = ControlMessage::ResourceUsage(resources::ResourceUsage {
-            cpu_percent: 42.5,
-            ram_bytes: 256 * 1024 * 1024,
-            gpu_percent: Some(18.0),
-            vram_bytes: Some(128 * 1024 * 1024),
-        });
-        let trace_status = ControlMessage::TraceStatus { active: true };
-        let set_tracing_allowed = ControlMessage::SetTracingAllowed { allowed: true };
-        let mark_issue = ControlMessage::MarkIssue;
         let user_idle = ControlMessage::UserIdle { idle: true };
 
         write_control_message(&mut tx, &primary).await.unwrap();
@@ -1821,10 +1745,6 @@ mod tests {
             &contrast,
             &downscale,
             &stream_limits,
-            &resource_usage,
-            &trace_status,
-            &set_tracing_allowed,
-            &mark_issue,
             &user_idle,
         ] {
             write_control_message(&mut tx, msg).await.unwrap();
@@ -1882,10 +1802,6 @@ mod tests {
             contrast,
             downscale,
             stream_limits,
-            resource_usage,
-            trace_status,
-            set_tracing_allowed,
-            mark_issue,
             user_idle,
         ] {
             assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
@@ -1949,48 +1865,6 @@ mod tests {
         write_control_message(&mut tx, &msg).await.unwrap();
         drop(tx);
         assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
-    }
-
-    #[tokio::test]
-    async fn secrets_service_messages_roundtrip() {
-        let (mut tx, mut rx) = tokio::io::duplex(4096);
-        let msgs = [
-            ControlMessage::SecretsStatus {
-                state: SecretsServiceState::Unavailable {
-                    reason: "no host user bus".into(),
-                },
-                error: None,
-            },
-            ControlMessage::SecretsStatus {
-                state: SecretsServiceState::Stopped,
-                error: Some("ksecretd exited".into()),
-            },
-            ControlMessage::SecretsStatus {
-                state: SecretsServiceState::Starting,
-                error: None,
-            },
-            ControlMessage::SecretsStatus {
-                state: SecretsServiceState::RunningExternal,
-                error: None,
-            },
-            ControlMessage::SecretsStatus {
-                state: SecretsServiceState::RunningHosted,
-                error: None,
-            },
-            ControlMessage::StartSecretsService,
-            ControlMessage::StopSecretsService,
-        ];
-        for msg in &msgs {
-            write_control_message(&mut tx, msg).await.unwrap();
-        }
-        drop(tx);
-        for expected in msgs {
-            assert_eq!(
-                read_control_message(&mut rx).await.unwrap().unwrap(),
-                expected
-            );
-        }
-        assert!(read_control_message(&mut rx).await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use oriel_proto::xfer::XferOwner;
-use oriel_proto::{
-    config, write_control_message, ControlMessage, FrameRect, LaunchState, VideoCodec, WindowId,
-};
+use oriel_proto::{config, write_control_message, ControlMessage, FrameRect, VideoCodec, WindowId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
@@ -43,7 +41,7 @@ const POPUP_STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
 const POPUP_REFRESH_CHUNK_PACING: Duration = Duration::from_millis(4);
 
 /// Forwards compositor events to one display client and tracks what that client has been
-/// told, so a snapshot can retract windows and programs it missed the end of.
+/// told, so a snapshot can retract windows it missed the end of.
 pub(super) struct EventForwarder {
     conn: quinn::Connection,
     selected_codec: VideoCodec,
@@ -52,14 +50,6 @@ pub(super) struct EventForwarder {
     popup_encoders: HashMap<WindowId, PopupEncoderState>,
     /// Windows and popups announced to the client and not closed since.
     announced_windows: HashSet<WindowId>,
-    /// Popup `window_id -> parent_id` mapping so popups of detached windows stay suppressed.
-    popup_parents: HashMap<WindowId, WindowId>,
-    /// Server-wide set of detached GUI toplevel windows (persists across reconnects).
-    detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
-    /// When `true`, all existing toplevels in the initial snapshot are marked detached.
-    detach_initial_snapshot: bool,
-    /// Programs (launched apps, window entries) the client shows as live, by launch id.
-    live_programs: HashMap<u64, String>,
     /// The session's clipboard offer and primary selection the client was last told, so
     /// that a snapshot does not tell them again: the client may have a newer one since.
     told_clipboard: Option<u64>,
@@ -81,8 +71,6 @@ impl EventForwarder {
         selected_codec: VideoCodec,
         xfer_owner: Arc<XferOwner>,
         out_tx: mpsc::UnboundedSender<ControlMessage>,
-        detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
-        detach_initial_snapshot: bool,
         limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
         streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
         active_audio_streams: Arc<AtomicUsize>,
@@ -95,10 +83,6 @@ impl EventForwarder {
             video_pipelines: HashMap::new(),
             popup_encoders: HashMap::new(),
             announced_windows: HashSet::new(),
-            popup_parents: HashMap::new(),
-            detached_windows,
-            detach_initial_snapshot,
-            live_programs: HashMap::new(),
             told_clipboard: None,
             told_primary: None,
             synced: false,
@@ -107,109 +91,6 @@ impl EventForwarder {
             link_rate: Arc::default(),
             active_audio_streams,
         }
-    }
-
-    fn is_detached(&self, window_id: WindowId) -> bool {
-        self.detached_windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&window_id)
-    }
-
-    /// Detach a remote GUI window from this display client: abort its video pipeline,
-    /// close the local window (and any child popups), and keep it alive on the server.
-    pub(super) async fn detach_window(
-        &mut self,
-        send: &mut quinn::SendStream,
-        window_id: WindowId,
-    ) -> Result<()> {
-        self.detached_windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(window_id);
-        if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
-            pipeline.task.abort();
-        }
-        self.close_child_popups(send, window_id).await?;
-        if self.announced_windows.remove(&window_id) {
-            write_control_message(send, &ControlMessage::WindowClosed { window_id }).await?;
-        }
-        write_control_message(
-            send,
-            &ControlMessage::WindowDetached {
-                window_id,
-                detached: true,
-            },
-        )
-        .await
-    }
-
-    async fn close_child_popups(
-        &mut self,
-        send: &mut quinn::SendStream,
-        root_parent_id: WindowId,
-    ) -> Result<()> {
-        let mut parents = vec![root_parent_id];
-        while let Some(parent_id) = parents.pop() {
-            let child_popups: Vec<WindowId> = self
-                .popup_parents
-                .iter()
-                .filter_map(|(&pid, &parent)| (parent == parent_id).then_some(pid))
-                .collect();
-            for popup_id in child_popups {
-                self.popup_parents.remove(&popup_id);
-                self.popup_encoders.remove(&popup_id);
-                if self.announced_windows.remove(&popup_id) {
-                    write_control_message(
-                        send,
-                        &ControlMessage::WindowClosed {
-                            window_id: popup_id,
-                        },
-                    )
-                    .await?;
-                }
-                parents.push(popup_id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Reattach a previously detached remote GUI window and replay its current state and
-    /// latest frame from the compositor.
-    pub(super) async fn attach_window(
-        &mut self,
-        send: &mut quinn::SendStream,
-        cmd_tx: &calloop::channel::Sender<CompositorCommand>,
-        window_id: WindowId,
-    ) -> Result<()> {
-        self.detached_windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&window_id);
-        write_control_message(
-            send,
-            &ControlMessage::WindowDetached {
-                window_id,
-                detached: false,
-            },
-        )
-        .await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if cmd_tx
-            .send(CompositorCommand::SnapshotWindow {
-                window_id,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Ok(());
-        }
-        if let Ok(events) = reply_rx.await {
-            for ev in events {
-                self.forward(send, ev).await?;
-            }
-        }
-        Ok(())
     }
 
     /// Start the picture of a window or popup over, with a new encoder and stream: the client
@@ -231,17 +112,11 @@ impl EventForwarder {
             pipeline.task.abort();
         }
         self.popup_encoders.remove(&window_id);
-        let (reply, snapshot) = oneshot::channel();
+        let (reply, picture) = oneshot::channel();
         // Without an answer, the next frame of the window starts over all the same.
-        let _ = cmd_tx.send(CompositorCommand::SnapshotWindow { window_id, reply });
-        for ev in snapshot.await.unwrap_or_default() {
-            if let CompositorEvent::FrameCommitted { window_id: id, .. }
-            | CompositorEvent::PopupFrame { window_id: id, .. } = ev
-            {
-                if id == window_id {
-                    self.forward(send, ev).await?;
-                }
-            }
+        let _ = cmd_tx.send(CompositorCommand::Picture { window_id, reply });
+        if let Ok(Some(picture)) = picture.await {
+            self.forward(send, picture).await?;
         }
         Ok(())
     }
@@ -336,44 +211,9 @@ impl EventForwarder {
         send: &mut quinn::SendStream,
         snapshot: Vec<CompositorEvent>,
     ) -> Result<()> {
-        let live_toplevels: HashSet<WindowId> = snapshot
-            .iter()
-            .filter_map(|ev| match ev {
-                CompositorEvent::WindowCreated { window_id, .. } => Some(*window_id),
-                _ => None,
-            })
-            .collect();
-        let mut detached_now: Vec<WindowId> = {
-            let mut detached = self
-                .detached_windows
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            detached.retain(|id| live_toplevels.contains(id));
-            if self.detach_initial_snapshot {
-                detached.extend(live_toplevels.iter().copied());
-                self.detach_initial_snapshot = false;
-            }
-            detached.iter().copied().collect()
-        };
-        detached_now.sort_unstable();
-
-        let (stale_windows, stale_programs) =
-            stale_entries(&self.announced_windows, &self.live_programs, &snapshot);
-        for window_id in stale_windows {
+        for window_id in stale_windows(&self.announced_windows, &snapshot) {
             self.forward(send, CompositorEvent::WindowClosed { window_id })
                 .await?;
-        }
-        for (launch_id, name) in stale_programs {
-            // The real exit code is unknown; clients only use it to drop the entry.
-            self.forward(
-                send,
-                CompositorEvent::AppState {
-                    launch_id,
-                    name,
-                    state: LaunchState::Exited(0),
-                },
-            )
-            .await?;
         }
         for ev in snapshot {
             if let (false, CompositorEvent::PrimarySelectionText { serial, .. }) =
@@ -386,16 +226,6 @@ impl EventForwarder {
             self.forward(send, ev).await?;
         }
         self.synced = true;
-        for window_id in detached_now {
-            write_control_message(
-                send,
-                &ControlMessage::WindowDetached {
-                    window_id,
-                    detached: true,
-                },
-            )
-            .await?;
-        }
         Ok(())
     }
 
@@ -412,9 +242,6 @@ impl EventForwarder {
                 width,
                 height,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 self.announced_windows.insert(window_id);
                 write_control_message(
                     send,
@@ -436,10 +263,9 @@ impl EventForwarder {
                 width,
                 height,
             } => {
-                if self.is_detached(parent_id) || !self.announced_windows.contains(&parent_id) {
+                if !self.announced_windows.contains(&parent_id) {
                     return Ok(());
                 }
-                self.popup_parents.insert(window_id, parent_id);
                 // From a snapshot, a popup the client has is only put where it is now.
                 let message = if self.announced_windows.insert(window_id) {
                     ControlMessage::PopupCreated {
@@ -542,15 +368,9 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::StartMove { window_id } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(send, &ControlMessage::StartMove { window_id }).await?;
             }
             CompositorEvent::StartResize { window_id, edge } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(send, &ControlMessage::StartResize { window_id, edge })
                     .await?;
             }
@@ -558,9 +378,6 @@ impl EventForwarder {
                 window_id,
                 maximized,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::SetMaximized {
@@ -574,9 +391,6 @@ impl EventForwarder {
                 window_id,
                 activation_token,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::ActivateWindow {
@@ -587,18 +401,12 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::SetMinimized { window_id } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(send, &ControlMessage::SetMinimized { window_id }).await?;
             }
             CompositorEvent::SetFullscreen {
                 window_id,
                 fullscreen,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::SetFullscreen {
@@ -608,27 +416,11 @@ impl EventForwarder {
                 )
                 .await?;
             }
-            CompositorEvent::AppWindow {
-                launch_id,
-                window_id,
-            } => {
-                write_control_message(
-                    send,
-                    &ControlMessage::AppWindow {
-                        launch_id,
-                        window_id,
-                    },
-                )
-                .await?;
-            }
             CompositorEvent::WindowParent {
                 window_id,
                 parent_id,
                 modal,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::WindowParent {
@@ -640,16 +432,10 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::ShowWindowMenu { window_id, x, y } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(send, &ControlMessage::ShowWindowMenu { window_id, x, y })
                     .await?;
             }
             CompositorEvent::TextField { window_id, field } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(send, &ControlMessage::TextField { window_id, field })
                     .await?;
             }
@@ -657,9 +443,6 @@ impl EventForwarder {
                 window_id,
                 server_side,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::SetDecorationMode {
@@ -669,37 +452,7 @@ impl EventForwarder {
                 )
                 .await?;
             }
-            CompositorEvent::WindowConfigured {
-                window_id,
-                width,
-                height,
-                scale_factor,
-            } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
-                write_control_message(
-                    send,
-                    &ControlMessage::WindowConfigured {
-                        window_id,
-                        width,
-                        height,
-                        scale_factor,
-                        maximized: false,
-                        fullscreen: false,
-                        activated: true,
-                        tiled: false,
-                        resizing: false,
-                    },
-                )
-                .await?;
-            }
             CompositorEvent::WindowClosed { window_id } => {
-                self.detached_windows
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&window_id);
-                self.popup_parents.remove(&window_id);
                 if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
                     pipeline.task.abort();
                 }
@@ -708,16 +461,12 @@ impl EventForwarder {
                     write_control_message(send, &ControlMessage::WindowClosed { window_id })
                         .await?;
                 }
-                self.close_child_popups(send, window_id).await?;
             }
             CompositorEvent::CursorUpdate {
                 window_id,
                 visible,
                 shape_name,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::CursorUpdate {
@@ -738,9 +487,6 @@ impl EventForwarder {
                 hotspot_y,
                 bgra,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 write_control_message(
                     send,
                     &ControlMessage::CursorBitmap {
@@ -810,26 +556,6 @@ impl EventForwarder {
                         .await?;
                 }
             }
-            CompositorEvent::AppState {
-                launch_id,
-                name,
-                state,
-            } => {
-                if matches!(state, LaunchState::Exited(_)) {
-                    self.live_programs.remove(&launch_id);
-                } else {
-                    self.live_programs.insert(launch_id, name.clone());
-                }
-                write_control_message(
-                    send,
-                    &ControlMessage::AppState {
-                        launch_id,
-                        name,
-                        state,
-                    },
-                )
-                .await?;
-            }
             CompositorEvent::FrameCommitted {
                 window_id,
                 width,
@@ -842,9 +568,6 @@ impl EventForwarder {
                 pixels,
                 damage,
             } => {
-                if self.is_detached(window_id) {
-                    return Ok(());
-                }
                 let (conn, selected_codec, session_start) =
                     (&self.conn, self.selected_codec, self.session_start);
                 if self
@@ -894,101 +617,51 @@ impl EventForwarder {
             pipeline.task.abort();
         }
         self.popup_encoders.clear();
-        self.popup_parents.clear();
     }
 }
 
-/// What a client tracking `announced_windows` and `live_programs` shows that `snapshot`
-/// no longer contains: windows/popups to close and programs to mark exited.
-fn stale_entries(
-    announced_windows: &HashSet<WindowId>,
-    live_programs: &HashMap<u64, String>,
-    snapshot: &[CompositorEvent],
-) -> (Vec<WindowId>, Vec<(u64, String)>) {
-    let mut windows = HashSet::new();
-    let mut programs = HashSet::new();
-    for ev in snapshot {
-        match ev {
+/// The windows and popups in `announced`, which a client was told of, that `snapshot` no
+/// longer names.
+fn stale_windows(announced: &HashSet<WindowId>, snapshot: &[CompositorEvent]) -> Vec<WindowId> {
+    let named: HashSet<WindowId> = snapshot
+        .iter()
+        .filter_map(|ev| match ev {
             CompositorEvent::WindowCreated { window_id, .. }
-            | CompositorEvent::PopupCreated { window_id, .. } => {
-                windows.insert(*window_id);
-            }
-            CompositorEvent::AppState {
-                launch_id, state, ..
-            } if !matches!(state, LaunchState::Exited(_)) => {
-                programs.insert(*launch_id);
-            }
-            _ => {}
-        }
-    }
-    let mut stale_windows: Vec<WindowId> = announced_windows
-        .iter()
-        .filter(|id| !windows.contains(*id))
-        .copied()
+            | CompositorEvent::PopupCreated { window_id, .. } => Some(*window_id),
+            _ => None,
+        })
         .collect();
-    stale_windows.sort_unstable();
-    let mut stale_programs: Vec<(u64, String)> = live_programs
-        .iter()
-        .filter(|(id, _)| !programs.contains(*id))
-        .map(|(id, name)| (*id, name.clone()))
-        .collect();
-    stale_programs.sort_unstable();
-    (stale_windows, stale_programs)
+    let mut stale: Vec<WindowId> = announced.difference(&named).copied().collect();
+    stale.sort_unstable();
+    stale
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn app_state(launch_id: u64, state: LaunchState) -> CompositorEvent {
-        CompositorEvent::AppState {
-            launch_id,
-            name: format!("app {launch_id}"),
-            state,
-        }
-    }
-
     #[test]
-    fn stale_entries_are_what_the_client_shows_but_the_snapshot_lacks() {
-        let announced = HashSet::from([1, 2, 3, 4]);
-        let live = HashMap::from([
-            (10, "app 10".to_string()),
-            (11, "app 11".to_string()),
-            (12, "app 12".to_string()),
-        ]);
-        let snapshot = vec![
-            CompositorEvent::WindowCreated {
-                window_id: 1,
-                title: String::new(),
-                app_id: String::new(),
-                width: 1,
-                height: 1,
-            },
-            CompositorEvent::PopupCreated {
-                window_id: 3,
-                parent_id: 1,
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
-            // New since the client last heard: not stale, just announced by the replay.
-            CompositorEvent::WindowCreated {
-                window_id: 5,
-                title: String::new(),
-                app_id: String::new(),
-                width: 1,
-                height: 1,
-            },
-            app_state(10, LaunchState::Running),
-            app_state(12, LaunchState::Exited(0)),
-        ];
-
-        let (windows, programs) = stale_entries(&announced, &live, &snapshot);
-        assert_eq!(windows, vec![2, 4]);
+    fn stale_windows_are_what_the_client_shows_but_the_snapshot_lacks() {
+        let window = |window_id| CompositorEvent::WindowCreated {
+            window_id,
+            title: String::new(),
+            app_id: String::new(),
+            width: 1,
+            height: 1,
+        };
+        let popup = CompositorEvent::PopupCreated {
+            window_id: 3,
+            parent_id: 1,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        // Window 5 is new since the client last heard: not stale, just announced.
+        let snapshot = [window(1), popup, window(5)];
         assert_eq!(
-            programs,
-            vec![(11, "app 11".to_string()), (12, "app 12".to_string())]
+            stale_windows(&HashSet::from([1, 2, 3, 4]), &snapshot),
+            [2, 4]
         );
     }
 }

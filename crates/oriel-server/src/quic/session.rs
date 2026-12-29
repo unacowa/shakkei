@@ -109,7 +109,6 @@ pub(super) async fn run_display_session(
     selected_codec: VideoCodec,
     enable_audio_bridge: bool,
     initial_scale: f64,
-    start_detached: bool,
     transfer_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) -> Result<()> {
     let remote = conn.remote_address();
@@ -210,27 +209,6 @@ pub(super) async fn run_display_session(
     };
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
-    let wallet_status_task = {
-        let mut wallet_rx = shared.wallet.subscribe();
-        let out_tx = out_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                let snap = wallet_rx.borrow_and_update().clone();
-                if out_tx
-                    .send(ControlMessage::SecretsStatus {
-                        state: snap.state,
-                        error: snap.error,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                if wallet_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
     let (limits_tx, limits_rx) = watch::channel(oriel_proto::StreamLimits::default());
     let streaming_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
     let mut fwd = EventForwarder::new(
@@ -238,15 +216,12 @@ pub(super) async fn run_display_session(
         selected_codec,
         Arc::clone(&shared.xfer_owner),
         out_tx.clone(),
-        Arc::clone(&shared.detached_windows),
-        start_detached,
         limits_rx,
         Arc::clone(&streaming_limiter),
         active_audio_streams,
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
-    let mut client_enabled_tracing = false;
     let loop_res: Result<()> = async {
     loop {
         let next_popup_refresh = fwd.next_popup_refresh();
@@ -482,8 +457,8 @@ pub(super) async fn run_display_session(
                             let _ = out_tx.send(ControlMessage::AppList { apps });
                         });
                     }
-                    Some(ControlMessage::LaunchApp { launch_id, name, exec }) => {
-                        let _ = cmd_tx.send(CompositorCommand::LaunchApp { launch_id, name, exec });
+                    Some(ControlMessage::LaunchApp { exec }) => {
+                        let _ = cmd_tx.send(CompositorCommand::LaunchApp { exec });
                     }
                     Some(ControlMessage::PauseTransfer { offer_id, path, paused }) => {
                         // The client's file, read through this server's transfer mount.
@@ -493,9 +468,6 @@ pub(super) async fn run_display_session(
                             path,
                         };
                         oriel_proto::transfers::set_paused_file(conn.stable_id(), &file, paused);
-                    }
-                    Some(ControlMessage::TerminateApp { launch_id, force }) => {
-                        let _ = cmd_tx.send(CompositorCommand::TerminateApp { launch_id, force });
                     }
                     Some(ControlMessage::ColorScheme { scheme }) => {
                         let _ = color_scheme_tx.send(Some(scheme));
@@ -529,33 +501,6 @@ pub(super) async fn run_display_session(
                     }) => {
                         fwd.frame_arrived(window_id, pts_ns, first_ns, last_ns);
                     }
-                    Some(ControlMessage::SetTracingAllowed { allowed }) => {
-                        oriel_proto::live_trace::set_allowed(allowed);
-                        client_enabled_tracing = allowed;
-                        info!(allowed, "live tracing permission updated by client");
-                    }
-                    Some(ControlMessage::MarkIssue) => {
-                        let seq = oriel_proto::live_trace::mark_issue();
-                        info!(seq, "user marked issue");
-                    }
-                    Some(ControlMessage::StartSecretsService) => {
-                        let wallet = Arc::clone(&shared.wallet);
-                        tokio::spawn(async move {
-                            wallet.start().await;
-                        });
-                    }
-                    Some(ControlMessage::StopSecretsService) => {
-                        let wallet = Arc::clone(&shared.wallet);
-                        tokio::spawn(async move {
-                            wallet.stop().await;
-                        });
-                    }
-                    Some(ControlMessage::DetachWindow { window_id }) => {
-                        fwd.detach_window(&mut send, window_id).await?;
-                    }
-                    Some(ControlMessage::AttachWindow { window_id }) => {
-                        fwd.attach_window(&mut send, &cmd_tx, window_id).await?;
-                    }
                     Some(ControlMessage::ResendWindow { window_id }) => {
                         fwd.resend_window(&mut send, &cmd_tx, window_id).await?;
                     }
@@ -572,10 +517,6 @@ pub(super) async fn run_display_session(
     .await;
 
     // Stop sending notifications here first: ones posted from now on wait for the next client.
-    wallet_status_task.abort();
-    if client_enabled_tracing {
-        oriel_proto::live_trace::set_allowed(false);
-    }
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);

@@ -1,6 +1,5 @@
 //! Accepts connections and lets in those that authenticate.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,8 +8,8 @@ use oriel_proto::xfer::XferOwner;
 use oriel_proto::xfer_fuse::XferMount;
 use oriel_proto::{
     read_control_message_max, read_protocol_preamble, write_control_message, ClientRole,
-    ControlMessage, PeerProtocol, VideoCodec, WindowId, AUTH_REASON_TAKEN,
-    CLOSE_CODE_PROTOCOL_MISMATCH, MAX_AUTH_FRAME_BYTES, PROTOCOL_VERSION,
+    ControlMessage, PeerProtocol, VideoCodec, AUTH_REASON_TAKEN, CLOSE_CODE_PROTOCOL_MISMATCH,
+    MAX_AUTH_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use quinn::{Endpoint, VarInt};
 use tokio::sync::mpsc;
@@ -43,12 +42,7 @@ pub(super) struct Shared {
     pub(super) xfer_owner: Arc<XferOwner>,
     /// Where files offered by the display client are presented; `None` without FUSE.
     pub(super) xfer_mount: Option<Arc<XferMount>>,
-    /// Optional Oriel-hosted secrets daemon on the host user bus.
-    pub(super) wallet: Arc<crate::wallet::WalletManager>,
     pub(super) desktop: oriel_desktop::Desktop,
-    /// GUI windows currently detached from the display client; remembered across
-    /// disconnects/reconnects until reattached or closed.
-    pub(super) detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
 }
 
 /// Handle incoming authenticated client sessions on an endpoint from [`bind_endpoint`].
@@ -58,7 +52,6 @@ pub async fn run_server(
     comp_handle: CompositorHandle,
     event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
-    wallet: Arc<crate::wallet::WalletManager>,
     desktop: oriel_desktop::Desktop,
 ) -> Result<()> {
     run_server_with_limits(
@@ -67,7 +60,6 @@ pub async fn run_server(
         comp_handle,
         event_rx,
         xfer_mount,
-        wallet,
         desktop,
         AuthLimits::default(),
     )
@@ -81,7 +73,6 @@ pub async fn run_server_with_limits(
     comp_handle: CompositorHandle,
     mut event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
-    wallet: Arc<crate::wallet::WalletManager>,
     desktop: oriel_desktop::Desktop,
     auth_limits: AuthLimits,
 ) -> Result<()> {
@@ -110,9 +101,7 @@ pub async fn run_server_with_limits(
         display: Arc::new(Mutex::new(DisplaySlot::default())),
         xfer_owner: Arc::new(XferOwner::new()),
         xfer_mount,
-        wallet,
         desktop,
-        detached_windows: Arc::default(),
     });
     while let Some(incoming) = endpoint.accept().await {
         let pending = match PendingAuth::admit(&shared.pending_auth, &shared.auth_limits, &incoming)
@@ -150,7 +139,6 @@ struct Authenticated {
     supported_codecs: Vec<VideoCodec>,
     enable_audio_bridge: bool,
     initial_scale: f64,
-    start_detached: bool,
 }
 
 async fn handle_connection(
@@ -177,7 +165,6 @@ async fn handle_connection(
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
-        start_detached,
     }) = authenticated
     else {
         return Ok(());
@@ -222,7 +209,6 @@ async fn handle_connection(
         selected_codec,
         enable_audio_bridge,
         initial_scale,
-        start_detached,
         transfer_limiter,
     )
     .await;
@@ -292,27 +278,19 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
     .map_err(timed_out)??
     .context("control stream closed before AuthRequest")?;
 
-    let (token, supported_codecs, enable_audio_bridge, initial_scale, start_detached) =
-        match auth_msg {
-            ControlMessage::AuthRequest {
-                token,
-                role: ClientRole::Display,
-                supported_codecs,
-                enable_audio_bridge,
-                initial_scale,
-                start_detached,
-            } => (
-                token,
-                supported_codecs,
-                enable_audio_bridge,
-                initial_scale,
-                start_detached,
-            ),
-            other => {
-                warn!(?other, "unexpected initial control message");
-                return Ok(None);
-            }
-        };
+    let (token, supported_codecs, enable_audio_bridge, initial_scale) = match auth_msg {
+        ControlMessage::AuthRequest {
+            token,
+            role: ClientRole::Display,
+            supported_codecs,
+            enable_audio_bridge,
+            initial_scale,
+        } => (token, supported_codecs, enable_audio_bridge, initial_scale),
+        other => {
+            warn!(?other, "unexpected initial control message");
+            return Ok(None);
+        }
+    };
 
     let client_fp = peer_cert_fingerprint(&conn);
     let refusal = match consume_token(&shared.valid_tokens, &token, client_fp.as_deref()) {
@@ -339,7 +317,6 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
-        start_detached,
     }))
 }
 

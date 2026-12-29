@@ -56,7 +56,6 @@ pub(super) fn spawn_bidi_stream_acceptor(
                         )
                         .await;
                     }
-                    Ok(BidiStreamHeader::Reserved) => warn!("unknown kind of stream"),
                     Err(err) => warn!(error = %err, "failed to read BidiStreamHeader"),
                 }
             });

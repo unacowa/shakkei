@@ -19,7 +19,6 @@ use crate::gpu::{CompositeLayer, FramePixels};
 use crate::windows::{self};
 
 use super::blit::{blit_rgba_over, blit_rgba_over_scaled};
-use super::launches::claim_launch_for_window;
 use super::surface_tree::{
     clamp_window_geometry, surface_logical_size, surface_logical_size_from_states,
 };
@@ -490,22 +489,12 @@ impl AppState {
             pixels: composite,
         };
 
-        let scale_factor = tracked.scale_factor;
         let announcing = !announced;
         if announcing {
             let (title, app_id) = toplevel_names(root_surface);
             self.ledger.set_names(window_id, title, app_id);
         }
-        let (display_handle, launched_apps) = (&self.display_handle, &mut self.launched_apps);
-        let events = self
-            .ledger
-            .commit(window_id, new_frame, damage, scale_factor, || {
-                let client_pid = root_surface
-                    .client()
-                    .and_then(|c| c.get_credentials(display_handle).ok())
-                    .map(|creds| creds.pid);
-                claim_launch_for_window(launched_apps, client_pid, window_id)
-            });
+        let events = self.ledger.commit(window_id, new_frame, damage);
         self.tell(events);
         if announcing && self.ledger.is_announced(window_id) {
             // Its own relationship, and those of the dialogs that waited for it.

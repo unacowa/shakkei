@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use oriel_proto::text_input::TextField;
-use oriel_proto::{FrameRect, LaunchState, WindowId};
+use oriel_proto::{FrameRect, WindowId};
 
 use crate::damage::FrameDamage;
 use crate::gpu::FramePixels;
@@ -88,12 +88,6 @@ pub enum CompositorEvent {
         window_id: WindowId,
         field: Option<TextField>,
     },
-    WindowConfigured {
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        scale_factor: f64,
-    },
     WindowClosed {
         window_id: WindowId,
     },
@@ -168,16 +162,6 @@ pub enum CompositorEvent {
         serial: u64,
         text: String,
     },
-    AppState {
-        launch_id: u64,
-        name: String,
-        state: LaunchState,
-    },
-    /// See [`ControlMessage::AppWindow`](oriel_proto::ControlMessage::AppWindow).
-    AppWindow {
-        launch_id: u64,
-        window_id: WindowId,
-    },
     /// See [`ControlMessage::ActivateWindow`](oriel_proto::ControlMessage::ActivateWindow).
     ActivateWindow {
         window_id: WindowId,
@@ -223,7 +207,6 @@ impl CompositorEvent {
             | Self::PopupRepositioned { .. }
             | Self::SetDecorationMode { .. }
             | Self::TextField { .. }
-            | Self::WindowConfigured { .. }
             | Self::WindowClosed { .. }
             | Self::CursorUpdate { .. }
             | Self::CursorBitmap { .. }
@@ -231,8 +214,6 @@ impl CompositorEvent {
             | Self::TabletToolCursorBitmap { .. }
             | Self::ClipboardOffer { .. }
             | Self::PrimarySelectionText { .. }
-            | Self::AppState { .. }
-            | Self::AppWindow { .. }
             | Self::IdleInhibit { .. } => Replay::State,
             Self::FrameCommitted { window_id, .. } => Replay::Picture {
                 popup: false,
@@ -293,17 +274,6 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 window_id: id,
                 parent_id: dialog_of.parent_id,
                 modal: dialog_of.modal,
-            },
-            Event::Resized {
-                id,
-                width,
-                height,
-                scale_factor,
-            } => Self::WindowConfigured {
-                window_id: id,
-                width,
-                height,
-                scale_factor,
             },
             Event::Asked { id, ask } => match ask {
                 Ask::Maximized(maximized) => Self::SetMaximized {
@@ -367,44 +337,16 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 bgra: Arc::unwrap_or_clone(frame.pixels.to_cpu_bgra()),
             },
             Event::Closed { id } => Self::WindowClosed { window_id: id },
-            Event::Program {
-                launch_id,
-                name,
-                state,
-            } => Self::AppState {
-                launch_id,
-                name,
-                state,
-            },
-            Event::ProgramWindow { launch_id, id } => Self::AppWindow {
-                launch_id,
-                window_id: id,
-            },
         }
     }
 }
 
 impl AppState {
     /// Events that bring a freshly connected (or resyncing) client up to date: every
-    /// running app, and every window and popup.
+    /// window and popup, and what else the client was told of the session.
     pub(super) fn snapshot_events(&self) -> Vec<CompositorEvent> {
-        let mut events = Vec::new();
-        for app in self.launched_apps.values() {
-            if !matches!(app.state, LaunchState::Exited(_)) {
-                events.push(CompositorEvent::AppState {
-                    launch_id: app.launch_id,
-                    name: app.name.clone(),
-                    state: app.state,
-                });
-                if let Some(window_id) = app.linked_window_id {
-                    events.push(CompositorEvent::AppWindow {
-                        launch_id: app.launch_id,
-                        window_id,
-                    });
-                }
-            }
-        }
-        events.extend(self.ledger.snapshot().into_iter().map(Into::into));
+        let mut events: Vec<CompositorEvent> =
+            self.ledger.snapshot().into_iter().map(Into::into).collect();
         events.extend(self.sent_cursor.clone());
         let tools = self.tablet_tools.values();
         events.extend(tools.filter_map(|tool| tool.sent_cursor.clone()));

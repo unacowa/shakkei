@@ -40,23 +40,6 @@ pub(super) fn spawn_audio_datagram_reader(
     })
 }
 
-/// Play an audio stream until it ends.
-pub(super) async fn play_stream(mut stream: quinn::RecvStream) {
-    let sink = match AudioPlaybackSink::new() {
-        Ok(sink) => sink,
-        Err(err) => {
-            warn!(error = %err, "client audio playback unavailable");
-            return;
-        }
-    };
-    while let Ok(Some((hdr, payload))) = read_audio_packet(&mut stream).await {
-        if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
-            warn!(error = %err, "audio playback push error");
-            break;
-        }
-    }
-}
-
 /// Play the audio stream of one app until it ends. Its datagrams find it in `audio_sinks`.
 pub(super) async fn play_app_stream(
     mut stream: quinn::RecvStream,

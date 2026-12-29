@@ -4,9 +4,7 @@ use std::os::unix::io::OwnedFd;
 
 use oriel_proto::selection::ReceivedClipboard;
 use oriel_proto::text_input::TextInputEdit;
-use oriel_proto::{
-    config, LaunchState, TabletToolFrame, TabletToolType, WindowId, WINDOW_LAUNCH_ID_BASE,
-};
+use oriel_proto::{config, TabletToolFrame, TabletToolType, WindowId};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::{FilterResult, Keycode};
 use smithay::input::pointer::{ButtonEvent, MotionEvent};
@@ -163,22 +161,17 @@ pub enum CompositorCommand {
         clip: ReceivedClipboard,
         fetch: SelectionFetcher,
     },
+    /// See [`oriel_proto::ControlMessage::LaunchApp`].
     LaunchApp {
-        launch_id: u64,
-        name: Option<String>,
         exec: String,
-    },
-    TerminateApp {
-        launch_id: u64,
-        force: bool,
     },
     /// Reply with the open windows, for `oriel-server windows`.
     ListWindows {
         reply: tokio::sync::oneshot::Sender<Vec<WindowInfo>>,
     },
+    /// The launch with process group `pgid` exited.
     AppExited {
-        launch_id: u64,
-        code: i32,
+        pgid: i32,
     },
     /// Reply with the events that describe the current session state (see
     /// `snapshot_events`) and emit [`CompositorEvent::SnapshotTaken`] on the event stream.
@@ -186,11 +179,10 @@ pub enum CompositorCommand {
         sync_id: u64,
         reply: tokio::sync::oneshot::Sender<Vec<CompositorEvent>>,
     },
-    /// Reply with the events needed to re-create and paint a single announced window
-    /// (and any of its open popups) when a client reattaches it.
-    SnapshotWindow {
+    /// Reply with the picture of a window or popup, for a client that could not decode it.
+    Picture {
         window_id: WindowId,
-        reply: tokio::sync::oneshot::Sender<Vec<CompositorEvent>>,
+        reply: tokio::sync::oneshot::Sender<Option<CompositorEvent>>,
     },
     /// Release every held pointer button and key and clear keyboard focus, e.g. when the
     /// client that was driving input goes away mid-press.
@@ -580,34 +572,13 @@ impl AppState {
                     let _ = xwm.new_selection(SelectionTarget::Primary, Some(mimes));
                 }
             }
-            CompositorCommand::LaunchApp {
-                launch_id,
-                name,
-                exec,
-            } => self.launch_app(launch_id, name, exec),
+            CompositorCommand::LaunchApp { exec } => self.launch_app(&exec),
             CompositorCommand::ListWindows { reply } => {
                 let _ = reply.send(self.list_windows());
             }
-            CompositorCommand::TerminateApp { launch_id, force } => {
-                if launch_id >= WINDOW_LAUNCH_ID_BASE {
-                    let wid = launch_id & !WINDOW_LAUNCH_ID_BASE;
-                    if let Some(tracked) = self.windows.get(&wid) {
-                        if let Some(toplevel) = tracked.window.toplevel() {
-                            toplevel.send_close();
-                        }
-                    } else if let Some(xwin) = self.x11_windows.get(&wid) {
-                        let _ = xwin.surface.close();
-                    }
-                } else if let Some(app) = self.launched_apps.get(&launch_id) {
-                    if !matches!(app.state, LaunchState::Exited(_)) && app.pgid > 0 {
-                        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-                        unsafe {
-                            libc::kill(-app.pgid, sig);
-                        }
-                    }
-                }
+            CompositorCommand::AppExited { pgid } => {
+                self.launched_groups.remove(&pgid);
             }
-            CompositorCommand::AppExited { launch_id, code } => self.app_exited(launch_id, code),
             CompositorCommand::Snapshot { sync_id, reply } => {
                 // The marker goes out on the shared event stream at the exact point the
                 // snapshot is taken, so the requesting connection can tell which streamed
@@ -618,9 +589,8 @@ impl AppState {
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
             }
-            CompositorCommand::SnapshotWindow { window_id, reply } => {
-                let events = self.ledger.snapshot_of(window_id);
-                let _ = reply.send(events.into_iter().map(Into::into).collect());
+            CompositorCommand::Picture { window_id, reply } => {
+                let _ = reply.send(self.ledger.picture_of(window_id).map(Into::into));
             }
             CompositorCommand::NotificationClicked {
                 pid,

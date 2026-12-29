@@ -219,7 +219,6 @@ mod tests {
     use crate::resync::Resync;
     use crate::resync::Step;
     use oriel_proto::FrameRect;
-    use oriel_proto::LaunchState;
 
     fn test_frame_event(window_id: WindowId, bytes: Arc<Vec<u8>>) -> CompositorEvent {
         let rect = FrameRect {
@@ -430,11 +429,7 @@ mod tests {
         let evicted_weak = Arc::downgrade(&evicted);
         bus.publish(test_frame_event(9, evicted));
         for i in 0..8 {
-            bus.publish(CompositorEvent::AppState {
-                launch_id: i,
-                name: "x".into(),
-                state: LaunchState::Running,
-            });
+            bus.publish(CompositorEvent::StartMove { window_id: i });
         }
         assert!(matches!(
             sub.recv().await,
@@ -442,11 +437,11 @@ mod tests {
         ));
         bus.prune_orphaned_frames();
         assert!(evicted_weak.upgrade().is_none());
-        // Drain the 4 remaining buffered AppState messages before testing recovery.
+        // Drain the 4 remaining buffered events before testing recovery.
         for _ in 0..4 {
             assert!(matches!(
                 sub.recv().await.unwrap(),
-                CompositorEvent::AppState { .. }
+                CompositorEvent::StartMove { .. }
             ));
         }
         let recovered = Arc::new(vec![11u8; 64]);
