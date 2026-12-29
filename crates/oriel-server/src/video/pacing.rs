@@ -25,10 +25,13 @@ use super::link_rate::LinkRate;
 use super::quality::{VideoQualityInput, VideoQualityState};
 use super::VideoSettings;
 
-/// Maximum number of unacknowledged video frames allowed in flight per window.
-/// Allows 60 FPS encode/send/decode overlap on heavy panning or rotating frames while keeping
-/// latency bounded.
-pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 3;
+/// The most frames of a window that the client has received and not decoded yet. Allows
+/// receiving and decoding to overlap at 60 fps, and keeps what waits for the decoder short.
+const MAX_UNDECODED_FRAMES: usize = 3;
+
+/// Frames of a window that may be on their way at once, however short the round trip: encoding,
+/// sending and decoding overlap.
+const LEAST_FRAMES_UNDERWAY: usize = 3;
 
 pub(crate) fn prune_acked_pts(in_flight_pts: &mut VecDeque<u64>, acked_pts: u64) {
     while in_flight_pts.front().is_some_and(|&pts| pts <= acked_pts) {
@@ -274,7 +277,7 @@ impl Pacer {
                 arrived_undecoded(&self.refinement_pts, &link, self.window_id),
             )
         };
-        undecoded.saturating_add(more) >= MAX_IN_FLIGHT_FRAMES
+        undecoded.saturating_add(more) >= MAX_UNDECODED_FRAMES
             || underway >= self.max_frames_per_round_trip
     }
 
@@ -305,7 +308,7 @@ impl Pacer {
             frames_per_round_trip(
                 self.net_min_rtt,
                 2,
-                MAX_IN_FLIGHT_FRAMES,
+                LEAST_FRAMES_UNDERWAY,
                 self.max_frames_per_round_trip,
             )
         }
@@ -474,11 +477,14 @@ mod tests {
     #[test]
     fn long_round_trips_allow_more_frames_on_their_way() {
         let ms = Duration::from_millis;
-        assert_eq!(frames_per_round_trip(ms(2), 2, MAX_IN_FLIGHT_FRAMES, 8), 3);
+        assert_eq!(frames_per_round_trip(ms(2), 2, LEAST_FRAMES_UNDERWAY, 8), 3);
         assert_eq!(frames_per_round_trip(ms(2), 1, 2, 8), 2);
-        assert_eq!(frames_per_round_trip(ms(45), 2, MAX_IN_FLIGHT_FRAMES, 8), 5);
         assert_eq!(
-            frames_per_round_trip(ms(120), 2, MAX_IN_FLIGHT_FRAMES, 8),
+            frames_per_round_trip(ms(45), 2, LEAST_FRAMES_UNDERWAY, 8),
+            5
+        );
+        assert_eq!(
+            frames_per_round_trip(ms(120), 2, LEAST_FRAMES_UNDERWAY, 8),
             8
         );
     }
