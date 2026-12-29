@@ -333,8 +333,13 @@ pub(super) fn pack_vram_rows(
     }
     pool::par_run_scoped(jobs);
 
-    for ((row, base), slot) in rows.into_iter().zip(slots) {
-        let packed = slot.into_inner().unwrap().unwrap();
+    let packed_rows: Vec<PackedRow> = slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect();
+    let bytes = packed_rows.iter().map(|r| r.out.tiles.bytes.len()).sum();
+    out.tiles.bytes.reserve(bytes);
+    for ((row, base), packed) in rows.into_iter().zip(packed_rows) {
         tiles[base..base + cols].copy_from_slice(&packed.tiles);
         for tile in &dirty[row] {
             spectral.remove(&tile.tidx);
