@@ -1026,8 +1026,9 @@ async fn open_video(conn: &quinn::Connection) -> quinn::SendStream {
 /// then comes, and gives up asking when that never helps.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_client_asks_again_for_a_window_it_cannot_decode() {
+    use oriel_codec::smart_tile::SmartTileEncoder;
     use oriel_proto::ControlMessage;
-    use oriel_proto::{smart_tile::SmartTileEncoder, write_control_message, write_video_frame};
+    use oriel_proto::{write_control_message, write_video_frame};
 
     let server = FakeServer::new();
     let (ui_tx, ui_rx) = create_ui_channel();
@@ -1123,7 +1124,8 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
 /// The same for a popup, whose frames come over the control stream.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_client_asks_again_for_a_popup_it_cannot_decode() {
-    use oriel_proto::{smart_tile::SmartTileEncoder, write_control_message, ControlMessage};
+    use oriel_codec::smart_tile::SmartTileEncoder;
+    use oriel_proto::{write_control_message, ControlMessage};
 
     let server = FakeServer::new();
     let (ui_tx, ui_rx) = create_ui_channel();

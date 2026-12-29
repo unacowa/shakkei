@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use oriel_proto::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
-use oriel_proto::smart_tile::vram::{ExportedDmabufTexture, GpuTextureFrame};
+use oriel_codec::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
+use oriel_codec::smart_tile::vram::{ExportedDmabufTexture, GpuTextureFrame};
 use smithay::backend::allocator::dmabuf::{
     Dmabuf, DmabufFlags, DmabufMapping, DmabufMappingMode, DmabufSyncFlags,
 };
@@ -1372,7 +1372,7 @@ mod tests {
     use super::*;
     use crate::damage::FrameDamage;
     use crate::media::WindowVideoEncoder;
-    use oriel_proto::smart_tile::SmartTileDecoder;
+    use oriel_codec::smart_tile::SmartTileDecoder;
     use oriel_proto::VideoCodec;
     use smithay::backend::renderer::sync::Fence as _;
     use std::os::fd::AsRawFd;

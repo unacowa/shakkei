@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::stats;
 use anyhow::{bail, Context, Result};
+use oriel_codec::smart_tile::packet_codec;
 use oriel_proto::config;
-use oriel_proto::smart_tile::packet_codec;
 use oriel_proto::{
     is_valid_accent_color, is_valid_button_layout, read_audio_packet, read_control_message,
     read_stream_header, read_video_frame_timed, write_audio_packet, write_control_message,

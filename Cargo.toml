@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/oriel-codec",
     "crates/oriel-proto",
     "crates/oriel-server",
     "crates/oriel-client",
@@ -32,7 +33,6 @@ todo = "warn"
 [workspace.dependencies]
 anyhow = "1.0"
 ash = "0.38"
-bytes = "1.7"
 bytemuck = { version = "1.22", features = ["derive"] }
 calloop = "0.14"
 clap = { version = "4.5", features = ["derive"] }
@@ -60,4 +60,5 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
 zbus = "5"
-oriel-proto = { path = "crates/oriel-proto", default-features = false }
+oriel-proto = { path = "crates/oriel-proto" }
+oriel-codec = { path = "crates/oriel-codec", default-features = false }

@@ -1983,6 +1983,7 @@ dependencies = [
  "libc",
  "lz4_flex",
  "opus",
+ "oriel-codec",
  "oriel-proto",
  "pipewire",
  "quinn",
@@ -2001,18 +2002,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-proto"
+name = "oriel-codec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
  "bytemuck",
- "bytes",
  "cc",
- "fuser",
  "libc",
  "lz4_flex",
  "pollster",
+ "tokio",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "oriel-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fuser",
+ "libc",
  "postcard",
  "quinn",
  "rcgen",
@@ -2023,7 +2034,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "wgpu",
  "zbus",
 ]
 
@@ -2039,6 +2049,7 @@ dependencies = [
  "lz4_flex",
  "opus",
  "oriel-client",
+ "oriel-codec",
  "oriel-proto",
  "pipewire",
  "quinn",

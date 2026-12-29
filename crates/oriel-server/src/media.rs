@@ -5,7 +5,7 @@
 //!   (Intra I-tiles & Inter residual P-tiles with alpha support), and Golomb-Rice lossless idle refinement.
 
 use anyhow::Result;
-use oriel_proto::smart_tile::{
+use oriel_codec::smart_tile::{
     xor_encode_row, PendingPicture, RefreshStage, SmartTileEncoder, DEFAULT_REFRESH_CHUNK_TILES,
     DEFAULT_REFRESH_MAX_BYTES,
 };
@@ -188,7 +188,7 @@ impl WindowVideoEncoder {
         }
     }
 
-    pub fn last_frame_stats(&self) -> oriel_proto::smart_tile::EncodeFrameStats {
+    pub fn last_frame_stats(&self) -> oriel_codec::smart_tile::EncodeFrameStats {
         match self {
             Self::Lz4Delta(_) => Default::default(),
             Self::SmartTile(enc) => enc.last_frame_stats(),

@@ -1,0 +1,37 @@
+# Architecture
+
+One server process per Unix user is that user's graphical session: a Wayland compositor that
+has no screen, and sends each window to a client, which shows it as an ordinary local window.
+Server and client are always the same version.
+
+## Crates
+
+| Crate | Does | Must not know |
+|---|---|---|
+| `oriel-codec` | Pixels in, packets out, and back | Wayland, the network, windows, the settings file |
+| `oriel-proto` | What server and client say to each other; file transfer, settings, tracing | the codec, Smithay |
+| `oriel-server` | The compositor, the session around it, and sending | the client |
+| `oriel-client` | Local windows, input, and receiving | the server, Smithay |
+
+"Must not know" is the reason a crate is separate: a change that breaks it is a design change.
+A part that cannot say in a line what it must not know is a module, not a crate.
+
+## Rules
+
+- **The compositor is one thread that owns its state.** No locks around it and no second thread
+  that reads it. Other work gets values over a channel.
+- **Compositor and sending meet in few places.** The compositor emits events and pictures and
+  takes commands. It does not know quinn. Nothing of Smithay crosses except handles to frames.
+- **Protocol handlers connect, they do not decide.** Smithay needs them all on one type; what
+  they decide lives in parts that can be tested without a Wayland connection.
+- **Time and settings are passed in** to whatever decides quality, pacing or rate, so that a
+  simulated link can test it.
+- **What was sent can be sent again.** Every event is either state, which a snapshot for a new
+  or lagging client carries, or a one-off request, which is never dropped while one is pending.
+- **No layer for one implementation.** No trait, process or crate without a second user.
+- **No rules for single applications.**
+
+## The way of a picture
+
+commit → read back or map → composite → newest per window → encode → QUIC → decode → pace →
+newest per window → local commit. Each added step or thread switch costs latency: measure it.

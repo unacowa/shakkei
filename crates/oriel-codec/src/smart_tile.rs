@@ -6413,13 +6413,12 @@ impl SmartTileEncoder {
         self.slow_network = slow;
     }
 
-    /// Send changes of a large part of a GPU window as H.264 pictures instead of tiles.
+    /// Send changes of a large part of a GPU window as H.264 pictures instead of tiles. They have
+    /// the full size unless [`Self::set_half_size`] says otherwise.
     #[cfg(feature = "gpu-encoder")]
     pub fn set_h264(&mut self, enabled: bool) {
         self.h264_enabled = enabled;
         self.half_size_min_pixels = HALF_SIZE_MIN_PIXELS;
-        let default = crate::config::Config::DEFAULT.performance;
-        self.set_half_size(default.half_size_scroll(), default.preview_after());
     }
 
     /// When H.264 pictures have half the size. Scrolls of `scroll` pixels in a 60th of a second,
@@ -22413,6 +22412,7 @@ mod tests {
         let mut enc = SmartTileEncoder::new();
         enc.enable_test_clock();
         enc.set_h264(true);
+        enc.set_half_size(Some(250.0), Some(Duration::from_millis(200)));
         enc.set_background_pictures(background);
         // A packet whose picture was still being encoded when the next frame came, and its size.
         let mut late: Option<(PendingPicture, u32, u32)> = None;
@@ -26111,6 +26111,8 @@ mod tests {
             dyn FnMut(&mut SmartTileEncoder, &[u8], u8) -> SmartTilePacket,
         >| {
             let mut enc = SmartTileEncoder::new();
+            // Page switches a second apart are not motion, however fast this machine is.
+            enc.enable_test_clock();
             let mut dec = SmartTileDecoder::new();
 
             let p0 = enc_fn(&mut enc, &page0, 75);
@@ -26183,6 +26185,7 @@ mod tests {
 
             // Interruption safety: switch to page2 (SpectralBase pending), then immediately switch
             // to page3 BEFORE Pass 2 lands, then drain to lossless!
+            enc.advance_test_clock(Duration::from_secs(1));
             let p2 = enc_fn(&mut enc, &page2, 75);
             dec.decode(w, h, &p2.payload).unwrap();
             assert!(

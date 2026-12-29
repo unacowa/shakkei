@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use oriel_proto::smart_tile::{
+use oriel_codec::smart_tile::{
     decompress_lz4_bounded, validate_frame_dims, xor_decode_row, SmartTileDecoder,
 };
 use oriel_proto::VideoCodec;

@@ -1,13 +1,11 @@
 //! Shared wire protocol and stream framing for Oriel.
 
 pub mod config;
-mod h264;
 pub mod heap;
 pub mod live_trace;
 pub mod rate_limit;
 pub mod resources;
 pub mod selection;
-pub mod smart_tile;
 pub mod text_input;
 pub mod transfers;
 pub mod xfer;

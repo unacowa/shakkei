@@ -4,6 +4,9 @@ Rootless, low-latency remote GUI Linux application streamer with video and bidir
 
 ## Architecture
 
+What each part must not know, and why, is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+- **`oriel-codec`**: The picture codec (SmartTile and H.264): pixels in, packets out.
 - **`oriel-proto`**: Shared wire protocol, stream framing, and ephemeral TLS/token handshake types.
 - **`oriel-server`**: Headless Wayland compositor (`smithay`) with embedded `Xwayland` (`X11Wm`) for remote X11 apps, pure-Rust XOR-delta + LZ4 video encoder, virtual sink and source in the user's PipeWire, and QUIC server. Apps get GPU acceleration (OpenGL, Vulkan, Xwayland glamor) through `linux-dmabuf` on the first hardware render node EGL reports; pick another with `--render-node /dev/dri/renderD129` or turn it off with `--no-gpu` (both also accepted by `attach` when it starts a new server). Explicit sync (`linux-drm-syncobj`) is offered when the kernel driver supports it. Without `libEGL` or a usable GPU, apps fall back to software rendering.
   The server is the user's graphical session, as other compositors are ([systemd's description](https://systemd.io/DESKTOP_ENVIRONMENTS/)): it uses their D-Bus session bus, runtime directory and services, and refuses to start next to another graphical session. On the bus it serves `org.freedesktop.Notifications` itself: remote apps' notifications show on the client's desktop (the most recent wait for the next client while none is connected), and clicking one or its actions reaches the app. A click raises the app's window: the one it activates (`xdg-activation`, with the token it gets with the click or one of its own), else for a click on the notification itself its most recently focused window.
@@ -74,10 +77,10 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-`oriel-proto` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
+`oriel-codec` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
 `gpu-encoder` feature, which the server enables. Built on its own
 (`cargo build -p oriel-client`, as the flake does), the client leaves them out; a
-workspace build shares one `oriel-proto`, so its client includes them.
+workspace build shares one `oriel-codec`, so its client includes them.
 
 ## Usage
 

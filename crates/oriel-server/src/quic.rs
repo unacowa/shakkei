@@ -2275,8 +2275,8 @@ impl EventForwarder {
             .filter_map(|(&wid, st)| {
                 let stage = st.encoder.pending_refresh_stage()?;
                 let target_delay = match stage {
-                    oriel_proto::smart_tile::RefreshStage::FastDct => POPUP_STAGE1_REFRESH_DELAY,
-                    oriel_proto::smart_tile::RefreshStage::Lossless => full_quality_after(),
+                    oriel_codec::smart_tile::RefreshStage::FastDct => POPUP_STAGE1_REFRESH_DELAY,
+                    oriel_codec::smart_tile::RefreshStage::Lossless => full_quality_after(),
                 };
                 let stage_wait = target_delay.saturating_sub(st.last_update.elapsed());
                 let pace_wait = st.last_refresh_sent.map_or(Duration::ZERO, |t| {
@@ -3265,7 +3265,7 @@ struct OutgoingFrame {
     lost: bool,
     ack_wait_elapsed: Duration,
     ack_timed_out: bool,
-    enc_stats: oriel_proto::smart_tile::EncodeFrameStats,
+    enc_stats: oriel_codec::smart_tile::EncodeFrameStats,
 }
 
 impl OutgoingFrame {
@@ -3688,7 +3688,7 @@ async fn run_window_video_pipeline(
     };
     // A frame whose picture is still being encoded. Meanwhile the next frame is prepared.
     let mut pending: Option<OutgoingFrame> = None;
-    let mut refining_stage: Option<oriel_proto::smart_tile::RefreshStage> = None;
+    let mut refining_stage: Option<oriel_codec::smart_tile::RefreshStage> = None;
     // After a failed encode, the next frame's damage no longer describes what the encoder has.
     let mut damage_valid = true;
     // Changes of more than a megapixel take buffers of several times the window's size, which are
@@ -3732,8 +3732,8 @@ async fn run_window_video_pipeline(
             };
             if let Some(stage) = pending_stage {
                 let target_delay = match stage {
-                    oriel_proto::smart_tile::RefreshStage::FastDct => STAGE1_REFRESH_DELAY,
-                    oriel_proto::smart_tile::RefreshStage::Lossless => idle_refresh_delay,
+                    oriel_codec::smart_tile::RefreshStage::FastDct => STAGE1_REFRESH_DELAY,
+                    oriel_codec::smart_tile::RefreshStage::Lossless => idle_refresh_delay,
                 };
                 let wait = if refining_stage == Some(stage) {
                     Duration::ZERO

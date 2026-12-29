@@ -18,7 +18,7 @@
 use crate::gpu_buffers::{hold, is_held, GpuBuffers, Import, ImportState, Memory};
 use crate::link::{tinted, Look};
 use crate::window::ClientApp;
-use oriel_proto::smart_tile::{copy_frame, copy_rows};
+use oriel_codec::smart_tile::{copy_frame, copy_rows};
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface,
 };
