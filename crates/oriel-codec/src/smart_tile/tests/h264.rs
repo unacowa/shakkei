@@ -414,3 +414,98 @@ fn a_picture_inside_a_picture_is_refused() {
     dec.decode(SIZE, SIZE, &picture).unwrap();
     assert!(dec.decode(SIZE, SIZE, &picture.repeat(20_000)).is_err());
 }
+
+/// A slow scroll after a fast one: more tiles are blurred than one frame can sharpen, and all of
+/// them must get sharp while it goes on.
+#[test]
+fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping H.264 test: no wgpu adapter available");
+        return;
+    };
+    let (w, h) = (1920u32, 1280u32);
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    enc.set_h264(true);
+    enc.set_half_size(Some(250.0), None);
+    enc.pictures.half_size_min_pixels = 0;
+    let mut dec = SmartTileDecoder::new();
+    // Fine detail everywhere, which half the size cannot show.
+    let screen = |offset: u32| -> Vec<u8> {
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y + offset)));
+        pixels
+            .flat_map(|(x, y)| {
+                let n = ((x / 2).wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263))
+                    .wrapping_mul(1_274_126_177);
+                let v = (y / 16 % 128) as u8 + (n >> 25) as u8;
+                [v, v ^ 8, v / 2, 255]
+            })
+            .collect()
+    };
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let texture = |bgra: &[u8]| {
+        let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("slowing_scroll_tex"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        engine.queue().write_texture(
+            texture.as_image_copy(),
+            bgra,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+            hold: Some(Arc::new(())),
+        }
+    };
+    let mut offset = 0;
+    // How far off the picture is after each step.
+    let mut errors = Vec::new();
+    let (mut src, mut shown) = (Vec::new(), Vec::new());
+    for step in 0..18 {
+        offset += match step {
+            0 => 0,
+            1..8 => 300,
+            _ => 4,
+        };
+        src = screen(offset);
+        enc.advance_test_clock(Duration::from_millis(16));
+        let pkt = enc.encode_gpu_texture(&texture(&src), 90).unwrap();
+        shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+        assert_eq!(enc.pictures.in_fast_scroll, (4..10).contains(&step));
+        let off = shown.iter().zip(&src).map(|(a, b)| a.abs_diff(*b) as u64);
+        errors.push(off.sum::<u64>() as f64 / f64::from(w * h * 3));
+    }
+    eprintln!("off by {errors:.1?}");
+    let (sharp, blurred, now) = (errors[3], errors[9], errors[17]);
+    assert!(blurred > sharp * 2.0, "the fast scroll was not blurred");
+    assert!(now < sharp * 1.1, "still blurred: off by {now:.1}");
+    enc.advance_test_clock(Duration::from_millis(400));
+    while let Some(pkt) = enc.encode_lossless_refresh(4096, 8 << 20) {
+        shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+    }
+    assert!(shown == src, "not exact after a pause");
+}
