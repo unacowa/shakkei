@@ -163,6 +163,8 @@ impl WindowHandler for ClientApp {
             win.show(frame, &self.wl, self.gpu_buffers.as_mut());
         } else if first {
             win.show_blank(&self.wl, self.gpu_buffers.as_mut());
+        } else {
+            win.obey_geometry();
         }
 
         if non_size_changed || size_changed || first {
