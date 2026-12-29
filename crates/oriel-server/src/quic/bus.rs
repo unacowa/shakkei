@@ -19,15 +19,13 @@ enum BusEvent {
     Frame(Arc<std::sync::Mutex<Option<CompositorEvent>>>),
 }
 
-type FrameKey = (bool, WindowId);
-
 type FrameSlot = Arc<std::sync::Mutex<Option<CompositorEvent>>>;
 
 /// Broadcast hub that keeps control events ordered in a bounded ring buffer while
-/// coalescing unread window/popup frames to at most one latest frame per window.
+/// coalescing unread frames to at most one latest frame per window or popup.
 pub(super) struct EventBus {
     tx: broadcast::Sender<BusEvent>,
-    pending_frames: std::sync::Mutex<HashMap<FrameKey, FrameSlot>>,
+    pending_frames: std::sync::Mutex<HashMap<WindowId, FrameSlot>>,
 }
 
 impl EventBus {
@@ -87,12 +85,7 @@ impl EventBus {
     }
 
     pub(super) fn publish(&self, ev: CompositorEvent) {
-        let frame_key = match &ev {
-            CompositorEvent::FrameCommitted { window_id, .. } => Some((false, *window_id)),
-            CompositorEvent::PopupFrame { window_id, .. } => Some((true, *window_id)),
-            _ => None,
-        };
-        if let Some(key) = frame_key {
+        if let &CompositorEvent::FrameCommitted { window_id, .. } = &ev {
             if self.tx.receiver_count() == 0 {
                 self.clear_pending_if_idle();
                 return;
@@ -103,7 +96,7 @@ impl EventBus {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut replaced_old = None;
-                if let Some(existing) = map.get(&key) {
+                if let Some(existing) = map.get(&window_id) {
                     // Only coalesce in place when the slot is still reachable by a subscriber.
                     if Arc::strong_count(existing) > 1 {
                         let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
@@ -121,7 +114,7 @@ impl EventBus {
                 }
                 let _ = replaced_old;
                 let slot = Arc::new(std::sync::Mutex::new(Some(ev)));
-                let evicted = map.insert(key, Arc::clone(&slot));
+                let evicted = map.insert(window_id, Arc::clone(&slot));
                 (slot, evicted)
             };
             if let Some(old) = evicted_orphan {
@@ -134,17 +127,12 @@ impl EventBus {
         }
 
         if let CompositorEvent::WindowClosed { window_id } = &ev {
-            let removed_slots: Vec<FrameSlot> = {
-                let mut map = self
-                    .pending_frames
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                [false, true]
-                    .into_iter()
-                    .filter_map(|is_popup| map.remove(&(is_popup, *window_id)))
-                    .collect()
-            };
-            for slot in removed_slots {
+            let unread = self
+                .pending_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window_id);
+            if let Some(slot) = unread {
                 let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
         }
@@ -453,35 +441,6 @@ mod tests {
                 ..
             } => assert_eq!(got[0], 11),
             other => panic!("expected recovered frame, got: {other:?}"),
-        }
-
-        // PopupFrame coalescing also drops superseded buffers immediately.
-        let rect = FrameRect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
-        let popup_ev = |v: u8| CompositorEvent::PopupFrame {
-            window_id: 42,
-            width: 4,
-            height: 4,
-            logical_width: 4,
-            logical_height: 4,
-            geometry: rect,
-            input_bounds: rect,
-            opaque: FrameRect::NONE,
-            bgra: vec![v; 64],
-        };
-        bus.publish(popup_ev(1));
-        bus.publish(popup_ev(2));
-        match sub.recv().await.unwrap() {
-            CompositorEvent::PopupFrame {
-                window_id: 42,
-                bgra,
-                ..
-            } => assert_eq!(bgra[0], 2),
-            other => panic!("expected coalesced popup frame, got: {other:?}"),
         }
     }
 }

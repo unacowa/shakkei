@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use oriel_proto::rate_limit::RateLimiter;
@@ -20,7 +20,6 @@ use crate::video::{
 
 use super::messages::message_of;
 use super::offers::spawn_clipboard_worker;
-use super::popups::{PopupPictures, PopupShape};
 
 /// Forwards compositor events to one display client and tracks what that client has been
 /// told, so a snapshot can retract windows it missed the end of.
@@ -30,7 +29,6 @@ pub(super) struct EventForwarder {
     session_start: Instant,
     video_settings: VideoSettings,
     video_pipelines: HashMap<WindowId, WindowVideoPipeline>,
-    popups: PopupPictures,
     /// Windows and popups announced to the client and not closed since.
     announced_windows: HashSet<WindowId>,
     /// The session's clipboard offer and primary selection the client was last told, so
@@ -66,7 +64,6 @@ impl EventForwarder {
             session_start: Instant::now(),
             video_settings,
             video_pipelines: HashMap::new(),
-            popups: PopupPictures::new(selected_codec, video_settings.full_quality_after),
             announced_windows: HashSet::new(),
             told_clipboard: None,
             told_primary: None,
@@ -101,22 +98,6 @@ impl EventForwarder {
             self.forward(send, picture).await?;
         }
         Ok(())
-    }
-
-    /// The popup whose pending progressive refresh is due next, and how long until it is.
-    pub(super) fn next_popup_refresh(&self) -> Option<(WindowId, Duration)> {
-        self.popups.next_refresh()
-    }
-
-    pub(super) async fn send_popup_refresh(
-        &mut self,
-        send: &mut quinn::SendStream,
-        window_id: WindowId,
-    ) -> Result<()> {
-        match self.popups.refresh(window_id) {
-            Some(message) => write_control_message(send, &message).await,
-            None => Ok(()),
-        }
     }
 
     pub(super) fn ack_frame(&self, window_id: WindowId, pts_ns: u64) {
@@ -204,31 +185,11 @@ impl EventForwarder {
                     pixels,
                     damage,
                 };
-                self.pipeline(window_id).push_frame(frame);
+                // It has no place for a popup whose parent it does not have.
+                if self.announced_windows.contains(&window_id) {
+                    self.pipeline(window_id).push_frame(frame);
+                }
                 None
-            }
-            CompositorEvent::PopupFrame {
-                window_id,
-                width,
-                height,
-                logical_width,
-                logical_height,
-                geometry,
-                input_bounds,
-                opaque,
-                bgra,
-            } => {
-                let shape = PopupShape {
-                    width,
-                    height,
-                    logical_width,
-                    logical_height,
-                    geometry,
-                    input_bounds,
-                    opaque,
-                };
-                let known = self.announced_windows.contains(&window_id);
-                known.then(|| self.popups.show(window_id, shape, &bgra))
             }
             CompositorEvent::ClipboardOffer { offer_id, .. }
                 if self.told_clipboard.replace(offer_id) == Some(offer_id) =>
@@ -326,7 +287,6 @@ impl EventForwarder {
         if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
             pipeline.task.abort();
         }
-        self.popups.forget(window_id);
     }
 
     pub(super) fn shutdown(self) {

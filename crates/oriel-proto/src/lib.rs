@@ -595,23 +595,6 @@ pub enum ControlMessage {
         width: u32,
         height: u32,
     },
-    /// Server -> Client: encoded BGRA (`Argb8888`) pixel buffer for an `xdg_popup`,
-    /// using the session's negotiated `VideoCodec` (`SmartTile` by default).
-    PopupFrame {
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        /// The popup's window rectangle inside the frame; see [`VideoFrameHeader::geometry`].
-        geometry: FrameRect,
-        /// See [`VideoFrameHeader::input_bounds`].
-        input_bounds: FrameRect,
-        /// See [`VideoFrameHeader::opaque`].
-        opaque: FrameRect,
-        is_keyframe: bool,
-        bgra: Vec<u8>,
-    },
     /// Server -> Client: remote app requested interactive window move (`xdg_toplevel.move`).
     StartMove { window_id: WindowId },
     /// Server -> Client: remote app requested interactive window resize (`xdg_toplevel.resize`).

@@ -99,6 +99,7 @@ struct TestServer {
     addr: SocketAddr,
     fingerprint: String,
     tokens: oriel_server::quic::TokenMap,
+    events: mpsc::UnboundedSender<CompositorEvent>,
 }
 
 impl TestServer {
@@ -131,11 +132,12 @@ async fn start_server(limits: AuthLimits) -> TestServer {
     let addr = endpoint.local_addr().unwrap();
     let (cmd_tx, cmd_rx) = channel::channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    run_fake_compositor(cmd_rx, event_tx);
+    run_fake_compositor(cmd_rx, event_tx.clone());
     let server = TestServer {
         addr,
         fingerprint: creds.cert_sha256_hex.clone(),
         tokens: Arc::clone(&creds.valid_tokens),
+        events: event_tx,
     };
     let handle = CompositorHandle {
         socket_name: "wayland-test".into(),
@@ -669,6 +671,68 @@ async fn the_server_sends_a_window_again_on_request() {
     }
 }
 
+/// A popup's picture has a stream of its own, as a window's: what comes after the popup on the
+/// control stream does not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_popup_is_shown_on_a_stream_of_its_own() {
+    use oriel_client::media::WindowVideoDecoder;
+    use oriel_proto::{read_stream_header, ControlMessage, StreamHeader};
+
+    const POPUP: WindowId = 8;
+    const ORPHAN: WindowId = 9;
+    let server = start_server(AuthLimits::default()).await;
+    let (conn, _send, mut recv, codec) = auth(&server, server.token(None)).await.unwrap();
+    let wait = Duration::from_secs(10);
+    let mut window = tokio::time::timeout(wait, conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    read_stream_header(&mut window).await.unwrap();
+
+    // The first is on a window that nobody was told of.
+    for (window_id, parent_id) in [(ORPHAN, 77), (POPUP, WINDOW)] {
+        let created = CompositorEvent::PopupCreated {
+            window_id,
+            parent_id,
+            x: 1,
+            y: 2,
+            width: WIDTH,
+            height: HEIGHT,
+        };
+        server.events.send(created).unwrap();
+        let mut picture = window_events().pop().unwrap();
+        if let CompositorEvent::FrameCommitted { window_id: id, .. } = &mut picture {
+            *id = window_id;
+        }
+        server.events.send(picture).unwrap();
+    }
+    let after = CompositorEvent::SetMinimized { window_id: WINDOW };
+    server.events.send(after).unwrap();
+
+    let told = async {
+        let mut popups = Vec::new();
+        loop {
+            match read_control_message(&mut recv).await.unwrap().unwrap() {
+                ControlMessage::PopupCreated { window_id, .. } => popups.push(window_id),
+                ControlMessage::SetMinimized { .. } => break popups,
+                _ => {}
+            }
+        }
+    };
+    let popups = tokio::time::timeout(wait, told).await.unwrap();
+    assert_eq!(popups, [POPUP]);
+    let mut video = tokio::time::timeout(wait, conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        read_stream_header(&mut video).await.unwrap(),
+        StreamHeader::Video { window_id, .. } if window_id == POPUP
+    ));
+    let mut decoder = WindowVideoDecoder::new(codec);
+    assert!(read_until_shown(&mut video, &mut decoder, &pattern()).await);
+}
+
 /// A server that speaks just enough of the protocol to show one window to one client.
 struct FakeServer {
     addr: SocketAddr,
@@ -855,73 +919,5 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
         .await
         .unwrap();
     assert!(shows(after).await, "the client gave up on the window");
-    client.abort();
-}
-
-/// The same for a popup, whose frames come over the control stream.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_client_asks_again_for_a_popup_it_cannot_decode() {
-    use oriel_codec::smart_tile::SmartTileEncoder;
-    use oriel_proto::{write_control_message, ControlMessage};
-
-    let server = FakeServer::new();
-    let (ui_tx, ui_rx) = create_ui_channel();
-    let (_events, frames) = ui_rx.into_headless();
-    let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-    let client = tokio::spawn(oriel_client::quic::run_client(
-        server.addr,
-        server.fingerprint.clone(),
-        "unused".into(),
-        false,
-        1.0,
-        ui_tx,
-        ctrl_rx,
-    ));
-    let (_conn, mut send, mut recv) = server.accept().await;
-    let frame = |payload: Vec<u8>, is_keyframe| {
-        let header = popup_or_window_frame(&payload, is_keyframe);
-        ControlMessage::PopupFrame {
-            window_id: WINDOW,
-            width: WIDTH,
-            height: HEIGHT,
-            logical_width: WIDTH,
-            logical_height: HEIGHT,
-            geometry: header.geometry,
-            input_bounds: header.input_bounds,
-            opaque: header.opaque,
-            is_keyframe,
-            bgra: payload,
-        }
-    };
-    let expected = pattern();
-    let mut encoder = SmartTileEncoder::new();
-    let first = encoder.encode(WIDTH, HEIGHT, &vec![90u8; expected.len()], 95);
-    let change = encoder.encode(WIDTH, HEIGHT, &expected, 95);
-    assert!(first.is_keyframe && !change.is_keyframe);
-    for message in [
-        frame(first.payload, true),
-        frame(vec![0x55; 40], false),
-        // Already on its way when the client asks, and useless now.
-        frame(change.payload, false),
-    ] {
-        write_control_message(&mut send, &message).await.unwrap();
-    }
-    assert!(
-        asks_again(&mut recv, Duration::from_secs(5)).await,
-        "the client did not ask for the popup again"
-    );
-    assert!(
-        !asks_again(&mut recv, Duration::from_millis(500)).await,
-        "one lost frame made the client ask twice"
-    );
-    let whole = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &expected, 95);
-    write_control_message(&mut send, &frame(whole.payload, true))
-        .await
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !frames.take(WINDOW).is_some_and(|f| *f.2 == expected) {
-        assert!(Instant::now() < deadline, "the popup did not recover");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     client.abort();
 }

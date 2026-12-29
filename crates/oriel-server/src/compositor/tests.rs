@@ -309,7 +309,7 @@ fn a_window_is_told_with_its_first_picture_and_until_it_closes() {
         window_id: popup_id,
         parent_id,
         ..
-    }, CompositorEvent::PopupFrame { .. }] = &told[..]
+    }, CompositorEvent::FrameCommitted { .. }] = &told[..]
     else {
         panic!("expected a popup and its picture, got {told:?}");
     };

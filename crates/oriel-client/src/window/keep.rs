@@ -204,6 +204,7 @@ impl ClientApp {
             });
         } else {
             self.close_locally(ids);
+            self.latest_frames.forget_closed();
         }
         self.tell_server_everything();
     }

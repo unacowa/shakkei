@@ -1,5 +1,5 @@
-//! The way of a window's pictures to the client: newest frame → encode → as much as the network
-//! and the client take → the window's QUIC stream.
+//! The way of the pictures of a window or popup to the client: newest frame → encode → as much as
+//! the network and the client take → its own QUIC stream.
 //!
 //! - `quality`: how good the next lossy frame may be.
 //! - `pacing`: how many frames may be on their way.

@@ -167,22 +167,7 @@ pub(super) async fn run_display_session(
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
     let loop_res: Result<()> = async {
     loop {
-        let next_popup_refresh = fwd.next_popup_refresh();
-
         tokio::select! {
-            Some(wid) = async {
-                match next_popup_refresh {
-                    Some((wid, wait)) => {
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
-                        }
-                        Some(wid)
-                    }
-                    None => std::future::pending().await,
-                }
-            } => {
-                fwd.send_popup_refresh(&mut send, wid).await?;
-            }
             Some(active) = async {
                 match mic_active_rx.as_mut() {
                     Some(rx) => rx.recv().await,

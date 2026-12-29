@@ -298,7 +298,7 @@ impl Eq for FramePixels {}
 
 impl FramePixels {
     /// Materialize CPU `BGRA` bytes on demand (zero-cost clone for `Cpu`; GPU staging readback for
-    /// cold paths like `Snapshot`, `PopupFrame`, cursors, `Lz4Delta`, or multi-subsurface trees).
+    /// cold paths like popups, cursors, `Lz4Delta`, or multi-subsurface trees).
     pub fn to_cpu_bgra(&self) -> Arc<Vec<u8>> {
         match self {
             Self::Cpu(b) => Arc::clone(b),
