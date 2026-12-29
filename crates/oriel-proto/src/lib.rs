@@ -1,6 +1,7 @@
 //! Shared wire protocol and stream framing for Oriel.
 
 pub mod config;
+pub mod desktop;
 pub mod heap;
 pub mod live_trace;
 pub mod rate_limit;
@@ -961,6 +962,14 @@ pub enum ControlMessage {
     Reserved,
     /// Server -> Client: reports whether remote GUI window `window_id` is currently detached.
     WindowDetached { window_id: WindowId, detached: bool },
+
+    /// Tray items of the session's apps, and what the user does with them
+    /// (see [`desktop::TrayMessage`] for the direction of each).
+    Tray(desktop::TrayMessage),
+    /// Media players of the session's apps, and what the user asks of them.
+    Media(desktop::MediaMessage),
+    /// Server -> Client: which apps ask to keep the screen on.
+    IdleInhibit(desktop::IdleInhibit),
 }
 
 /// Availability and running state of the host's `org.freedesktop.secrets` service,

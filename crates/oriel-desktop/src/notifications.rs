@@ -843,7 +843,7 @@ fn icon_from_name_or_path(icon: &str) -> Option<NotificationIcon> {
 }
 
 /// The local path of a `file://` URI (`file:///p`, `file://localhost/p`), percent-decoded.
-fn file_uri_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
     let rest = uri.strip_prefix("file://")?;

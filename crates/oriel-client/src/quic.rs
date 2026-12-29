@@ -904,6 +904,11 @@ pub(crate) async fn run_session(
 
     // Remote apps' desktop notifications, shown with the local notification service.
     let (notify_reply_tx, mut notify_reply_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    // The tray items of remote apps, shown on the local session bus.
+    let desktop_tx = oriel_desktop::local::spawn(
+        notify_reply_tx.clone(),
+        Arc::new(crate::icon::decode_icon_rgba),
+    );
     let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
 
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
@@ -1309,6 +1314,9 @@ pub(crate) async fn run_session(
                 msg @ (ControlMessage::Notification(_)
                 | ControlMessage::CloseNotification { .. }) => {
                     let _ = notify_tx.send(msg);
+                }
+                msg @ ControlMessage::Tray(_) => {
+                    let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::ActivateWindow {
                     window_id,

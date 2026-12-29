@@ -1984,6 +1984,7 @@ dependencies = [
  "lz4_flex",
  "opus",
  "oriel-codec",
+ "oriel-desktop",
  "oriel-proto",
  "pipewire",
  "quinn",

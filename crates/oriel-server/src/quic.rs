@@ -1526,6 +1526,22 @@ async fn run_display_session(
     // Desktop notifications from remote apps, the ones queued while no client was connected
     // first. Dropped when the session ends, reporting what the client showed as closed.
     let notifications = shared.desktop.notifications.attach(out_tx.clone());
+    // The tray of the session's apps. A click there gets the app a session token, as a click
+    // on a notification does.
+    let desktop_link = {
+        let cmd_tx = cmd_tx.clone();
+        let tokens = move |pid, local_token| {
+            let (reply, token) = oneshot::channel();
+            let _ = cmd_tx.send(CompositorCommand::NotificationClicked {
+                pid,
+                default_action: false,
+                local_token,
+                reply,
+            });
+            token
+        };
+        shared.desktop.attach(out_tx.clone(), Arc::new(tokens))
+    };
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
     let wallet_status_task = {
@@ -1835,6 +1851,7 @@ async fn run_display_session(
                     ) => {
                         let _ = notification_tx.send(msg);
                     }
+                    Some(msg @ ControlMessage::Tray(_)) => desktop_link.client_sent(msg),
                     Some(ControlMessage::Contrast { contrast }) => {
                         let _ = contrast_tx.send(Some(contrast));
                     }
@@ -1899,6 +1916,7 @@ async fn run_display_session(
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);
+    drop(desktop_link);
 
     // Tear down before releasing the slot, so a client taking over never overlaps with
     // this one's input or audio bridge.

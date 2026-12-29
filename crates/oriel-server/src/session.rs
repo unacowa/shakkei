@@ -182,9 +182,7 @@ impl SessionGuard {
         }));
         serve_desktop_settings(&SyncedSettings::before_sync());
         let desktop = oriel_desktop::Desktop::default();
-        if let Err(err) = desktop.notifications.serve(&dbus_address) {
-            warn!(error = %err, "notification service not started; remote apps cannot show notifications");
-        }
+        desktop.serve(&dbus_address);
         if let Err(err) = SETTINGS_PORTAL
             .get_or_init(Default::default)
             .serve(&dbus_address)
