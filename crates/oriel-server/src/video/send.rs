@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oriel_proto::{VideoFrameHeader, WindowId, MAX_VIDEO_FRAME_BYTES};
+use oriel_proto::{flight, VideoFrameHeader, WindowId, MAX_VIDEO_FRAME_BYTES};
 use tokio::sync::watch;
 use tracing::warn;
 
@@ -135,6 +135,84 @@ impl VideoSender {
             })
     }
 
+    /// The flight record gets the frame's way through the server, from the times and numbers
+    /// that the log line gets too.
+    fn record(
+        &self,
+        out: &OutgoingFrame,
+        send_start: Instant,
+        limit_wait: Duration,
+        paced: bool,
+        quality: u8,
+        budget: Option<f64>,
+    ) {
+        if !flight::recording() {
+            return;
+        }
+        let frame = &out.frame;
+        let lane = flight::Lane {
+            name: "server window",
+            id: self.window_id,
+        };
+        let id = super::frame_id(self.window_id, frame.pts_ns);
+        let encoded = out.encode_start + out.encode_elapsed;
+        // A frame of the window has the time it was captured at; what follows it has not.
+        if !out.is_refresh && !out.is_detail {
+            let captured = self.session_start + Duration::from_nanos(frame.pts_ns);
+            // It waits while the frame before is encoded and sent: a row of its own.
+            let waiting = flight::Lane {
+                name: "server window, waiting",
+                id: self.window_id,
+            };
+            flight::stage(
+                waiting,
+                c"wait",
+                id,
+                captured.min(out.encode_start),
+                out.encode_start,
+                &[
+                    ("window", self.window_id),
+                    ("pts_ns", frame.pts_ns),
+                    ("for_client_us", out.ack_wait_elapsed.as_micros() as u64),
+                    ("gave_up", u64::from(out.ack_timed_out)),
+                ],
+            );
+        }
+        flight::stage(
+            lane,
+            c"encode",
+            id,
+            out.encode_start,
+            encoded,
+            &[
+                ("window", self.window_id),
+                ("pts_ns", frame.pts_ns),
+                ("width", u64::from(frame.width)),
+                ("height", u64::from(frame.height)),
+                ("dirty_tiles", frame.dirty_tiles as u64),
+                ("refresh", u64::from(out.is_refresh)),
+                ("detail", u64::from(out.is_detail)),
+            ],
+        );
+        flight::stage(
+            lane,
+            c"send",
+            id,
+            send_start.checked_sub(limit_wait).unwrap_or(send_start),
+            Instant::now(),
+            &[
+                ("window", self.window_id),
+                ("pts_ns", frame.pts_ns),
+                ("bytes", frame.data.len() as u64),
+                ("lossy", u64::from(frame.used_lossy)),
+                ("quality", u64::from(quality)),
+                ("budget", budget.unwrap_or(0.0) as u64),
+                ("in_pieces", u64::from(paced)),
+                ("rate_limit_us", limit_wait.as_micros() as u64),
+            ],
+        );
+    }
+
     /// Write a frame to the window's QUIC stream and adapt DCT quality dynamically.
     pub(super) async fn send(&mut self, mut out: OutgoingFrame) -> Result<(), Ended> {
         out.finish().await;
@@ -242,6 +320,14 @@ impl VideoSender {
                 congested: recently_congested,
                 max_quality: self.max_quality(),
             },
+        );
+        self.record(
+            &out,
+            send_start,
+            limit_wait,
+            pace.is_some(),
+            quality,
+            budget,
         );
         let enc_stats = out.enc_stats;
         tracing::debug!(

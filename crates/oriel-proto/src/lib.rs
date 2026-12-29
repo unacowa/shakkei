@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod desktop;
+pub mod flight;
 pub mod heap;
 pub mod live_trace;
 pub mod rate_limit;

@@ -117,6 +117,11 @@ enum ClientSubcommand {
         /// Override the live trace Unix socket path.
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
+
+        /// Write what the flight recorder holds of the last minutes to this file instead: a
+        /// Perfetto trace of the stages of video frames, for `ui.perfetto.dev`.
+        #[arg(long)]
+        save: Option<std::path::PathBuf>,
     },
 }
 
@@ -127,6 +132,7 @@ fn main() -> Result<()> {
         filter,
         duration,
         socket,
+        save,
     }) = cli.subcommand
     {
         let sock_path = match socket {
@@ -135,6 +141,9 @@ fn main() -> Result<()> {
                 oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
             )?,
         };
+        if let Some(into) = save {
+            return oriel_proto::live_trace::save_flight_record(&sock_path, &into);
+        }
         return oriel_proto::live_trace::run_trace_client(&sock_path, Some(filter), duration);
     }
 
@@ -147,6 +156,7 @@ fn main() -> Result<()> {
     if cli.allow_trace {
         oriel_proto::live_trace::set_allowed(true);
     }
+    oriel_proto::flight::start(oriel_proto::flight::MEGABYTES);
     let (live_layer, live_handle) = oriel_proto::live_trace::layer();
     let fmt_filter = EnvFilter::from_default_env().add_directive("info".parse()?);
     tracing_subscriber::registry()

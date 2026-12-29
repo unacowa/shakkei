@@ -66,6 +66,9 @@ pub struct TraceRequest {
     /// Optional capture duration in seconds; streams until disconnect/Ctrl-C if omitted.
     #[serde(default)]
     pub duration_secs: Option<u64>,
+    /// Send what the flight recorder holds (see [`crate::flight`]) and nothing else.
+    #[serde(default)]
+    pub flight: bool,
 }
 
 /// Resolve the default trace socket path in `XDG_RUNTIME_DIR`, falling back to `/run/user/<uid>`
@@ -385,6 +388,16 @@ fn serve_client(
         return Ok(());
     }
 
+    if req.flight {
+        // The length first, so that a cut-off record is not taken for a whole one.
+        let record = crate::flight::take().unwrap_or_default();
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
+        writer.write_all(&(record.len() as u64).to_le_bytes())?;
+        writer.write_all(&record)?;
+        writer.flush()?;
+        return Ok(());
+    }
+
     let filter_str = req
         .filter
         .as_deref()
@@ -464,6 +477,7 @@ pub fn run_trace_client(
     let req = TraceRequest {
         filter,
         duration_secs,
+        flight: false,
     };
     let mut json = serde_json::to_string(&req)?;
     json.push('\n');
@@ -482,6 +496,40 @@ pub fn run_trace_client(
             return Err(err.into());
         }
     }
+    Ok(())
+}
+
+/// Ask a running process for what its flight recorder holds and write it to `into`, a Perfetto
+/// trace. The recorder starts over from there.
+pub fn save_flight_record(sock_path: &Path, into: &Path) -> Result<()> {
+    let mut stream = UnixStream::connect(sock_path).with_context(|| {
+        format!(
+            "failed to connect to live trace socket {} (is the process running with live tracing?)",
+            sock_path.display()
+        )
+    })?;
+    let req = TraceRequest {
+        flight: true,
+        ..TraceRequest::default()
+    };
+    let mut json = serde_json::to_string(&req)?;
+    json.push('\n');
+    stream.write_all(json.as_bytes())?;
+    stream.flush()?;
+    let mut answer = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut answer)?;
+    let record = answer
+        .split_first_chunk::<8>()
+        .filter(|(len, record)| u64::from_le_bytes(**len) == record.len() as u64)
+        .map(|(_, record)| record)
+        .with_context(|| {
+            format!(
+                "no flight record: {}",
+                String::from_utf8_lossy(&answer).trim()
+            )
+        })?;
+    std::fs::write(into, record).with_context(|| format!("failed to write {}", into.display()))?;
+    println!("{} bytes in {}", record.len(), into.display());
     Ok(())
 }
 
@@ -706,6 +754,7 @@ mod tests {
             let req = serde_json::to_string(&TraceRequest {
                 filter: Some("oriel_proto::live_trace=debug".into()),
                 duration_secs: Some(2),
+                flight: false,
             })
             .unwrap();
             writeln!(client, "{req}").unwrap();
@@ -726,6 +775,7 @@ mod tests {
             let req = serde_json::to_string(&TraceRequest {
                 filter: Some("oriel_proto::live_trace=debug".into()),
                 duration_secs: Some(2),
+                flight: false,
             })
             .unwrap();
             writeln!(client, "{req}").unwrap();

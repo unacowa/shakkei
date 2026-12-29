@@ -70,6 +70,11 @@ pub(crate) struct RawVideoFrame {
     pub(crate) damage: FrameDamage,
 }
 
+/// What joins the stages of a frame in the flight record.
+fn frame_id(window_id: WindowId, pts_ns: u64) -> u64 {
+    pts_ns ^ window_id.rotate_left(48)
+}
+
 pub(crate) struct WindowVideoPipeline {
     window_id: WindowId,
     link_rate: Arc<Mutex<LinkRate>>,
@@ -107,6 +112,12 @@ impl WindowVideoPipeline {
     }
 
     pub(crate) fn ack_frame(&self, pts_ns: u64) {
+        if oriel_proto::flight::recording() {
+            self.link_rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .decoded(self.window_id, pts_ns, Instant::now());
+        }
         self.ack_tx.send_modify(|cur| {
             if pts_ns > *cur {
                 *cur = pts_ns;

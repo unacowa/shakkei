@@ -393,6 +393,7 @@ impl Pacer {
         let at_ns = u64::try_from(at_ns.as_nanos()).unwrap_or(u64::MAX);
         let mut link = self.link_rate();
         link.sent(self.window_id, pts_ns, bytes, at_ns, burst);
+        link.path(self.session_start, self.shortest_rtt.rtt / 2);
         link.frame_budget()
     }
 
