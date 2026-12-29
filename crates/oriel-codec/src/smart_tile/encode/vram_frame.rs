@@ -657,7 +657,9 @@ impl SmartTileEncoder {
         let VramFrame { policy, scale, .. } = *frame;
         let plan = self.plan_vram_tiles(frame);
         let num_tiles = frame.tiles.len();
-        let in_chunks = plan.num_transformed == num_tiles
+        // Not in a scroll, where the client decodes a single chunk with one copy of the frame less.
+        let in_chunks = policy.frame_mv.is_none()
+            && plan.num_transformed == num_tiles
             && !policy.allow_spectral
             && num_tiles >= 64
             && num_tiles == frame.num_changed
