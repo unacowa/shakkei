@@ -76,6 +76,35 @@ fn encode_with_damage_compares_only_damaged_tiles() {
     assert_eq!(pkt.dirty_tiles, 0);
 }
 
+/// Two parts of the window moved, by as many lines each.
+#[test]
+fn of_two_equal_scrolls_the_shorter_is_found_every_time() {
+    let (w, h) = (512usize, 512usize);
+    let screen = |parts: [(usize, usize); 2]| {
+        let mut px = vec![255u8; w * h * 4];
+        for (part, top) in parts {
+            for y in 0..120 {
+                for x in 0..w {
+                    let n = ((part + y) * 40_503 + x * 9_176).wrapping_mul(2_654_435_761);
+                    let at = ((top + y) * w + x) * 4;
+                    px[at..at + 3].fill((n >> 20) as u8);
+                }
+            }
+        }
+        px
+    };
+    let prev = screen([(0, 20), (1000, 300)]);
+    for (first, second, dy) in [(60, 308, 8), (28, 340, 8), (28, 292, 8)] {
+        let cur = screen([(0, first), (1000, second)]);
+        // A hash map has another order each time.
+        for _ in 0..20 {
+            let op = detect_scroll_in_changed_columns(&prev, &cur, w as u32, h as u32, (0, w));
+            let op = op.expect("no scroll found");
+            assert_eq!(i32::from(op.dst_y) - i32::from(op.src_y), dy);
+        }
+    }
+}
+
 /// Short lines at the left edge of a 4K terminal, scrolled one line.
 #[test]
 fn short_lines_at_the_left_edge_of_a_wide_window_scroll_as_a_move() {

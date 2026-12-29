@@ -16,6 +16,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use bytemuck::{Pod, Zeroable};
 
+use super::encode::scroll::most_voted;
 use super::gpu::SmartTileGpuEngine;
 use super::TILE_SIZE;
 use crate::pool;
@@ -2904,7 +2905,7 @@ fn detect_exact_1d_shift(summaries: &[u32], len: usize) -> Option<isize> {
             }
         }
     }
-    if let Some((best_d, best_v)) = votes.into_iter().max_by_key(|&(_, v)| v) {
+    if let Some((best_d, best_v)) = most_voted(votes) {
         if best_v >= 24 {
             // Confirm contiguous run >= 48 lines
             let mut max_run = 0usize;

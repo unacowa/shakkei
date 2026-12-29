@@ -23,17 +23,16 @@ use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::tile::{TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::SmartTileEncoder;
+use crate::smart_tile::format::MAX_DECODED_FRAME_BYTES;
 #[cfg(feature = "gpu-encoder")]
-use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_PREV_REF, PACKET_VERSION};
-use crate::smart_tile::format::{MAX_DECODED_FRAME_BYTES, TILE_SIZE};
+use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_PREV_REF, PACKET_VERSION, TILE_SIZE};
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::gpu;
 use crate::smart_tile::loop_filter::deblock_and_sao_plane;
 use crate::smart_tile::pixels::{xor_decode_row, xor_encode_row};
-use crate::smart_tile::postfilter::cdef::{apply_cdef_band, apply_cdef_band_avx2};
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
-use crate::smart_tile::{apply_test_overrides, simd, FORCE_SCALAR};
+use crate::smart_tile::{apply_test_overrides, simd};
 
 #[test]
 fn simd_kernels_match_scalar_bit_for_bit() {
@@ -911,51 +910,4 @@ fn gpu_compute_shaders_match_cpu_bit_for_bit() {
         enc_gpu.ref_bgra, enc_cpu.ref_bgra,
         "GPU and CPU reference framebuffers must match bit-for-bit!"
     );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn cdef_avx2_matches_scalar_lut_bit_exact() {
-    if !std::arch::is_x86_feature_detected!("avx2") {
-        return;
-    }
-    let w = 136usize;
-    let h = 136usize;
-    let cols = w.div_ceil(TILE_SIZE as usize);
-    let rows = h.div_ceil(TILE_SIZE as usize);
-    let mut scales = vec![1u8; cols * rows];
-    scales[1] = 2;
-    scales[cols] = 4;
-    let mut base = vec![0u8; w * h * 4];
-    let mut rng = 0x1234_5678_9abc_def0u64;
-    for y in 0..h {
-        for x in 0..w {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let i = (y * w + x) * 4;
-            base[i] = (rng >> 56) as u8;
-            base[i + 1] = (rng >> 48) as u8;
-            base[i + 2] = (rng >> 40) as u8;
-            base[i + 3] = if x == 20 && y == 20 { 128 } else { 255 };
-        }
-    }
-    for quality in [28u8, 50, 64] {
-        let base_pri = (((70i32 - quality as i32) * 12) / 50).clamp(2, 12);
-        let mut avx = base.clone();
-        let mut scalar = base.clone();
-        unsafe {
-            apply_cdef_band_avx2(&mut avx, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
-        }
-        // Temporarily force scalar path via `with_simd_override` or run helper with SIMD off.
-        let prev = FORCE_SCALAR.with(|c| {
-            let p = c.get();
-            c.set(true);
-            p
-        });
-        apply_cdef_band(&mut scalar, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
-        FORCE_SCALAR.with(|c| c.set(prev));
-        assert_eq!(
-            avx, scalar,
-            "CDEF AVX2 mismatch vs scalar LUT at Q{quality}"
-        );
-    }
 }

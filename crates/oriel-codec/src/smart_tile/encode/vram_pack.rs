@@ -100,6 +100,18 @@ impl<'a> VramPackInput<'a> {
         self.extract_bytes[base..base + 2 * TILE_BYTES].split_at(TILE_BYTES)
     }
 
+    /// What a tile is that only moved with the frame, exactly or nearly.
+    fn moved_fidelity(&self, i: usize) -> TileFidelity {
+        if self.mv_res[i] & vram::MV_RESULT_NEAR_SKIP == 0 {
+            TileFidelity::Lossless
+        } else if self.cmds[i].flags & vram::CMD_FLAG_JUST_MOVE != 0 {
+            // Still blurred: a later frame has to sharpen it.
+            TileFidelity::HalfDct { scc: true }
+        } else {
+            TileFidelity::TextRamp
+        }
+    }
+
     fn write_gpu_tile(&self, i: usize, out: &mut Vec<u8>) -> WrittenTile {
         let (tile, cmd) = (&self.dirty_tiles[i], &self.cmds[i]);
         let [mv_flag, dx, dy, _] = self.mv_res[i].to_le_bytes();
@@ -190,13 +202,7 @@ pub(super) fn pack_vram_chunks(
                     let mv = input.mv_res[i];
                     tracks.push(if mv & vram::MV_RESULT_SKIP != 0 {
                         raw.push(MODE_MV_SKIP);
-                        // Unlike in `moved_tile`, one that moved blurred is not marked so.
-                        let fidelity = if is_exact(mv) {
-                            TileFidelity::Lossless
-                        } else {
-                            TileFidelity::TextRamp
-                        };
-                        (fidelity, (0, 0))
+                        (input.moved_fidelity(i), (0, 0))
                     } else {
                         let written = input.write_gpu_tile(i, &mut raw);
                         (written.fidelity, written.local_mv.unwrap_or_default())
@@ -431,15 +437,8 @@ impl TilePacker<'_> {
         let tile = &self.input.dirty_tiles[i];
         self.out.tiles.begin_tile(tile.tx, tile.ty);
         self.out.tiles.bytes.push(MODE_MV_SKIP);
-        let nearly = self.input.mv_res[i] & vram::MV_RESULT_NEAR_SKIP != 0;
-        self.out.tiles.used_lossy |= nearly;
-        track.fidelity = if !nearly {
-            TileFidelity::Lossless
-        } else if self.input.cmds[i].flags & vram::CMD_FLAG_JUST_MOVE != 0 {
-            TileFidelity::HalfDct { scc: true }
-        } else {
-            TileFidelity::TextRamp
-        };
+        track.fidelity = self.input.moved_fidelity(i);
+        self.out.tiles.used_lossy |= track.is_lossy();
         track.last_mv_hpel = (0, 0);
     }
 
