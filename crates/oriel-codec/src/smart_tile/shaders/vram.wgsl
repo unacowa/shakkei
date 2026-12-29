@@ -1016,10 +1016,6 @@ fn prepare_vram_tile_mvs(
         workgroupBarrier();
     }
 
-    if (mv_in_bounds && !exact_skip && (cmd.flags & 256u) != 0u) {
-        near_skip = true;
-    }
-
     if (exact_skip || near_skip) {
         if (lane < cmd.tw && !swapped) {
             let s_base = mv_sy * fb_w + mv_sx + lane;
