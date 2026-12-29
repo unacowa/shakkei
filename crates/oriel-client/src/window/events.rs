@@ -222,6 +222,7 @@ impl ClientApp {
         if let Some(win) = self.windows.get(&window_id) {
             win.window.commit();
         }
+        self.frame_ready(window_id);
     }
 
     fn rename_window(&mut self, window_id: WindowId, title: String, app_id: String) {
@@ -279,6 +280,7 @@ impl ClientApp {
                     .map(|vp| vp.get_viewport(surface, &wl.qh, ()));
                 self.popups
                     .insert(window_id, RemotePopup::new(popup, viewport));
+                self.frame_ready(window_id);
             }
             Err(err) => warn!(window_id, error = %err, "failed to create sctk Popup"),
         }
@@ -341,7 +343,7 @@ impl ClientApp {
                 .remove(&rp.popup.wl_surface().id().protocol_id());
         }
         self.tablets.window_closed(window_id);
-        self.latest_frames.take(window_id);
+        self.latest_frames.close(window_id);
         stats::closed(window_id);
         self.apply_waiting_dialog_parents();
     }

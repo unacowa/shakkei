@@ -165,7 +165,11 @@ impl RemotePopup {
 
 impl ClientApp {
     /// Show the newest frame of a window or popup, or keep it until that is configured.
+    /// One that overtook the message that opens its window waits for that.
     pub(super) fn frame_ready(&mut self, window_id: WindowId) {
+        if !self.windows.contains_key(&window_id) && !self.popups.contains_key(&window_id) {
+            return;
+        }
         let Some(frame) = self.latest_frames.take(window_id) else {
             return;
         };

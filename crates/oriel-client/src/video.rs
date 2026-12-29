@@ -115,23 +115,35 @@ pub(crate) fn bounding_box(rects: &[DamageRect]) -> DamageRect {
     (min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1))
 }
 
-/// The newest frame of each window that the UI thread has not taken yet.
+#[derive(Default)]
+struct Newest {
+    frames: HashMap<WindowId, Frame>,
+    /// Windows and popups that are gone. Ids are not used twice.
+    closed: HashSet<WindowId>,
+}
+
+/// The newest frame of each window and popup that the UI thread has not taken yet. The first one
+/// can come before the message that opens the window, and the last one after it was closed.
 #[derive(Clone, Default)]
-pub(crate) struct Mailbox(Arc<Mutex<HashMap<WindowId, Frame>>>);
+pub(crate) struct Mailbox(Arc<Mutex<Newest>>);
 
 impl Mailbox {
-    fn frames(&self) -> MutexGuard<'_, HashMap<WindowId, Frame>> {
+    fn newest(&self) -> MutexGuard<'_, Newest> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `false` if there was a frame already, so that the UI thread knows it has one to take.
+    /// `false` if there was a frame already, so that the UI thread knows it has one to take, or
+    /// if the window is closed.
     pub(crate) fn put(&self, window_id: WindowId, mut frame: Frame) -> bool {
-        let mut frames = self.frames();
-        let older = frames.remove(&window_id);
+        let mut newest = self.newest();
+        if newest.closed.contains(&window_id) {
+            return false;
+        }
+        let older = newest.frames.remove(&window_id);
         if let Some(older) = &older {
             frame.replace(older);
         }
-        frames.insert(window_id, frame);
+        newest.frames.insert(window_id, frame);
         if older.is_some() {
             stats::dropped(window_id);
         }
@@ -139,11 +151,23 @@ impl Mailbox {
     }
 
     pub(crate) fn take(&self, window_id: WindowId) -> Option<Frame> {
-        self.frames().remove(&window_id)
+        self.newest().frames.remove(&window_id)
+    }
+
+    /// Keep no more frames of `window_id`.
+    pub(crate) fn close(&self, window_id: WindowId) {
+        let mut newest = self.newest();
+        newest.frames.remove(&window_id);
+        newest.closed.insert(window_id);
+    }
+
+    /// The frames are those of another server from here on, which counts its windows anew.
+    pub(crate) fn forget_closed(&self) {
+        self.newest().closed.clear();
     }
 
     pub(crate) fn clear(&self) {
-        self.frames().clear();
+        self.newest().frames.clear();
     }
 }
 
@@ -595,6 +619,19 @@ mod tests {
         // Taking it makes the next one news again.
         assert!(mailbox.put(7, frame(2, 9, &[(0, 0, 2, 2)])));
         assert_eq!(mailbox.take(7).unwrap().damage, [(0, 0, 2, 2)]);
+    }
+
+    #[test]
+    fn the_mailbox_keeps_nothing_of_a_closed_window() {
+        let mailbox = Mailbox::default();
+        assert!(mailbox.put(7, frame(4, 1, &[])));
+        mailbox.close(7);
+        assert!(mailbox.take(7).is_none());
+        assert!(!mailbox.put(7, frame(4, 2, &[])), "it came late");
+        assert!(mailbox.take(7).is_none());
+        assert!(mailbox.put(8, frame(4, 3, &[])));
+        mailbox.forget_closed();
+        assert!(mailbox.put(7, frame(4, 4, &[])));
     }
 
     #[test]
