@@ -8,6 +8,7 @@ pub mod apps;
 mod dbus;
 pub mod inhibit;
 pub mod local;
+pub mod media;
 pub mod notifications;
 pub mod settings_portal;
 pub mod tray;
@@ -47,6 +48,7 @@ pub struct Desktop {
     pub notifications: notifications::Notifications,
     tray: tray::Tray,
     inhibit: inhibit::Inhibit,
+    media: media::Media,
     last_generation: Arc<AtomicU64>,
 }
 
@@ -71,6 +73,7 @@ impl Desktop {
             .context("failed to connect to the session bus")?;
         self.tray.serve(&conn, &runtime)?;
         self.inhibit.serve(&conn, &runtime)?;
+        self.media.serve(conn.inner(), &runtime);
         Ok(())
     }
 
@@ -84,7 +87,8 @@ impl Desktop {
         let generation = self.last_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let sender = ClientSender { tx, generation };
         self.tray.attach(sender.clone(), tokens);
-        self.inhibit.attach(sender);
+        self.inhibit.attach(sender.clone());
+        self.media.attach(sender);
         ClientLink {
             desktop: self.clone(),
             generation,
@@ -99,10 +103,12 @@ pub struct ClientLink {
 }
 
 impl ClientLink {
-    /// What the client's user did: [`ControlMessage::Tray`].
+    /// What the client's user did: [`ControlMessage::Tray`] or [`ControlMessage::Media`].
     pub fn client_sent(&self, msg: ControlMessage) {
-        if let ControlMessage::Tray(msg) = msg {
-            self.desktop.tray.client_sent(msg);
+        match msg {
+            ControlMessage::Tray(msg) => self.desktop.tray.client_sent(msg),
+            ControlMessage::Media(msg) => self.desktop.media.client_sent(msg),
+            _ => {}
         }
     }
 }
@@ -111,5 +117,6 @@ impl Drop for ClientLink {
     fn drop(&mut self) {
         self.desktop.tray.detach(self.generation);
         self.desktop.inhibit.detach(self.generation);
+        self.desktop.media.detach(self.generation);
     }
 }

@@ -1322,7 +1322,9 @@ pub(crate) async fn run_session(
                 }) => {
                     let _ = ui_tx.send(ClientUiEvent::IdleInhibit { window_id, active });
                 }
-                msg @ (ControlMessage::Tray(_) | ControlMessage::IdleInhibit(_)) => {
+                msg @ (ControlMessage::Tray(_)
+                | ControlMessage::Media(_)
+                | ControlMessage::IdleInhibit(_)) => {
                     let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::ActivateWindow {

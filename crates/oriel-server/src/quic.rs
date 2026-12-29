@@ -1851,7 +1851,9 @@ async fn run_display_session(
                     ) => {
                         let _ = notification_tx.send(msg);
                     }
-                    Some(msg @ ControlMessage::Tray(_)) => desktop_link.client_sent(msg),
+                    Some(msg @ (ControlMessage::Tray(_) | ControlMessage::Media(_))) => {
+                        desktop_link.client_sent(msg)
+                    }
                     Some(ControlMessage::Contrast { contrast }) => {
                         let _ = contrast_tx.send(Some(contrast));
                     }

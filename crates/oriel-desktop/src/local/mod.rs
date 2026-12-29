@@ -3,6 +3,7 @@
 //! screen on. Everything is gone from the local desktop when the connection ends.
 
 mod inhibit;
+mod media;
 mod tray;
 
 use std::sync::Arc;
@@ -35,13 +36,16 @@ async fn run(
 ) {
     let mut tray = tray::LocalTray::new(to_server.clone(), decode_icon);
     let mut inhibit = inhibit::LocalInhibit::default();
+    let mut media = media::LocalMedia::new(to_server);
     while let Some(msg) = rx.recv().await {
         match msg {
             ControlMessage::Tray(msg) => tray.handle(msg).await,
+            ControlMessage::Media(msg) => media.handle(msg).await,
             ControlMessage::IdleInhibit(IdleInhibit::Session(wanted)) => inhibit.set(wanted).await,
             _ => {}
         }
     }
     tray.close().await;
     inhibit.close().await;
+    media.close().await;
 }
