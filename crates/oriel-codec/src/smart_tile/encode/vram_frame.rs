@@ -877,6 +877,7 @@ impl SmartTileEncoder {
         // Only the CPU can leave out blocks that did not change, which matters where a video
         // borders on something still. Inside one, the GPU is much faster.
         let is_partial_border = !policy.is_keyframe
+            && !scrolls
             && wants_lossy
             && !congested_burst
             && tile.partly_dirty().is_some()

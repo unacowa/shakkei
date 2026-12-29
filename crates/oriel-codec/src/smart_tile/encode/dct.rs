@@ -9,8 +9,9 @@ use crate::smart_tile::color::{
     ycbcr444_to_bgra_tile,
 };
 use crate::smart_tile::encode::choose::{
-    classify_luma_tx_64, compute_tile_aq_delta_q, fit_cfl_alphas_cpu, should_use_inter_tile,
-    should_use_inter_tile_half, should_use_inter_tile_quarter, try_select_planar_intra_pred,
+    classify_luma_tx_64, compute_tile_aq_delta_q, fit_cfl_alphas_cpu, old_content_would_show,
+    should_use_inter_tile, should_use_inter_tile_half, should_use_inter_tile_quarter,
+    try_select_planar_intra_pred,
 };
 use crate::smart_tile::encode::motion::try_find_quad_mvs_32x32;
 use crate::smart_tile::encode::plane::{
@@ -59,22 +60,20 @@ type Quant<'a> = (&'a [i32; 64], &'a [i32; 64]);
 
 /// Encodes a partial video-border tile using `MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK`,
 /// updating `ref_bgra` only inside active `16x16` quadrants so adjacent static UI stays bit-exact.
+/// Returns `false`, with nothing written, if what was there before would show through. In a video
+/// (`streaming`) that is gone with the next frame, and the interface beside it matters more.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_subblock_masked_dct_inter_tile(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],
     fb_w: u32,
     (x0, y0, tw, th): (u32, u32, u32, u32),
-    has_alpha: bool,
+    (streaming, has_alpha): (bool, bool),
     dirty_mask: u16,
     quant: Quant,
     PlaneSets { cur, pred, recon }: &mut PlaneSets<FullPlanes>,
     out: &mut Vec<u8>,
-) {
-    let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
-    out.push(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK | alpha_flag);
-    out.extend_from_slice(&dirty_mask.to_le_bytes());
-
+) -> bool {
     for (planes, bgra) in [(&mut *cur, cur_bgra), (&mut *pred, &*ref_bgra)] {
         let (y, cb, cr) = (&mut planes.y, &mut planes.cb, &mut planes.cr);
         bgra_tile_to_ycbcr420(bgra, fb_w, x0, y0, tw, th, y, cb, cr);
@@ -83,6 +82,18 @@ pub(super) fn write_subblock_masked_dct_inter_tile(
         }
     }
     let sb_cols = (tw as usize).div_ceil(16);
+    let is_sent = |bx: usize, by: usize| {
+        bx / 2 < sb_cols
+            && dirty_mask
+                .checked_shr((by / 2 * sb_cols + bx / 2) as u32)
+                .is_some_and(|m| m & 1 != 0)
+    };
+    if !streaming && old_content_would_show::<64>(&cur.y, &pred.y, is_sent) {
+        return false;
+    }
+    let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
+    out.push(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK | alpha_flag);
+    out.extend_from_slice(&dirty_mask.to_le_bytes());
     let grid = Grid::new(tw, th, 1);
     let layout = grid
         .planes(quant)
@@ -100,6 +111,7 @@ pub(super) fn write_subblock_masked_dct_inter_tile(
     let alpha = has_alpha.then_some(&recon.a);
     let (y, cb, cr) = (&recon.y, &recon.cb, &recon.cr);
     ycbcr420_to_bgra_tile_masked(y, cb, cr, alpha, ref_bgra, fb_w, x0, y0, tw, th, dirty_mask);
+    true
 }
 
 /// Send a tile that is on the client with something lacking again, or what it lacks if that is known

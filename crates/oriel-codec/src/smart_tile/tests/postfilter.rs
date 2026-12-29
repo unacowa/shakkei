@@ -1,6 +1,7 @@
 //! What the decoder does to the picture it shows, not to the reference.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::smart_tile::decode::SmartTileDecoder;
 use crate::smart_tile::encode::refresh::{DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES};
@@ -316,4 +317,48 @@ fn smooth_scaled_chroma_removes_4x4_staircase_and_keeps_grayscale_exact() {
         i_after > 0.5,
         "expected smooth interpolation inside 4x4 block: {i_after:.2}"
     );
+}
+
+/// The window copies only the damage of each picture, so that has to cover what the filters did to
+/// tiles that were not sent again.
+#[test]
+fn damage_covers_what_the_filters_change_in_tiles_not_sent_again() {
+    let (w, h) = (512u32, 256u32);
+    // Two videos side by side; each stands still while its phase does.
+    let make_frame = |left: u32, right: u32| -> Vec<u8> {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let phase = if x < 256 { left } else { right } as f32;
+            let (fx, fy) = (x as f32 / 9.0 + phase * 1.7, y as f32 / 7.0 - phase * 1.1);
+            let grain = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 28;
+            let v = 120.0 + 70.0 * fx.sin() + 40.0 * (fx * 0.3 + fy).cos();
+            buf.extend_from_slice(&[v as u8, (v * 0.8) as u8 + grain as u8, 255 - v as u8, 255]);
+        }
+        buf
+    };
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    let mut dec = SmartTileDecoder::new();
+    let mut window = vec![0u8; (w * h * 4) as usize];
+    let mut stale = Vec::new();
+    // The quality decides on the filters: both play, then only the right one.
+    let qualities = [90, 60, 60, 60, 60, 60, 74, 90, 90, 60, 40, 90];
+    for (i, quality) in (0u32..).zip(qualities) {
+        enc.advance_test_clock(Duration::from_millis(16));
+        let pkt = enc.encode(w, h, &make_frame(i.min(5), i), quality);
+        let (shown, damage) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+        for (x, y, dw, dh) in damage {
+            for row in y..y + dh {
+                let at = ((row * w as i32 + x) * 4) as usize;
+                let end = at + dw as usize * 4;
+                window[at..end].copy_from_slice(&shown[at..end]);
+            }
+        }
+        let wrong = window.iter().zip(&*shown).filter(|(a, b)| a != b).count();
+        if wrong > 0 {
+            stale.push((i, quality, wrong));
+        }
+        window.copy_from_slice(&shown);
+    }
+    assert!(stale.is_empty(), "(frame, quality, stale bytes): {stale:?}");
 }

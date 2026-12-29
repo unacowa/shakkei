@@ -130,7 +130,8 @@ pub(crate) fn tile_equals_shifted(
 /// with antialiased/subpixel-hinted fonts (matches the 8x8-block mean-preserving criterion in
 /// `smart_tile_vram.rs`). Rejects any real content change (cursor, changed character, hover button)
 /// via per-8x8-block signed mean conservation (`|mean_diff| <= 8`), exact alpha equality, whole-tile
-/// mean L1 error `<= 8`, and `mv_sad * 4 < zero_sad`.
+/// mean L1 error `<= 8`, and `mv_sad * 4 < zero_sad`. A block that is plain now must have been so,
+/// or a thin line that is gone would stay.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tile_near_matches_shifted(
     prev_full: &[u8],
@@ -160,6 +161,7 @@ pub(super) fn tile_near_matches_shifted(
             let mut sum_db = 0i32;
             let mut sum_dg = 0i32;
             let mut sum_dr = 0i32;
+            let (mut now, mut before) = ((u8::MAX, 0), (u8::MAX, 0));
 
             for py in py0..py_end {
                 let s_row = (sy as usize + py) * stride + (sx as usize) * 4;
@@ -172,6 +174,9 @@ pub(super) fn tile_near_matches_shifted(
                     if cur_chunk[do_ + 3] != prev_full[so + 3] {
                         return false;
                     }
+                    let (c, p) = (cur_chunk[do_ + 1], prev_full[so + 1]);
+                    now = (c.min(now.0), c.max(now.1));
+                    before = (p.min(before.0), p.max(before.1));
                     let cb = cur_chunk[do_] as i32;
                     let cg = cur_chunk[do_ + 1] as i32;
                     let cr = cur_chunk[do_ + 2] as i32;
@@ -187,6 +192,20 @@ pub(super) fn tile_near_matches_shifted(
                         + (cr - prev_full[zo + 2] as i32).abs())
                         as u64;
                     blk_px += 1;
+                }
+            }
+            // Less may be the coding errors of a lossy tile that only moved. The soft edge of a
+            // letter may come from the next block.
+            if now.1 - now.0 <= 2 && before.1 - before.0 > 32 {
+                let (x, y) = (x0 as usize + px0, local_y0 as usize + py0);
+                let rows = y.saturating_sub(1)..(y + 9).min(cur_chunk.len() / stride);
+                let columns = x.saturating_sub(1)..(x + 9).min(fb_w as usize);
+                let is_alike = |y: usize| {
+                    let mut greens = columns.clone().map(|x| cur_chunk[y * stride + x * 4 + 1]);
+                    greens.all(|g| g.abs_diff(now.0) <= 2)
+                };
+                if rows.into_iter().all(is_alike) {
+                    return false;
                 }
             }
             let max_mean = blk_px * 14;

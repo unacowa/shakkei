@@ -11,11 +11,12 @@ use crate::smart_tile::caches::TileRingCache;
 use crate::smart_tile::decode::band::{chunks_are_bands, decode_bands};
 use crate::smart_tile::decode::copies::{PendingTile, PendingTiles};
 use crate::smart_tile::decode::dct::{DctDecodeScratch, TileMvs};
+use crate::smart_tile::decode::filter::Filters;
 use crate::smart_tile::decode::packet::{
     read_copy_rect, read_frame_mv, read_tile_count, Contents, Header,
 };
 use crate::smart_tile::decode::spectral::DecoderSpectralTile;
-use crate::smart_tile::decode::tile::{PacketTiles, TileAt, TileDone};
+use crate::smart_tile::decode::tile::{PacketTiles, TileDone};
 use crate::smart_tile::format::{
     validate_frame_dims, FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_RESIZE_OVERLAP,
     FLAG_TILE_AQ, H264_MAGIC, MAX_DECODED_FRAME_BYTES, TILE_SIZE,
@@ -98,6 +99,8 @@ pub struct SmartTileDecoder {
     /// Quality level of the most recent non-SCC video DCT tile, preserved across lossless refresh
     /// packets so cross-tile deblocking strength does not abruptly pop during refinement.
     last_video_quality: u8,
+    /// The filters of the picture shown last, if it had any.
+    shown_with: Option<Filters>,
     /// Reusable snapshot of `bgra` before the current frame, populated when `FLAG_FRAME_MV | FLAG_PREV_REF` is set.
     prev_bgra: Arc<Vec<u8>>,
     /// Framebuffers the UI may still be showing, for later frames to use once it is not.
@@ -158,6 +161,7 @@ impl SmartTileDecoder {
             if !rest.is_empty() {
                 damage.extend(self.decode_with_damage(width, height, rest)?.1);
             }
+            self.show_with(None, &mut damage);
             return Ok((Arc::clone(&self.bgra), damage));
         }
         let max_uncompressed = expected_len
@@ -236,6 +240,7 @@ impl SmartTileDecoder {
         pending.finish(bgra, &self.prev_bgra, packet, shown)?;
         mark_stale_rects(&mut prev_stale, cols, &changes.damage);
         self.prev_stale = prev_stale;
+        self.show_with(filters.any().then_some(filters), &mut changes.damage);
         tracing::debug!(
             tiles = num_tiles,
             decompress_us = t_raw.duration_since(t_start).as_micros() as u64,
@@ -386,10 +391,21 @@ impl SmartTileDecoder {
         );
     }
 
+    /// The rectangle `(x, y, w, h)` of a tile and what is up to `margin` pixels from it.
+    fn rect_around(&self, tidx: usize, margin: u32) -> (i32, i32, i32, i32) {
+        let cols = self.width.div_ceil(TILE_SIZE);
+        let (x, y) = (
+            tidx as u32 % cols * TILE_SIZE,
+            tidx as u32 / cols * TILE_SIZE,
+        );
+        let (l, t) = (x.saturating_sub(margin), y.saturating_sub(margin));
+        let r = (x + TILE_SIZE + margin).min(self.width);
+        let b = (y + TILE_SIZE + margin).min(self.height);
+        (l as i32, t as i32, (r - l) as i32, (b - t) as i32)
+    }
+
     /// Take note of a decoded tile.
     fn tile_done(&mut self, tile: TileDone, packet: PacketTiles, changes: &mut Changes) {
-        let TileAt { x0, y0, tw, th, .. } = tile.at;
-        let (width, height) = packet.size;
         let tidx = tile.at.ty as usize * packet.cols() + tile.at.tx as usize;
         if let Some(mvs) = tile.mvs {
             changes.mvs[tidx] = mvs;
@@ -409,11 +425,6 @@ impl SmartTileDecoder {
         } else {
             0
         };
-        let (l, t) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
-        let r = (x0 + tw + margin).min(width);
-        let b = (y0 + th + margin).min(height);
-        changes
-            .damage
-            .push((l as i32, t as i32, (r - l) as i32, (b - t) as i32));
+        changes.damage.push(self.rect_around(tidx, margin));
     }
 }
