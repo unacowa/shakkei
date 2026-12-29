@@ -588,6 +588,21 @@ fn a_slow_link_keeps_its_quality_over_pauses() {
 }
 
 #[test]
+fn a_window_that_moves_again_does_not_wait_behind_its_exact_pixels() {
+    // A client that takes 12 ms for a frame, and a page that rests for a quarter of a second
+    // only: its 40 pieces of exact pixels take half a second to decode.
+    let mut sim = Sim::new(vec![(0.0, 1000.0 * MBIT)], 0.5);
+    sim.scroll = Some((1.0, 0.25));
+    sim.refinements = 40;
+    sim.client.decode = vec![(0.0, 0.012)];
+    let sent = sim.run(8.0);
+    show("moves again", &sent, 8.0);
+    let late = since(&sent, 2.0);
+    assert_eq!(lowest_quality(&late), MAX_QUALITY);
+    assert!(slowest_shown_ms(&late) < 60.0);
+}
+
+#[test]
 fn a_long_round_trip_keeps_the_frame_rate() {
     let mut sim = Sim::new(vec![(0.0, 200.0 * MBIT)], 100.0);
     let sent = sim.run(6.0);

@@ -163,6 +163,9 @@ pub(crate) struct Pacer {
     max_frames_per_round_trip: usize,
     link_rate: Arc<Mutex<LinkRate>>,
     in_flight_pts: VecDeque<u64>,
+    /// Refinements on their way while their bytes are limited and not their number: they
+    /// count only towards what the client has not decoded yet.
+    refinement_pts: VecDeque<u64>,
     quality: VideoQualityState,
     last_congestion: Option<Instant>,
     prev_lost_packets: u64,
@@ -188,6 +191,7 @@ impl Pacer {
             max_frames_per_round_trip: settings.max_frames_in_flight,
             link_rate,
             in_flight_pts: VecDeque::new(),
+            refinement_pts: VecDeque::new(),
             quality: VideoQualityState::new(settings, max_quality),
             last_congestion: None,
             prev_lost_packets: path.lost_packets,
@@ -217,11 +221,13 @@ impl Pacer {
     /// The client decoded the frames up to `pts_ns`.
     pub(crate) fn acked(&mut self, pts_ns: u64) {
         prune_acked_pts(&mut self.in_flight_pts, pts_ns);
+        prune_acked_pts(&mut self.refinement_pts, pts_ns);
     }
 
     /// The client's answers are overdue: stop waiting for them.
     pub(crate) fn ack_overdue(&mut self) {
         self.in_flight_pts.pop_front();
+        self.refinement_pts.clear();
         self.link_rate().forget_all();
     }
 
@@ -272,7 +278,14 @@ impl Pacer {
         // What is in the network is limited by its bytes (see `has_room`). Counting those frames
         // too would leave a link unused whose reports take longer than its shortest round trip,
         // as on mobile networks. The client must still keep up with decoding what arrived.
-        let undecoded = arrived_undecoded(&self.in_flight_pts, &self.link_rate(), self.window_id);
+        // That goes for refinements too: they come faster than a slow client decodes them, and
+        // the next frame would wait behind them all.
+        let undecoded = {
+            let link = self.link_rate();
+            arrived_undecoded(&self.in_flight_pts, &link, self.window_id).saturating_add(
+                arrived_undecoded(&self.refinement_pts, &link, self.window_id),
+            )
+        };
         undecoded.saturating_add(more) >= MAX_IN_FLIGHT_FRAMES
             || underway >= self.max_frames_per_round_trip
     }
@@ -427,7 +440,9 @@ impl Pacer {
         // are limited and not their number, which would leave a fast but distant link unused.
         let by_bytes =
             frame.is_refresh && frame.budget.is_some() && !at.audio_active && !frame.congested;
-        if !by_bytes {
+        if by_bytes {
+            self.refinement_pts.push_back(frame.pts_ns);
+        } else {
             self.in_flight_pts.push_back(frame.pts_ns);
         }
         report
