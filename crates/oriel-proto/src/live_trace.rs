@@ -2,7 +2,7 @@
 //!
 //! Both `oriel-server` and `oriel-client` install [`LiveTraceLayer`] alongside their normal
 //! `fmt()` layer (which keeps its per-layer `EnvFilter` for stdout/log files). When no client is
-//! attached, `register_callsite` returns `Interest::never()` so hot paths pay zero formatting or
+//! attached, [`AttachedFilter`] returns `Interest::never()` so hot paths pay zero formatting or
 //! locking cost. When an operator runs `oriel-server trace` or `oriel-client trace`, the layer
 //! registers the requested [`Targets`] filter, calls `tracing::callsite::rebuild_interest_cache()`,
 //! and streams matching events straight to the attached terminal without restarting the process.
@@ -24,7 +24,8 @@ use tracing::field::{Field, Visit};
 use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::filter::Targets;
-use tracing_subscriber::layer::Context as LayerContext;
+use tracing_subscriber::layer::{Context as LayerContext, Filter};
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 static PROCESS_TRACE_ALLOWED: AtomicBool = AtomicBool::new(false);
@@ -184,9 +185,8 @@ impl LiveTraceState {
     }
 }
 
-/// `tracing_subscriber::Layer` that stays dormant (`Interest::never()`) until a trace client
-/// attaches via [`LiveTraceHandle`].
-pub struct LiveTraceLayer {
+/// Streams events to the trace clients attached via [`LiveTraceHandle`].
+struct LiveTraceLayer {
     state: Arc<LiveTraceState>,
 }
 
@@ -196,30 +196,42 @@ pub struct LiveTraceHandle {
     state: Arc<LiveTraceState>,
 }
 
-/// Create a paired [`LiveTraceLayer`] and [`LiveTraceHandle`].
-pub fn layer() -> (LiveTraceLayer, LiveTraceHandle) {
-    let state = Arc::new(LiveTraceState::new());
-    (
-        LiveTraceLayer {
-            state: Arc::clone(&state),
-        },
-        LiveTraceHandle { state },
-    )
+/// Lets through what an attached trace client asked for. As the filter of [`LiveTraceLayer`]
+/// alone it leaves the other layers their events; the layer's own `enabled` would not.
+struct AttachedFilter {
+    state: Arc<LiveTraceState>,
 }
 
-impl<S: Subscriber> Layer<S> for LiveTraceLayer {
-    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+impl<S> Filter<S> for AttachedFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: &LayerContext<'_, S>) -> bool {
+        self.state.any_matches(metadata)
+    }
+
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
         if self.state.any_matches(metadata) {
             Interest::always()
         } else {
             Interest::never()
         }
     }
+}
 
-    fn enabled(&self, metadata: &Metadata<'_>, _ctx: LayerContext<'_, S>) -> bool {
-        self.state.any_matches(metadata)
-    }
+/// The layer for a process's subscriber, and the handle that attaches trace clients to it.
+pub fn layer<S>() -> (impl Layer<S>, LiveTraceHandle)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let state = Arc::new(LiveTraceState::new());
+    let filter = AttachedFilter {
+        state: Arc::clone(&state),
+    };
+    let layer = LiveTraceLayer {
+        state: Arc::clone(&state),
+    };
+    (layer.with_filter(filter), LiveTraceHandle { state })
+}
 
+impl<S: Subscriber> Layer<S> for LiveTraceLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
         self.state.emit(event.metadata(), event);
     }
@@ -629,6 +641,47 @@ mod tests {
             tracing::debug!(value = 99, "after detach");
             assert!(rx.try_recv().is_err());
         });
+    }
+
+    /// Counts what is written to the normal log.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_normal_log_is_written_whether_or_not_a_client_is_attached() {
+        let log = Log::default();
+        let writer = log.clone();
+        let fmt = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_filter(Targets::new().with_default(tracing::Level::INFO));
+        let (live_layer, handle) = layer();
+        let subscriber = tracing_subscriber::registry().with(fmt).with(live_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("nobody attached");
+            let targets = Targets::from_str("oriel_proto::live_trace=debug").unwrap();
+            let (guard, _rx, _dropped) = handle.subscribe(targets);
+            tracing::warn!("somebody attached");
+            tracing::debug!("only for the client");
+            drop(guard);
+            tracing::warn!("detached");
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for line in ["nobody attached", "somebody attached", "detached"] {
+            assert!(log.contains(line), "{line} is missing in: {log}");
+        }
+        assert!(!log.contains("only for the client"), "got: {log}");
     }
 
     #[test]
