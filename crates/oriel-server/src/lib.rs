@@ -2,7 +2,6 @@
 //! over QUIC. The `oriel-server` binary is a thin entry point over these
 //! modules; they are a library so integration tests can drive them.
 
-pub mod apps;
 pub mod audio;
 pub mod compositor;
 pub mod damage;
@@ -11,12 +10,12 @@ pub mod gpu;
 mod link_rate;
 pub mod login_session;
 pub mod media;
-pub mod notifications;
 pub mod quic;
 pub mod session;
-pub mod settings_portal;
 pub mod shell_env;
 pub mod shm_frames;
 pub mod text_input;
-pub mod wallet;
 pub mod x11_selection;
+
+// The desktop services live in their own crate; the paths stay for this crate's modules.
+pub use oriel_desktop::{apps, notifications, settings_portal, wallet};

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/oriel-codec",
     "crates/oriel-proto",
+    "crates/oriel-desktop",
     "crates/oriel-server",
     "crates/oriel-client",
 ]
@@ -62,3 +63,4 @@ wgpu = { version = "30.0", default-features = false, features = ["std", "parking
 zbus = "5"
 oriel-proto = { path = "crates/oriel-proto" }
 oriel-codec = { path = "crates/oriel-codec", default-features = false }
+oriel-desktop = { path = "crates/oriel-desktop" }

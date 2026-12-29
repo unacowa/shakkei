@@ -15,6 +15,7 @@ pipewire.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 oriel-codec = { workspace = true, features = ["gpu-encoder"] }
+oriel-desktop.workspace = true
 oriel-proto.workspace = true
 rustls.workspace = true
 serde.workspace = true

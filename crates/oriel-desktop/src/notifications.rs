@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc as std_mpsc, LazyLock, Mutex, OnceLock};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -410,28 +410,44 @@ impl Hub {
     }
 }
 
-static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Mutex::default);
-static CONNECTION: OnceLock<zbus::blocking::Connection> = OnceLock::new();
-static SIGNALS: OnceLock<Mutex<std_mpsc::Sender<(Signal, Option<String>)>>> = OnceLock::new();
-static NOTIFY_JOBS: OnceLock<Mutex<std_mpsc::Sender<NotifyJob>>> = OnceLock::new();
-
-fn hub() -> std::sync::MutexGuard<'static, Hub> {
-    HUB.lock().unwrap_or_else(|e| e.into_inner())
+/// The session's notifications: what apps posted, and the client that shows them. Clones share
+/// one state. Without [`Notifications::serve`] nothing is ever posted.
+#[derive(Clone, Default)]
+pub struct Notifications {
+    inner: Arc<Inner>,
 }
 
-/// Emit `signals` from the signal thread: method handlers run on the bus connection's
-/// executor, which a blocking emit from inside them could stall.
-fn emit(signals: Vec<Signal>) {
-    if signals.is_empty() {
-        return;
+#[derive(Default)]
+struct Inner {
+    hub: Mutex<Hub>,
+    /// Set once the bus name is claimed.
+    bus: OnceLock<Bus>,
+}
+
+struct Bus {
+    signals: Mutex<std_mpsc::Sender<(Signal, Option<String>)>>,
+    jobs: Mutex<std_mpsc::Sender<NotifyJob>>,
+}
+
+impl Notifications {
+    fn hub(&self) -> std::sync::MutexGuard<'_, Hub> {
+        self.inner.hub.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let routed = hub().route(signals);
-    let Some(tx) = SIGNALS.get() else {
-        return;
-    };
-    let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
-    for signal in routed {
-        let _ = tx.send(signal);
+
+    /// Emit `signals` from the signal thread: method handlers run on the bus connection's
+    /// executor, which a blocking emit from inside them could stall.
+    fn emit(&self, signals: Vec<Signal>) {
+        if signals.is_empty() {
+            return;
+        }
+        let routed = self.hub().route(signals);
+        let Some(bus) = self.inner.bus.get() else {
+            return;
+        };
+        let tx = bus.signals.lock().unwrap_or_else(|e| e.into_inner());
+        for signal in routed {
+            let _ = tx.send(signal);
+        }
     }
 }
 
@@ -478,7 +494,7 @@ fn run_signal_thread(
     }
 }
 
-struct NotificationServer;
+struct NotificationServer(Notifications);
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl NotificationServer {
@@ -515,8 +531,9 @@ impl NotificationServer {
             expire_timeout,
             reply,
         };
-        let sent = NOTIFY_JOBS.get().is_some_and(|tx| {
-            tx.lock()
+        let sent = self.0.inner.bus.get().is_some_and(|bus| {
+            bus.jobs
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .send(job)
                 .is_ok()
@@ -531,8 +548,8 @@ impl NotificationServer {
     }
 
     fn close_notification(&self, id: u32) {
-        let signals = hub().close(id);
-        emit(signals);
+        let signals = self.0.hub().close(id);
+        self.0.emit(signals);
     }
 
     fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -555,7 +572,11 @@ struct NotifyJob {
 }
 
 /// Post the notifications of `Notify` calls, one at a time in the order they arrived.
-fn run_notify_worker(conn: zbus::blocking::Connection, rx: std_mpsc::Receiver<NotifyJob>) {
+fn run_notify_worker(
+    notifications: Notifications,
+    conn: zbus::blocking::Connection,
+    rx: std_mpsc::Receiver<NotifyJob>,
+) {
     // A connection's process never changes; most notifications come from a few apps.
     let mut pids: HashMap<String, Option<u32>> = HashMap::new();
     for job in rx {
@@ -577,7 +598,7 @@ fn run_notify_worker(conn: zbus::blocking::Connection, rx: std_mpsc::Receiver<No
             job.expire_timeout,
         );
         let (id, signals) = {
-            let mut hub = hub();
+            let mut hub = notifications.hub();
             let (id, signals) = hub.notify(Instant::now(), note, job.replaces_id);
             hub.set_owner(
                 id,
@@ -588,7 +609,7 @@ fn run_notify_worker(conn: zbus::blocking::Connection, rx: std_mpsc::Receiver<No
             );
             (id, signals)
         };
-        emit(signals);
+        notifications.emit(signals);
         let _ = job.reply.send(id);
     }
 }
@@ -602,57 +623,66 @@ fn connection_pid(conn: &zbus::blocking::Connection, sender: &str) -> Option<u32
         .ok()
 }
 
-/// Claim `org.freedesktop.Notifications` on the session bus. Must run before
-/// apps start, or one could D-Bus-activate the host's notification service first.
-pub fn start(dbus_address: &str) -> Result<()> {
-    if CONNECTION.get().is_some() {
-        return Ok(());
+impl Notifications {
+    /// Claim `org.freedesktop.Notifications` on the session bus. Must run before
+    /// apps start, or one could D-Bus-activate the host's notification service first.
+    pub fn serve(&self, dbus_address: &str) -> Result<()> {
+        if self.inner.bus.get().is_some() {
+            return Ok(());
+        }
+        let conn = zbus::blocking::connection::Builder::address(dbus_address)
+            .context("invalid D-Bus address")?
+            .name(BUS_NAME)?
+            .serve_at(OBJECT_PATH, NotificationServer(self.clone()))?
+            .build()
+            .context("failed to start the Oriel notification service")?;
+        let (signal_tx, signal_rx) = std_mpsc::channel();
+        let (job_tx, job_rx) = std_mpsc::channel();
+        let bus = Bus {
+            signals: Mutex::new(signal_tx),
+            jobs: Mutex::new(job_tx),
+        };
+        if self.inner.bus.set(bus).is_err() {
+            warn!("notification service started concurrently; keeping the first one");
+            return Ok(());
+        }
+        let worker_conn = conn.clone();
+        let worker = self.clone();
+        std::thread::Builder::new()
+            .name("notify-signals".into())
+            .spawn(move || run_signal_thread(conn, signal_rx))
+            .context("failed to spawn the notification signal thread")?;
+        std::thread::Builder::new()
+            .name("notify-worker".into())
+            .spawn(move || run_notify_worker(worker, worker_conn, job_rx))
+            .context("failed to spawn the notification worker thread")?;
+        info!(bus_name = BUS_NAME, "notification service started");
+        Ok(())
     }
-    let conn = zbus::blocking::connection::Builder::address(dbus_address)
-        .context("invalid D-Bus address")?
-        .name(BUS_NAME)?
-        .serve_at(OBJECT_PATH, NotificationServer)?
-        .build()
-        .context("failed to start the Oriel notification service")?;
-    let (signal_tx, signal_rx) = std_mpsc::channel();
-    let (job_tx, job_rx) = std_mpsc::channel();
-    if SIGNALS.set(Mutex::new(signal_tx)).is_err()
-        || NOTIFY_JOBS.set(Mutex::new(job_tx)).is_err()
-        || CONNECTION.set(conn.clone()).is_err()
-    {
-        warn!("notification service started concurrently; keeping the first one");
-        return Ok(());
+
+    /// Start sending notifications (the queued ones first) to the client behind `tx`.
+    pub fn attach(&self, tx: mpsc::UnboundedSender<ControlMessage>) -> ClientLink {
+        let (generation, signals) = self.hub().attach(Instant::now(), tx);
+        self.emit(signals);
+        ClientLink {
+            notifications: self.clone(),
+            generation,
+        }
     }
-    let worker_conn = conn.clone();
-    std::thread::Builder::new()
-        .name("notify-signals".into())
-        .spawn(move || run_signal_thread(conn, signal_rx))
-        .context("failed to spawn the notification signal thread")?;
-    std::thread::Builder::new()
-        .name("notify-worker".into())
-        .spawn(move || run_notify_worker(worker_conn, job_rx))
-        .context("failed to spawn the notification worker thread")?;
-    info!(bus_name = BUS_NAME, "notification service started");
-    Ok(())
 }
 
 /// Forwards notifications to one display client while it is alive. Dropping it reports the
 /// notifications that client was showing as closed.
 pub struct ClientLink {
+    notifications: Notifications,
     generation: u64,
 }
 
 impl ClientLink {
-    /// Start sending notifications (the queued ones first) to the client behind `tx`.
-    pub fn attach(tx: mpsc::UnboundedSender<ControlMessage>) -> Self {
-        let (generation, signals) = hub().attach(Instant::now(), tx);
-        emit(signals);
-        Self { generation }
-    }
-
     /// A handle for reporting the client's closes and actions from another task.
     pub fn handle(&self) -> ClientHandle {
         ClientHandle {
+            notifications: self.notifications.clone(),
             generation: self.generation,
         }
     }
@@ -661,36 +691,47 @@ impl ClientLink {
 /// Reports what the user does with one display client's notifications. Report them in the
 /// order the client sent them: a click is usually followed at once by its notification
 /// closing, and an action reported after that close is ignored.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct ClientHandle {
+    notifications: Notifications,
     generation: u64,
 }
 
 impl ClientHandle {
     /// The client closed notification `id` with spec reason `reason`.
     pub fn closed(&self, id: u32, reason: u32) {
-        let signals = hub().client_closed(self.generation, id, reason);
-        emit(signals);
+        let signals = self
+            .notifications
+            .hub()
+            .client_closed(self.generation, id, reason);
+        self.notifications.emit(signals);
     }
 
     /// Whether `action_key` is an action of notification `id`, and if so, the process id
     /// that posted it, when known.
     pub fn owner(&self, id: u32, action_key: &str) -> Option<Option<u32>> {
-        hub().action_owner(self.generation, id, action_key)
+        self.notifications
+            .hub()
+            .action_owner(self.generation, id, action_key)
     }
 
     /// The user invoked `action_key` of notification `id`; `activation_token` (a session
     /// `xdg-activation` token) goes to the app first, so it can raise its window.
     pub fn invoked(&self, id: u32, action_key: String, activation_token: Option<String>) {
-        let signals = hub().client_action(self.generation, id, action_key, activation_token);
-        emit(signals);
+        let signals = self.notifications.hub().client_action(
+            self.generation,
+            id,
+            action_key,
+            activation_token,
+        );
+        self.notifications.emit(signals);
     }
 }
 
 impl Drop for ClientLink {
     fn drop(&mut self) {
-        let signals = hub().detach(self.generation);
-        emit(signals);
+        let signals = self.notifications.hub().detach(self.generation);
+        self.notifications.emit(signals);
     }
 }
 

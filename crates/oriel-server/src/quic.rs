@@ -710,6 +710,7 @@ struct Shared {
     clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
     /// Optional Oriel-hosted secrets daemon on the host user bus.
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
     /// GUI windows currently detached from the display client; remembered across
     /// disconnects/reconnects until reattached or closed.
     detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
@@ -723,6 +724,7 @@ pub async fn run_server(
     event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
 ) -> Result<()> {
     run_server_with_limits(
         endpoint,
@@ -731,6 +733,7 @@ pub async fn run_server(
         event_rx,
         xfer_mount,
         wallet,
+        desktop,
         AuthLimits::default(),
     )
     .await
@@ -744,6 +747,7 @@ pub async fn run_server_with_limits(
     mut event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
     wallet: Arc<crate::wallet::WalletManager>,
+    desktop: oriel_desktop::Desktop,
     auth_limits: AuthLimits,
 ) -> Result<()> {
     let actual_addr = endpoint
@@ -773,6 +777,7 @@ pub async fn run_server_with_limits(
         clipboard_offer: Arc::default(),
         xfer_mount,
         wallet,
+        desktop,
         detached_windows: Arc::default(),
     });
     while let Some(incoming) = endpoint.accept().await {
@@ -1520,7 +1525,7 @@ async fn run_display_session(
     }
     // Desktop notifications from remote apps, the ones queued while no client was connected
     // first. Dropped when the session ends, reporting what the client showed as closed.
-    let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
+    let notifications = shared.desktop.notifications.attach(out_tx.clone());
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
     let wallet_status_task = {

@@ -72,6 +72,8 @@ impl SessionEnvInfo {
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 static SESSION_INFO: OnceLock<Mutex<SessionEnvInfo>> = OnceLock::new();
+/// The session's settings backend, next to the synced settings it serves.
+static SETTINGS_PORTAL: OnceLock<crate::settings_portal::SettingsPortal> = OnceLock::new();
 
 /// Validate and return the host `XDG_RUNTIME_DIR`.
 ///
@@ -153,6 +155,7 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
 
 /// Owns the session's own directory and its lock, and takes back what the session announced.
 pub struct SessionGuard {
+    desktop: oriel_desktop::Desktop,
     runtime_dir: PathBuf,
     /// The file transfer mount in the session directory, unmounted once the compositor and
     /// its apps are gone (they may have files open in it).
@@ -178,13 +181,18 @@ impl SessionGuard {
             ..SessionEnvInfo::default()
         }));
         serve_desktop_settings(&SyncedSettings::before_sync());
-        if let Err(err) = crate::notifications::start(&dbus_address) {
+        let desktop = oriel_desktop::Desktop::default();
+        if let Err(err) = desktop.notifications.serve(&dbus_address) {
             warn!(error = %err, "notification service not started; remote apps cannot show notifications");
         }
-        if let Err(err) = crate::settings_portal::start(&dbus_address) {
+        if let Err(err) = SETTINGS_PORTAL
+            .get_or_init(Default::default)
+            .serve(&dbus_address)
+        {
             warn!(error = %err, "settings portal backend not started");
         }
         Ok(Self {
+            desktop,
             runtime_dir,
             xfer_mount: None,
             _lock: lock,
@@ -198,6 +206,11 @@ impl SessionGuard {
 
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// The session's desktop services, for the client connections.
+    pub fn desktop(&self) -> oriel_desktop::Desktop {
+        self.desktop.clone()
     }
 
     /// Record the Wayland socket name once the headless compositor is ready, and announce the
@@ -443,7 +456,8 @@ fn serve_desktop_settings(synced: &SyncedSettings) {
         contrast,
     } = *synced;
     let has_breeze_gtk = find_xdg_data_path("themes/Breeze-Dark").is_some();
-    crate::settings_portal::update(&crate::settings_portal::DesktopSettings {
+    let portal = SETTINGS_PORTAL.get_or_init(Default::default);
+    portal.update(&crate::settings_portal::DesktopSettings {
         appearance: scheme.map(|scheme| {
             let (gnome_color_scheme, gtk_theme) = gnome_appearance(scheme, has_breeze_gtk);
             crate::settings_portal::Appearance {

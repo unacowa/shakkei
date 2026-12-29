@@ -80,10 +80,15 @@ pub struct WalletConfig {
 }
 
 impl WalletConfig {
-    /// Detect the host user bus and installed secrets daemon for a live Oriel session.
-    pub fn detect(host_runtime_dir: &Path, wayland_socket: PathBuf) -> Self {
+    /// Detect the installed secrets daemon for a live Oriel session on the user bus at
+    /// `user_bus_address`.
+    pub fn detect(
+        user_bus_address: Option<String>,
+        host_runtime_dir: &Path,
+        wayland_socket: PathBuf,
+    ) -> Self {
         Self {
-            user_bus_address: crate::login_session::user_bus_address(host_runtime_dir),
+            user_bus_address,
             host_runtime_dir: host_runtime_dir.to_path_buf(),
             wayland_socket,
             daemon_bin: find_wallet_daemon(),
