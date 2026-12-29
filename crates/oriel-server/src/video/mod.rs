@@ -24,6 +24,8 @@ pub(crate) mod link_rate;
 mod pacing;
 mod quality;
 mod send;
+#[cfg(test)]
+mod sim;
 
 use link_rate::LinkRate;
 use send::{OutgoingFrame, VideoSender};
