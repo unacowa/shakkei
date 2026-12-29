@@ -24,6 +24,8 @@ mod scale;
 mod selection;
 mod surface_tree;
 mod tablet;
+#[cfg(test)]
+mod tests;
 mod text_field;
 mod windows;
 mod x11;
