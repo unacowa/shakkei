@@ -34,13 +34,13 @@ use crate::hosts::parse_uri;
 use crate::quic::{self, Connected, OtherVersion, SessionTakenOver};
 use crate::window::{ClientUiEvent, UiSender};
 
-/// With nothing arriving for this long, the link is poor. The server sends its resource usage
-/// every second, and answers this client's keep-alives.
+/// With nothing arriving for this long, the link is poor: the server answers this client's
+/// keep-alives.
 const POOR_AFTER: Duration = Duration::from_secs(3);
 /// With nothing arriving for this long, the connection is given up.
 pub(crate) const LOST_AFTER: Duration = Duration::from_secs(10);
 /// How long nothing arrives before this client asks for a sign of life. Often enough for
-/// `POOR_AFTER`, and rarer than what the server sends anyway.
+/// `POOR_AFTER`.
 pub(crate) const KEEP_ALIVE: Duration = Duration::from_millis(1500);
 /// How often to look whether something arrived.
 const LOOK_EVERY: Duration = Duration::from_millis(500);

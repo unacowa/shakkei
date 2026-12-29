@@ -168,8 +168,8 @@ impl WindowHandler for ClientApp {
         if non_size_changed || size_changed || first {
             let msg = win.configured_message(window_id);
             let urgent = first || non_size_changed;
-            let resizing = size_changed && resizing;
-            if let Some(msg) = win.pace.configured(msg, Instant::now(), urgent, resizing) {
+            let redraws = size_changed && resizing;
+            if let Some(msg) = win.pace.configured(msg, Instant::now(), urgent, redraws) {
                 debug!(
                     window_id,
                     new_w,
