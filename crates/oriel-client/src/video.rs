@@ -497,66 +497,6 @@ pub(crate) async fn show_window_stream(
     }
 }
 
-/// The pictures of popups, which come over the control stream and are shown at once.
-pub(crate) struct Popups {
-    viewer: Viewer,
-    codec: VideoCodec,
-    decoders: HashMap<WindowId, WindowVideoDecoder>,
-    /// Those that wait for a new keyframe after a frame that could not be decoded.
-    lost: HashSet<WindowId>,
-}
-
-impl Popups {
-    pub(crate) fn new(viewer: Viewer, codec: VideoCodec) -> Self {
-        Self {
-            viewer,
-            codec,
-            decoders: HashMap::new(),
-            lost: HashSet::new(),
-        }
-    }
-
-    pub(crate) fn show(
-        &mut self,
-        window_id: WindowId,
-        (width, height): (u32, u32),
-        shape: FrameShape,
-        is_keyframe: bool,
-        payload: &[u8],
-    ) {
-        if self.lost.contains(&window_id) {
-            if !is_keyframe {
-                return;
-            }
-            self.lost.remove(&window_id);
-        }
-        let codec = self.codec;
-        let decoder = self
-            .decoders
-            .entry(window_id)
-            .or_insert_with(|| WindowVideoDecoder::new(codec));
-        match decoder.decode(width, height, is_keyframe, payload) {
-            Ok(decoded) => {
-                let frame = Frame::new(decoded, shape);
-                self.viewer.ui_tx.push_frame(window_id, frame);
-            }
-            Err(err) => {
-                let asked = self.viewer.request_resend(window_id);
-                warn!(window_id, error = %err, asked, "popup decode error");
-                if asked {
-                    self.decoders.remove(&window_id);
-                    self.lost.insert(window_id);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn closed(&mut self, window_id: WindowId) {
-        self.decoders.remove(&window_id);
-        self.lost.remove(&window_id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

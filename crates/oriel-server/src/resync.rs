@@ -43,8 +43,8 @@ pub(crate) struct Resync {
     awaited: Option<u64>,
     /// Requests that came by meanwhile, in order.
     requests: Vec<CompositorEvent>,
-    /// The newest picture of each window (`false`) and popup (`true`) that came by meanwhile.
-    pictures: HashMap<(bool, WindowId), CompositorEvent>,
+    /// The newest picture of each window and popup that came by meanwhile.
+    pictures: HashMap<WindowId, CompositorEvent>,
 }
 
 impl Resync {
@@ -65,8 +65,8 @@ impl Resync {
                 return Step::Snapshot;
             }
             Replay::Marker(_) | Replay::State => {}
-            Replay::Picture { popup, window_id } => {
-                self.pictures.insert((popup, window_id), event);
+            Replay::Picture(window_id) => {
+                self.pictures.insert(window_id, event);
             }
             Replay::Request => self.requests.push(event),
         }
@@ -82,10 +82,10 @@ impl Resync {
         // it waited to be read, and is then the only copy. One of a window the snapshot
         // does not name is of a window that is gone.
         for event in &mut snapshot {
-            let Replay::Picture { popup, window_id } = event.replay() else {
+            let Replay::Picture(window_id) = event.replay() else {
                 continue;
             };
-            if let Some(mut newer) = self.pictures.remove(&(popup, window_id)) {
+            if let Some(mut newer) = self.pictures.remove(&window_id) {
                 if let CompositorEvent::FrameCommitted { damage, .. } = &mut newer {
                     *damage = FrameDamage::Full;
                 }

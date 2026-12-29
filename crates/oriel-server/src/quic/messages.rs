@@ -159,7 +159,6 @@ pub(super) fn message_of(event: CompositorEvent) -> Option<ControlMessage> {
         }
         // Pictures go through an encoder, offers may register files, and the marker is for us.
         E::FrameCommitted { .. }
-        | E::PopupFrame { .. }
         | E::ClipboardOffer { .. }
         | E::DragOffer { .. }
         | E::SnapshotTaken { .. } => return None,

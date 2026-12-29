@@ -10,7 +10,6 @@ mod listen;
 mod messages;
 mod offers;
 mod pending;
-mod popups;
 mod session;
 mod sound;
 

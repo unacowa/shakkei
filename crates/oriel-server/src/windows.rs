@@ -77,6 +77,7 @@ pub(crate) enum Event<P> {
         id: WindowId,
         ask: Ask,
     },
+    /// A new picture of a window or popup.
     Frame {
         id: WindowId,
         frame: Frame<P>,
@@ -96,10 +97,6 @@ pub(crate) enum Event<P> {
         y: i32,
         width: u32,
         height: u32,
-    },
-    PopupFrame {
-        id: WindowId,
-        frame: Frame<P>,
     },
     Closed {
         id: WindowId,
@@ -373,7 +370,8 @@ impl<P: Clone + PartialEq> Ledger<P> {
             events.push(popup_created(id, popup, &frame));
         }
         entry.frame = Some(frame.clone());
-        events.push(Event::PopupFrame { id, frame });
+        let damage = FrameDamage::Full;
+        events.push(Event::Frame { id, frame, damage });
         events
     }
 
@@ -441,14 +439,10 @@ impl<P: Clone + PartialEq> Ledger<P> {
     /// The event that shows the picture of announced window or popup `id` again, whole.
     pub(crate) fn picture_of(&self, id: WindowId) -> Option<Event<P>> {
         let entry = self.entries.get(&id).filter(|e| e.announced)?;
-        let frame = entry.frame.clone()?;
-        Some(match entry.kind {
-            Kind::Toplevel(_) => Event::Frame {
-                id,
-                frame,
-                damage: FrameDamage::Full,
-            },
-            Kind::Popup(_) => Event::PopupFrame { id, frame },
+        Some(Event::Frame {
+            id,
+            frame: entry.frame.clone()?,
+            damage: FrameDamage::Full,
         })
     }
 }
@@ -509,7 +503,6 @@ mod tests {
                 Event::Frame { .. } => "frame",
                 Event::PopupCreated { .. } => "popup",
                 Event::PopupMoved { .. } => "popup moved",
-                Event::PopupFrame { .. } => "popup frame",
                 Event::Closed { .. } => "closed",
             })
             .collect()
@@ -577,6 +570,10 @@ mod tests {
                     }
                     // A client takes a window's size from its pictures.
                     Event::Frame { id, frame, .. } => {
+                        if let Some(popup) = self.popups.get_mut(&id) {
+                            popup.picture = Some(frame.pixels);
+                            continue;
+                        }
                         let window = self.window(id);
                         window.size = (frame.geometry.width, frame.geometry.height);
                         window.picture = Some(frame.pixels);
@@ -602,9 +599,6 @@ mod tests {
                     }
                     Event::PopupMoved { id, x, y, .. } => {
                         self.popups.get_mut(&id).unwrap().position = (x, y);
-                    }
-                    Event::PopupFrame { id, frame } => {
-                        self.popups.get_mut(&id).unwrap().picture = Some(frame.pixels);
                     }
                     Event::Closed { id } => {
                         let known =
@@ -738,10 +732,10 @@ mod tests {
         };
         let events = ledger.commit_popup(2, shadowed.clone());
         assert_eq!(events[0], created);
-        assert_eq!(kinds(&events), ["popup", "popup frame"]);
+        assert_eq!(kinds(&events), ["popup", "frame"]);
         assert_eq!(
             kinds(&ledger.commit_popup(3, frame(3, 5, 5))),
-            ["popup", "popup frame"]
+            ["popup", "frame"]
         );
         assert_eq!(ledger.commit_popup(2, shadowed), vec![]);
         assert!(ledger.move_popup(2, (0, 0), (26, 36)).is_some());
@@ -750,7 +744,7 @@ mod tests {
         assert_eq!(ledger.parent_of(3), Some(2));
         let picture = |id| ledger.picture_of(id).into_iter().collect();
         assert_eq!(kinds(&picture(1)), ["frame"]);
-        assert_eq!(kinds(&picture(2)), ["popup frame"]);
+        assert_eq!(kinds(&picture(2)), ["frame"]);
         let (popups, events) = ledger.remove(1);
         assert_eq!(popups, [2, 3]);
         assert_eq!(kinds(&events), ["closed", "closed", "closed"]);

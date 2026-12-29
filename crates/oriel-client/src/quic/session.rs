@@ -13,7 +13,7 @@ use oriel_proto::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-use crate::video::{self, FrameShape, Viewer};
+use crate::video::{self, Viewer};
 use crate::window::{ActiveCursor, ClientUiEvent, CursorImage, UiSender};
 
 use super::connect::{closed_as_superseded, connect_and_auth, Connected, SessionTakenOver};
@@ -45,7 +45,7 @@ pub async fn run_client(
 
 /// Run the session on a connection until it ends.
 pub(crate) async fn run_session(
-    (conn, mut send, mut recv, selected_codec): Connected,
+    (conn, mut send, mut recv, _codec): Connected,
     enable_audio_bridge: bool,
     ui_tx: UiSender,
     ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
@@ -101,10 +101,9 @@ pub(crate) async fn run_session(
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let audio_dgram_task = spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks));
     let viewer = Viewer::new(ui_tx.clone(), frame_ack_tx);
-    let uni_task = spawn_uni_stream_acceptor(conn.clone(), viewer.clone(), audio_sinks);
+    let uni_task = spawn_uni_stream_acceptor(conn.clone(), viewer, audio_sinks);
 
     // Read server control events and dispatch to Wayland UI thread.
-    let mut popups = video::Popups::new(viewer, selected_codec);
     let mut microphone = Microphone::new(conn.clone(), enable_audio_bridge);
 
     // Dedicated control-stream reader task: `read_control_message` performs multiple
@@ -141,31 +140,7 @@ pub(crate) async fn run_session(
                     continue;
                 }
             };
-            if let ControlMessage::WindowClosed { window_id } = &msg {
-                popups.closed(*window_id);
-            }
             match msg {
-                ControlMessage::PopupFrame {
-                    window_id,
-                    width,
-                    height,
-                    logical_width,
-                    logical_height,
-                    geometry,
-                    input_bounds,
-                    opaque,
-                    is_keyframe,
-                    bgra,
-                } => {
-                    let shape = FrameShape {
-                        logical_width,
-                        logical_height,
-                        geometry,
-                        input_bounds,
-                        opaque,
-                    };
-                    popups.show(window_id, (width, height), shape, is_keyframe, &bgra);
-                }
                 msg @ (ControlMessage::ClipboardOffer { .. }
                 | ControlMessage::RemoteDragStart { .. }) => {
                     let _ = clipboard_tx.send(msg);

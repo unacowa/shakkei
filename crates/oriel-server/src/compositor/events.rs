@@ -45,17 +45,6 @@ pub enum CompositorEvent {
         width: u32,
         height: u32,
     },
-    PopupFrame {
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        geometry: FrameRect,
-        input_bounds: FrameRect,
-        opaque: FrameRect,
-        bgra: Vec<u8>,
-    },
     StartMove {
         window_id: WindowId,
     },
@@ -91,6 +80,7 @@ pub enum CompositorEvent {
     WindowClosed {
         window_id: WindowId,
     },
+    /// A new picture of a window or popup.
     FrameCommitted {
         window_id: WindowId,
         width: u32,
@@ -186,9 +176,9 @@ pub(crate) enum Replay {
     /// It tells how the session is. The snapshot tells that too, as far as it is still
     /// true, so an event from before the snapshot is dropped.
     State,
-    /// The newest picture of a window (`popup` false) or popup: state, but kept until the
-    /// snapshot, because a later picture can take the place of an unread one.
-    Picture { popup: bool, window_id: WindowId },
+    /// The newest picture of a window or popup: state, but kept until the snapshot, because a
+    /// later picture can take the place of an unread one.
+    Picture(WindowId),
     /// It asks for something once. No snapshot tells it, so it is never dropped, and is
     /// sent after the snapshot that names its window.
     Request,
@@ -215,14 +205,7 @@ impl CompositorEvent {
             | Self::ClipboardOffer { .. }
             | Self::PrimarySelectionText { .. }
             | Self::IdleInhibit { .. } => Replay::State,
-            Self::FrameCommitted { window_id, .. } => Replay::Picture {
-                popup: false,
-                window_id: *window_id,
-            },
-            Self::PopupFrame { window_id, .. } => Replay::Picture {
-                popup: true,
-                window_id: *window_id,
-            },
+            Self::FrameCommitted { window_id, .. } => Replay::Picture(*window_id),
             // The two an app can ask for before anyone listens are also repeated by the
             // snapshot until a client answers: see `Ledger::ask`.
             Self::SetMaximized { .. }
@@ -324,17 +307,6 @@ impl From<windows::Event<FramePixels>> for CompositorEvent {
                 y,
                 width,
                 height,
-            },
-            Event::PopupFrame { id, frame } => Self::PopupFrame {
-                window_id: id,
-                width: frame.width,
-                height: frame.height,
-                logical_width: frame.logical_width,
-                logical_height: frame.logical_height,
-                geometry: frame.geometry,
-                input_bounds: frame.input_bounds,
-                opaque: frame.opaque,
-                bgra: Arc::unwrap_or_clone(frame.pixels.to_cpu_bgra()),
             },
             Event::Closed { id } => Self::WindowClosed { window_id: id },
         }

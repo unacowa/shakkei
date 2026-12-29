@@ -523,7 +523,7 @@ impl AppState {
             popup.last_composite_sig = Some(layout.signature.clone());
         }
 
-        // On the CPU: its picture goes over the control stream.
+        // On the CPU, which is quick enough for something this small.
         let layers = self.layers(&root_surface, &layout).into_iter();
         let layers: Vec<CompositeLayer> = layers.map(|(_, layer)| layer).collect();
         let (width, height) = layout.composite_size;

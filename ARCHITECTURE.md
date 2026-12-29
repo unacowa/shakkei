@@ -45,11 +45,13 @@ A part that cannot say in a line what it must not know is a module, not a crate.
 - `quic/` lets clients in (`accept`, `credentials`, `pending`), gives the display to one of them
   (`display`), and has that one's session: `session` is its loop, `bus` and `forward` are the
   way out, `inbox` the way in. `messages` is what is the same on both sides.
-- `video/` sends the pictures of windows.
+- `video/` sends the pictures of windows and popups, each on a stream of its own.
 - At the end the hosted password store goes first, then the compositor with the apps' display,
   then what the session put on the user's computer, and the connections last.
 
 ## The way of a picture
 
 commit → read back or map → composite → newest per window → encode → QUIC → decode → pace →
-newest per window → local commit. Each added step or thread switch costs latency: measure it.
+newest per window → local commit. Popups go the same way: the control stream carries no
+pictures but cursors, so that keys and messages do not wait behind one. A picture can arrive
+before the message that opens its window, and waits for it in the client's mailbox. Each added step or thread switch costs latency: measure it.
