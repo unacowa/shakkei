@@ -33,6 +33,50 @@ pub(crate) fn tile_is_opaque(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, 
     simd::tile_is_opaque_scalar(bgra, fb_w, x0, y0, tw, th)
 }
 
+/// What `classify_cpu_tile` counts in a row of pixels.
+struct RowScan {
+    /// Bits set in every pixel.
+    common_bits: u32,
+    /// Pixels like the one before.
+    equal: u32,
+    /// Pixels of which a color differs by 16 or more from the one before.
+    sharp: u32,
+}
+
+fn scan_row(row: &[[u8; 4]]) -> RowScan {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2(row: &[[u8; 4]]) -> RowScan {
+            scan_row_any(row)
+        }
+        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { with_avx2(row) };
+        }
+    }
+    scan_row_any(row)
+}
+
+#[inline(always)]
+fn scan_row_any(row: &[[u8; 4]]) -> RowScan {
+    let common_bits = row
+        .iter()
+        .fold(u32::MAX, |bits, px| bits & u32::from_le_bytes(*px));
+    let (mut equal, mut sharp) = (0, 0);
+    for (px, before) in row[1..].iter().zip(row) {
+        let (a, b) = (u32::from_le_bytes(*px), u32::from_le_bytes(*before));
+        let step = |shift: u32| ((a >> shift) & 0xFF).abs_diff((b >> shift) & 0xFF);
+        equal += u32::from(a == b);
+        sharp += u32::from(step(0).max(step(8)).max(step(16)) >= 16);
+    }
+    RowScan {
+        common_bits,
+        equal,
+        sharp,
+    }
+}
+
 /// Single-pass zero-allocation CPU tile scan returning `(CPU_SCAN_*, first_px_u32)`.
 pub(super) fn classify_cpu_tile(
     bgra: &[u8],
@@ -54,47 +98,22 @@ pub(super) fn classify_cpu_tile(
         bgra[first_off + 3],
     ]);
     let mut and_mask = u32::MAX;
-    let mut all_same = true;
     let mut horiz_eq = 0u32;
     let mut sharp_step = 0u32;
     let mut vert_neq = 0u32;
     let mut prev_row_first = first_px;
 
-    for py in 0..(th as usize) {
-        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        let row_first = u32::from_le_bytes([
-            bgra[row_off],
-            bgra[row_off + 1],
-            bgra[row_off + 2],
-            bgra[row_off + 3],
-        ]);
-        if py > 0 && row_first != prev_row_first {
-            vert_neq += 1;
-        }
+    for row in bgra[first_off..].chunks(stride).take(th as usize) {
+        let row = row[..tw as usize * 4].as_chunks::<4>().0;
+        let counts = scan_row(row);
+        and_mask &= counts.common_bits;
+        horiz_eq += counts.equal;
+        sharp_step += counts.sharp;
+        let row_first = u32::from_le_bytes(row[0]);
+        vert_neq += u32::from(row_first != prev_row_first);
         prev_row_first = row_first;
-        and_mask &= row_first;
-        if row_first != first_px {
-            all_same = false;
-        }
-        let mut prev_px = row_first;
-        for px in 1..(tw as usize) {
-            let p = row_off + px * 4;
-            let cur_px = u32::from_le_bytes([bgra[p], bgra[p + 1], bgra[p + 2], bgra[p + 3]]);
-            and_mask &= cur_px;
-            if cur_px == prev_px {
-                horiz_eq += 1;
-            } else {
-                all_same = false;
-                let db = (cur_px & 0xFF).abs_diff(prev_px & 0xFF);
-                let dg = ((cur_px >> 8) & 0xFF).abs_diff((prev_px >> 8) & 0xFF);
-                let dr = ((cur_px >> 16) & 0xFF).abs_diff((prev_px >> 16) & 0xFF);
-                if db.max(dg).max(dr) >= 16 {
-                    sharp_step += 1;
-                }
-                prev_px = cur_px;
-            }
-        }
     }
+    let all_same = vert_neq == 0 && horiz_eq == (tw - 1) * th;
 
     let mut flags = 0u8;
     if (and_mask & 0xFF00_0000) == 0xFF00_0000 {
@@ -157,6 +176,8 @@ pub(super) fn try_write_palette_tile(
     let mut uniq_colors = [0u32; 16];
     let mut uniq_counts = [0u32; 16];
     let mut n_uniq = 0usize;
+    // Most pixels have the color of the one before.
+    let mut last = (0u32, 0usize);
 
     for py in 0..(th as usize) {
         let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
@@ -168,22 +189,21 @@ pub(super) fn try_write_palette_tile(
                 cur_bgra[p + 2],
                 if is_opaque { 255 } else { cur_bgra[p + 3] },
             ]);
-            // Check MRU slot 0 first (hits 70-95% of background pixels on 1st comparison).
-            let mut found = None;
-            for (i, &uc) in uniq_colors.iter().enumerate().take(n_uniq) {
-                if uc == c {
-                    found = Some(i);
-                    break;
-                }
+            if c == last.0 && n_uniq > 0 {
+                uniq_counts[last.1] += 1;
+                continue;
             }
+            let found = uniq_colors[..n_uniq].iter().position(|&uc| uc == c);
             if let Some(idx) = found {
                 uniq_counts[idx] += 1;
+                last = (c, idx);
             } else {
                 if n_uniq >= 16 {
                     return false;
                 }
                 uniq_colors[n_uniq] = c;
                 uniq_counts[n_uniq] = 1;
+                last = (c, n_uniq);
                 n_uniq += 1;
             }
         }
@@ -279,6 +299,7 @@ pub(super) fn try_write_palette_tile(
     out.reserve((th as usize) * row_packed_bytes);
     let mut prev_packed = [0u8; 32];
     let mut cur_packed = [0u8; 32];
+    let mut last = (palette[0], 0);
 
     for py in 0..(th as usize) {
         cur_packed[..row_packed_bytes].fill(0);
@@ -291,13 +312,11 @@ pub(super) fn try_write_palette_tile(
                 cur_bgra[p + 2],
                 if is_opaque { 255 } else { cur_bgra[p + 3] },
             ]);
-            let mut idx = 0u8;
-            for (pi, &pc) in palette[..pal_len].iter().enumerate() {
-                if pc == c {
-                    idx = pi as u8;
-                    break;
-                }
+            if c != last.0 {
+                let at = palette[..pal_len].iter().position(|&pc| pc == c);
+                last = (c, at.unwrap_or(0));
             }
+            let idx = last.1 as u8;
             let bit_pos = px * bits_per_idx;
             cur_packed[bit_pos >> 3] |= idx << (bit_pos & 7);
         }

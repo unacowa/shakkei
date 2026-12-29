@@ -55,15 +55,7 @@ impl ShmSource<'_> {
         for (y, dst) in out.chunks_mut(stride).take(self.height).enumerate() {
             let src = self.row(y, 0, self.width);
             let dst = &mut dst[..src.len()];
-            if self.opaque {
-                let dst = dst.as_chunks_mut::<4>().0;
-                for (dst, src) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                    let alpha = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    *dst = (u32::from_ne_bytes(*src) | alpha).to_ne_bytes();
-                }
-            } else {
-                dst.copy_from_slice(src);
-            }
+            copy_pixels(dst, src, self.opaque);
         }
     }
 
@@ -219,12 +211,16 @@ fn pixels_equal(a: &[u8], b: &[u8], opaque: bool) -> bool {
     diff & color == 0
 }
 
+/// In one pass, and without reading `dst`.
 fn copy_pixels(dst: &mut [u8], src: &[u8], opaque: bool) {
-    dst.copy_from_slice(src);
-    if opaque {
-        for px in dst.as_chunks_mut::<4>().0 {
-            px[3] = 0xFF;
-        }
+    if !opaque {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let alpha = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+    let dst = dst.as_chunks_mut::<4>().0;
+    for (dst, src) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+        *dst = (u32::from_ne_bytes(*src) | alpha).to_ne_bytes();
     }
 }
 

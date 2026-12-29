@@ -49,11 +49,21 @@ impl ClientApp {
                 app_id,
                 width,
                 height,
+                maximized,
+                fullscreen,
+                server_side_decoration,
             } => {
+                let decoration = if server_side_decoration {
+                    DecorationMode::Server
+                } else {
+                    DecorationMode::Client
+                };
                 if self.windows.contains_key(&window_id) {
+                    self.set_decoration(window_id, decoration);
                     self.rename_window(window_id, title, app_id);
                 } else {
-                    self.open_window(window_id, title, app_id, (width, height));
+                    let (size, state) = ((width, height), (maximized, fullscreen));
+                    self.open_window(window_id, (title, app_id), size, state, decoration);
                 }
             }
             ClientUiEvent::IdleInhibit { window_id, active } => {
@@ -121,10 +131,6 @@ impl ClientApp {
                         .show_window_menu(seat, self.input.last_button_serial, (x, y));
                 }
             }
-            ClientUiEvent::SetDecorationMode {
-                window_id,
-                server_side,
-            } => self.set_decoration_mode(window_id, server_side),
             ClientUiEvent::ActivateWindow {
                 window_id,
                 activation_token,
@@ -166,9 +172,10 @@ impl ClientApp {
     fn open_window(
         &mut self,
         window_id: WindowId,
-        title: String,
-        app_id: String,
+        (title, app_id): (String, String),
         size: (u32, u32),
+        (maximized, fullscreen): (bool, bool),
+        decoration: DecorationMode,
     ) {
         let wl = &self.wl;
         let surface = wl.compositor_state.create_surface(&wl.qh);
@@ -182,9 +189,11 @@ impl ClientApp {
             .fractional_scale_manager
             .as_ref()
             .map(|fsm| fsm.get_fractional_scale(&surface, &wl.qh, window_id));
-        let window = wl
-            .xdg_shell
-            .create_window(surface, WindowDecorations::RequestClient, &wl.qh);
+        let decorations = match decoration {
+            DecorationMode::Server => WindowDecorations::RequestServer,
+            DecorationMode::Client => WindowDecorations::RequestClient,
+        };
+        let window = wl.xdg_shell.create_window(surface, decorations, &wl.qh);
         let title = if title.is_empty() {
             format!("Oriel #{window_id}")
         } else {
@@ -212,7 +221,15 @@ impl ClientApp {
             .window_created(window_id, window.wl_surface(), &self.wl.qh);
         self.windows.insert(
             window_id,
-            RemoteWindow::new(window, viewport, fractional_scale, scales, names, size),
+            RemoteWindow::new(
+                window,
+                viewport,
+                fractional_scale,
+                scales,
+                names,
+                size,
+                decoration,
+            ),
         );
         if has_app_id {
             self.request_app_icons();
@@ -220,6 +237,13 @@ impl ClientApp {
             self.apply_window_icon(window_id, false);
         }
         if let Some(win) = self.windows.get(&window_id) {
+            // Before the initial commit, so that the window never shows in another state.
+            if maximized {
+                win.window.set_maximized();
+            }
+            if fullscreen {
+                win.window.set_fullscreen(None);
+            }
             win.window.commit();
         }
         self.frame_ready(window_id);
@@ -296,13 +320,12 @@ impl ClientApp {
         }
     }
 
-    fn set_decoration_mode(&mut self, window_id: WindowId, server_side: bool) {
-        if let Some(win) = self.windows.get(&window_id) {
-            win.window.request_decoration_mode(Some(if server_side {
-                DecorationMode::Server
-            } else {
-                DecorationMode::Client
-            }));
+    /// The app may switch between drawing its own title bar and leaving it to the desktop.
+    fn set_decoration(&mut self, window_id: WindowId, decoration: DecorationMode) {
+        let window = self.windows.get_mut(&window_id);
+        if let Some(win) = window.filter(|win| win.decoration != decoration) {
+            win.decoration = decoration;
+            win.window.request_decoration_mode(Some(decoration));
             // Otherwise the next picture's commit does: see `ClientApp::tint`.
             if win.pending_resize_prev.is_none() {
                 win.window.commit();

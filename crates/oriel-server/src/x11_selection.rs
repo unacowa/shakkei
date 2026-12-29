@@ -9,12 +9,14 @@
 //! A second connection reads window properties smithay's window manager drops (see
 //! [`X11Display::is_modal`]).
 
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply, Property, Window,
@@ -308,6 +310,13 @@ fn target_name(mime: &str) -> &str {
     }
 }
 
+/// How many descriptors, none or one, are ready within `timeout`.
+fn poll_for(fd: &impl AsFd, events: PollFlags, timeout: Duration) -> Result<usize, Errno> {
+    // Only fails for a time no clock has.
+    let timeout = timeout.try_into().ok();
+    rustix::event::poll(&mut [PollFd::new(fd, events)], timeout.as_ref())
+}
+
 /// A stream whose waits give up at `deadline` (or, without one, after
 /// [`SELECTION_IO_TIMEOUT`] each), failing the request with `TimedOut` instead of blocking
 /// for good.
@@ -319,13 +328,9 @@ struct DeadlineStream {
 
 impl Stream for DeadlineStream {
     fn poll(&self, mode: PollMode) -> std::io::Result<()> {
-        let mut events = 0;
-        if mode.readable() {
-            events |= libc::POLLIN;
-        }
-        if mode.writable() {
-            events |= libc::POLLOUT;
-        }
+        let mut events = PollFlags::empty();
+        events.set(PollFlags::IN, mode.readable());
+        events.set(PollFlags::OUT, mode.writable());
         let deadline = self
             .deadline
             .lock()
@@ -336,20 +341,10 @@ impl Stream for DeadlineStream {
             if rem.is_zero() {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
-            let mut pfd = libc::pollfd {
-                fd: self.inner.as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().max(1) as i32) };
-            if rc > 0 {
-                return Ok(());
-            }
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
+            match poll_for(&self.inner, events, rem) {
+                Ok(0) | Err(Errno::INTR) => {}
+                Ok(_) => return Ok(()),
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -504,17 +499,10 @@ fn wait_readable(stream: &DefaultStream, deadline: Instant) -> bool {
         if rem.is_zero() {
             return false;
         }
-        let mut pfd = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
-        if rc > 0 {
-            return true;
-        }
-        if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
+        match poll_for(stream, PollFlags::IN, rem) {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) => return true,
+            Err(_) => return false,
         }
     }
 }

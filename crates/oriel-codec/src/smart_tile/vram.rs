@@ -54,7 +54,7 @@ pub const CMD_FLAG_FORCE_FULLRES: u32 = 1 << 5;
 pub const CMD_FLAG_NO_MV_SKIP: u32 = 1 << 6;
 /// Only copy the tile from the previous reference: added by `execute_encode_pass` itself.
 const CMD_FLAG_CARRY: u32 = 1 << 7;
-/// Move the tile with the scroll, however little that matches.
+/// What the reference holds of the tile is blurred, and may stay so if the tile only moved.
 pub const CMD_FLAG_JUST_MOVE: u32 = 1 << 8;
 /// What the reference holds of the tile is blurred: moving it is not enough, even if the frame
 /// itself only moved.
@@ -166,7 +166,7 @@ pub struct TileRect {
     pub th: u32,
 }
 
-const YUV444_WGSL: &str = include_str!("shaders/yuv444.wgsl");
+const YUV_WGSL: &str = include_str!("shaders/yuv.wgsl");
 
 pub(crate) struct VramPipelines {
     yuv_bgl: wgpu::BindGroupLayout,
@@ -381,8 +381,8 @@ impl VramPipelines {
         });
 
         let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bgra_to_yuv444.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(YUV444_WGSL.into()),
+            label: Some("bgra_to_yuv.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(YUV_WGSL.into()),
         });
         let yuv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vram_yuv_bgl"),
@@ -394,10 +394,10 @@ impl VramPipelines {
             immediate_size: 0,
         });
         let yuv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("bgra_to_yuv444_pipeline"),
+            label: Some("bgra_to_yuv_pipeline"),
             layout: Some(&yuv_pl),
             module: &yuv_shader,
-            entry_point: Some("bgra_to_yuv444"),
+            entry_point: Some("bgra_to_yuv"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -462,12 +462,22 @@ pub struct ExportedDmabufTexture {
     pub bgra_format: bool,
 }
 
-/// A frame as 4:4:4 YUV in memory the CPU can read, on any thread.
+/// A frame as YUV in memory the CPU can read, on any thread.
 pub struct YuvCopy {
     buffer: wgpu::Buffer,
     bytes: u64,
     /// Bytes per row.
     pub stride: usize,
+}
+
+/// The size of a frame as YUV: 4:4:4 if it has half the size, else 4:2:0.
+fn yuv_bytes(stride_words: u32, rows: u32, half_size: bool) -> u64 {
+    let luma = u64::from(stride_words) * 4 * u64::from(rows);
+    if half_size {
+        luma * 3
+    } else {
+        luma / 2 * 3
+    }
 }
 
 impl YuvCopy {
@@ -1609,7 +1619,7 @@ impl VramWindowState {
 
         // Going to the GPU once for both saves waiting for it a second time.
         self.yuv_ready =
-            expect_picture.and_then(|half| Some((half, self.record_yuv444(&mut enc, half)?)));
+            expect_picture.and_then(|half| Some((half, self.record_yuv(&mut enc, half)?)));
         let scan_buf = self.scan_buf.as_ref()?;
         let scan_staging = self.scan_staging.as_ref()?;
 
@@ -2312,9 +2322,9 @@ impl VramWindowState {
         Some(out)
     }
 
-    /// Convert the current frame to 4:4:4 YUV, for the CPU to read. With `half_size`, each pixel
-    /// is the mean of four.
-    pub fn read_cur_yuv444(&mut self, half_size: bool) -> Option<YuvCopy> {
+    /// Convert the current frame to YUV, for the CPU to read: 4:2:0 of an even width and height, or
+    /// with `half_size` 4:4:4, each pixel the mean of four.
+    pub fn read_cur_yuv(&mut self, half_size: bool) -> Option<YuvCopy> {
         let ready = self.yuv_ready.take();
         let buffer = match ready {
             Some((half, copy)) if half == half_size => copy,
@@ -2326,13 +2336,13 @@ impl VramWindowState {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("vram_yuv_enc"),
                         });
-                let copy = self.record_yuv444(&mut enc, half_size)?;
+                let copy = self.record_yuv(&mut enc, half_size)?;
                 self.engine.queue().submit(Some(enc.finish()));
                 copy
             }
         };
         let (stride_words, rows) = self.yuv_layout(half_size);
-        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let bytes = yuv_bytes(stride_words, rows, half_size);
         let (tx, rx) = std::sync::mpsc::channel();
         buffer
             .slice(..bytes)
@@ -2359,18 +2369,18 @@ impl VramWindowState {
         }
     }
 
-    /// Words per row and rows of one plane of the current frame as YUV.
+    /// Words per row and rows of the luma of the current frame as YUV.
     fn yuv_layout(&self, half_size: bool) -> (u32, u32) {
-        let scale = 1 + u32::from(half_size);
-        (
-            self.width.div_ceil(scale).div_ceil(4),
-            self.height.div_ceil(scale),
-        )
+        if half_size {
+            (self.width.div_ceil(8), self.height.div_ceil(2))
+        } else {
+            (self.width.div_ceil(8) * 2, self.height.next_multiple_of(2))
+        }
     }
 
-    /// Record the conversion for [`Self::read_cur_yuv444`] and the copy of its result, which is
+    /// Record the conversion for [`Self::read_cur_yuv`] and the copy of its result, which is
     /// returned.
-    fn record_yuv444(
+    fn record_yuv(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
         half_size: bool,
@@ -2379,7 +2389,7 @@ impl VramWindowState {
         let queue = self.engine.queue();
         let pipes = self.engine.vram_pipelines();
         let (stride_words, rows) = self.yuv_layout(half_size);
-        let bytes = stride_words as u64 * 4 * rows as u64 * 3;
+        let bytes = yuv_bytes(stride_words, rows, half_size);
         let create = |label, usage| {
             dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -2933,6 +2943,29 @@ fn detect_exact_1d_shift(summaries: &[u32], len: usize) -> Option<isize> {
     None
 }
 
+/// How much the bytes of `a` differ from those of `b`, up to the end of the shorter one.
+fn sum_of_differences(a: &[u8], b: &[u8]) -> u32 {
+    #[inline(always)]
+    fn any(a: &[u8], b: &[u8]) -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2(a: &[u8], b: &[u8]) -> u32 {
+            any(a, b)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { with_avx2(a, b) };
+        }
+    }
+    any(a, b)
+}
+
 fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)> {
     // 1. Exact hash vote pass
     if let Some(d) = detect_exact_1d_shift(summaries, len) {
@@ -2982,7 +3015,6 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)>
         }
         jobs.push(move || {
             let (prev, cur) = (profile(2, s), profile(3, s));
-            let diff = |(a, b): (&u8, &u8)| u32::from(a.abs_diff(*b));
             *all = (-max_fuzzy..=max_fuzzy)
                 .map(|d| {
                     let from = lo.max(d.max(0) as usize);
@@ -2991,19 +3023,21 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, f64)>
                         return 0;
                     }
                     let moved = &prev[(from as isize - d) as usize..(to as isize - d) as usize];
-                    cur[from..to].iter().zip(moved).map(diff).sum()
+                    sum_of_differences(&cur[from..to], moved)
                 })
                 .collect();
+            // Every fourth line, next to each other: of `prev` once for each line to start from.
+            let every_4th = |bytes: &[u8]| bytes.iter().step_by(4).copied().collect::<Vec<_>>();
+            let prev: [_; 4] = std::array::from_fn(|i| every_4th(&prev[i..]));
+            let cur = every_4th(&cur[lo..hi]);
             *coarse = (-usual..=usual)
                 .map(|d| {
-                    (lo..hi)
-                        .step_by(4)
-                        .filter_map(|i| {
-                            let from = usize::try_from(i as isize - d).ok()?;
-                            Some((&cur[i], prev.get(from)?))
-                        })
-                        .map(diff)
-                        .sum()
+                    let first = lo as isize - d;
+                    // Lines that came from above the picture.
+                    let skip = (-first).max(0).unsigned_abs().div_ceil(4);
+                    let from = first.wrapping_add_unsigned(skip * 4).unsigned_abs();
+                    let prev = &prev[from % 4];
+                    sum_of_differences(&cur[skip..], &prev[(from / 4).min(prev.len())..])
                 })
                 .collect();
         });

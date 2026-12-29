@@ -71,7 +71,7 @@ fn mount() -> Option<Arc<XferMount>> {
 fn verify_private_dir(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("directory {} cannot be inspected", path.display()))?;
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     if !meta.file_type().is_dir() || meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0
     {
         bail!(
@@ -92,7 +92,7 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     }
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     if !meta.file_type().is_dir() || meta.uid() != euid {
         bail!(
             "{} must be a directory owned by current uid (symlinks are not allowed)",

@@ -357,6 +357,16 @@ fn read_freq_table(payload: &[u8], pos: &mut usize) -> Result<[u16; 256]> {
     Ok(freqs)
 }
 
+/// The decoder reads the words in the opposite order.
+fn append_reversed(words: &[u16], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + words.len() * 2, 0);
+    let bytes = out[start..].as_chunks_mut::<2>().0;
+    for (o, w) in bytes.iter_mut().zip(words.iter().rev()) {
+        *o = w.to_le_bytes();
+    }
+}
+
 fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> Vec<u8> {
     let n = stage_input.len();
     assert!(raw_len < (RANS_MAGIC_BIT as usize));
@@ -426,9 +436,7 @@ fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32)
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    append_reversed(&words_rev, &mut out);
     out
 }
 
@@ -628,9 +636,7 @@ fn encode_rans_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> V
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    append_reversed(&words_rev, &mut out);
     out
 }
 
@@ -879,20 +885,13 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
 
     let chunks4 = out_len / 4;
     let tail_len = out_len & 3;
-    let out_ptr = out.as_mut_ptr();
-    for i in 0..chunks4 {
+    for (i, quad) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let entry0 = dec_tab[(s0 & mask) as usize];
         let entry1 = dec_tab[(s1 & mask) as usize];
         let entry2 = dec_tab[(s2 & mask) as usize];
         let entry3 = dec_tab[(s3 & mask) as usize];
 
-        unsafe {
-            let base = out_ptr.add(i * 4);
-            *base = (entry0 & 0xFF) as u8;
-            *base.add(1) = (entry1 & 0xFF) as u8;
-            *base.add(2) = (entry2 & 0xFF) as u8;
-            *base.add(3) = (entry3 & 0xFF) as u8;
-        }
+        *quad = [entry0 as u8, entry1 as u8, entry2 as u8, entry3 as u8];
 
         s0 = ((entry0 >> 8) & 0xFFF) * (s0 >> PROB_BITS) + (entry0 >> 20);
         s1 = ((entry1 >> 8) & 0xFFF) * (s1 >> PROB_BITS) + (entry1 >> 20);

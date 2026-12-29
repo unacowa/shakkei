@@ -193,6 +193,21 @@ fn get_chroma_q(idx: u32) -> i32 {
     return v.w;
 }
 
+// Whether 8x8 block `blk` is plain where its prediction is not: specks of the old content would show
+// on it. Limits as in `old_content_would_show`.
+fn old_content_shows(blk: u32, dim: u32) -> bool {
+    let base = (blk / (dim / 8u)) * 8u * dim + (blk % (dim / 8u)) * 8u;
+    var low = vec2<i32>(65535);
+    var high = vec2<i32>(-65535);
+    for (var k = 0u; k < 64u; k = k + 1u) {
+        let px = wg_y_packed[base + (k >> 3u) * dim + (k & 7u)];
+        let y = vec2<i32>(unpack_i16_lo(px), unpack_i16_hi(px));
+        low = min(low, y);
+        high = max(high, y);
+    }
+    return high.x - low.x <= 2 && high.y - low.y > 16;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn encode_fullres_tiles_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -293,6 +308,10 @@ fn encode_fullres_tiles_batch(
     for (var sidx = lane; sidx < 1024u; sidx = sidx + 64u) {
         let cur_y_val = unpack_i16_lo(wg_y_packed[sidx * 4u]);
         my_intra_sad = my_intra_sad + abs(cur_y_val - mean_y);
+    }
+    if (old_content_shows(lane, 64u)) {
+        // More than all of the tile can add up to, so that it is not predicted.
+        my_intra_sad = my_intra_sad - 1048576;
     }
     wg_intra_sad[lane] = my_intra_sad;
     workgroupBarrier();

@@ -1,11 +1,13 @@
 //! The clipboard and the primary selection, both ways.
 
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::xfer::{parse_file_uri_list, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{ControlMessage, SUPPORTED_TEXT_MIMES};
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
 use smithay_client_toolkit::data_device_manager::{
     data_device::DataDevice, data_source::CopyPasteSource, DataDeviceManagerState, WritePipe,
 };
@@ -66,7 +68,6 @@ impl FileSource {
 /// Write selection bytes to `fd` with a bounded `poll(2)` deadline so a stalled
 /// reader cannot pin a worker thread indefinitely.
 fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
-    let raw = fd.as_raw_fd();
     let deadline = Instant::now() + SELECTION_IO_TIMEOUT;
     let mut written = 0;
     while written < bytes.len() {
@@ -74,32 +75,19 @@ fn write_selection_fd_timeout(fd: OwnedFd, bytes: &[u8]) {
         if rem.is_zero() {
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd: raw,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
+        let mut pfd = [PollFd::new(&fd, PollFlags::OUT)];
+        match rustix::event::poll(&mut pfd, rem.try_into().ok().as_ref()) {
+            Err(Errno::INTR) => continue,
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if pfd[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
             break;
         }
-        if rc == 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
-            break;
+        match rustix::io::write(&fd, &bytes[written..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => written += n,
         }
-        let n = unsafe {
-            libc::write(
-                raw,
-                bytes[written..].as_ptr().cast::<libc::c_void>(),
-                bytes.len() - written,
-            )
-        };
-        if n <= 0 {
-            break;
-        }
-        written += n as usize;
     }
 }
 

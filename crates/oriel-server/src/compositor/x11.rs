@@ -13,7 +13,7 @@ use oriel_proto::{FrameRect, WindowId};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Logical, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{Logical, Rectangle, Size, SERIAL_COUNTER};
 use smithay::wayland::selection::data_device::{
     request_data_device_client_selection, set_data_device_selection,
 };
@@ -76,6 +76,8 @@ impl Default for X11 {
 pub(super) struct TrackedX11Window {
     pub(super) surface: X11Surface,
     pub(super) geo: Rectangle<i32, Logical>,
+    /// The size to go back to, while the client's desktop decides it (maximized, for one).
+    pub(super) own_size: Option<Size<i32, Logical>>,
     /// Whether the window asked to be modal before it was mapped; see
     /// [`crate::x11_selection::X11Display::is_modal`].
     pub(super) modal_at_map: bool,
@@ -526,6 +528,7 @@ impl XwmHandler for AppState {
             TrackedX11Window {
                 surface: window,
                 geo,
+                own_size: None,
                 modal_at_map,
             },
         );
@@ -591,6 +594,7 @@ impl XwmHandler for AppState {
                 TrackedX11Window {
                     surface: window,
                     geo,
+                    own_size: None,
                     // Override-redirect: not managed, so never modal.
                     modal_at_map: false,
                 },

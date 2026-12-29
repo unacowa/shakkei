@@ -4,7 +4,7 @@ use crate::smart_tile::caches::RowColorCache;
 use crate::smart_tile::encode::screen::{tile_is_opaque, write_scc_or_lossless_tile};
 use crate::smart_tile::format::{
     MODE_FLAG_ALPHA, MODE_FLAG_LOSSLESS_MED, MODE_FLAG_SUBTRACT_GREEN, MODE_LOSSLESS_RAW,
-    MODE_LOSSLESS_RESIDUAL, MODE_LOSSLESS_XOR, RICE_MAX_UNARY,
+    MODE_LOSSLESS_RESIDUAL, MODE_LOSSLESS_XOR, RICE_MAX_UNARY, TILE_SIZE,
 };
 use crate::smart_tile::pixels::xor_encode_row;
 use crate::smart_tile::predict::med_predict;
@@ -82,6 +82,39 @@ pub(super) fn write_lossless_tile(
             let off = (y0 as usize + py) * stride + (x0 as usize) * 4;
             ref_bgra[off..off + row_bytes].copy_from_slice(&cur_bgra[off..off + row_bytes]);
         }
+    }
+}
+
+/// What `MED` leaves of a row of pixels below the row `above`, less green in red and blue.
+fn med_residuals(row: &[u8], above: &[u8], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2(row: &[u8], above: &[u8], out: &mut [u8]) {
+            med_residuals_any(row, above, out);
+        }
+        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { with_avx2(row, above, out) };
+        }
+    }
+    med_residuals_any(row, above, out);
+}
+
+#[inline(always)]
+fn med_residuals_any(row: &[u8], above: &[u8], out: &mut [u8]) {
+    // Left of the first pixel is nothing, which leaves the one above it.
+    for ((o, &x), &t) in out.iter_mut().zip(row).zip(above).take(4) {
+        *o = x.wrapping_sub(t);
+    }
+    let left = row.iter().zip(above);
+    let here = row[4..].iter().zip(&above[4..]);
+    for ((o, (&x, &t)), (&l, &tl)) in out[4..].iter_mut().zip(here).zip(left) {
+        *o = x.wrapping_sub(med_predict(l, t, tl));
+    }
+    for px in out.as_chunks_mut::<4>().0 {
+        px[0] = px[0].wrapping_sub(px[1]);
+        px[2] = px[2].wrapping_sub(px[1]);
     }
 }
 
@@ -163,32 +196,16 @@ pub(crate) fn write_lossless_raw_or_med(
     if use_med {
         out.push(MODE_LOSSLESS_RAW | MODE_FLAG_LOSSLESS_MED);
         out.reserve(row_bytes * th_u);
-        for py in 0..th_u {
-            let row = (y0 as usize + py) * stride + (x0 as usize) * 4;
-            let prev_row = if py > 0 { row - stride } else { 0 };
-            for px in 0..tw_u {
-                let p = row + px * 4;
-                let mut res = [0u8; 4];
-                for c in 0..4 {
-                    let l = if px > 0 { cur_bgra[p - 4 + c] } else { 0 };
-                    let t = if py > 0 {
-                        cur_bgra[prev_row + px * 4 + c]
-                    } else {
-                        0
-                    };
-                    let tl = if px > 0 && py > 0 {
-                        cur_bgra[prev_row + (px - 1) * 4 + c]
-                    } else {
-                        0
-                    };
-                    res[c] = cur_bgra[p + c].wrapping_sub(med_predict(l, t, tl));
-                }
-                // Subtract-Green on RGB residuals
-                out.push(res[0].wrapping_sub(res[1]));
-                out.push(res[1]);
-                out.push(res[2].wrapping_sub(res[1]));
-                out.push(res[3]);
-            }
+        let mut above = [0u8; TILE_SIZE as usize * 4].as_slice();
+        let mut residuals = [0u8; TILE_SIZE as usize * 4];
+        for row in cur_bgra[y0 as usize * stride + x0 as usize * 4..]
+            .chunks(stride)
+            .take(th_u)
+        {
+            let row = &row[..row_bytes];
+            med_residuals(row, above, &mut residuals[..row_bytes]);
+            out.extend_from_slice(&residuals[..row_bytes]);
+            above = row;
         }
     } else {
         out.push(MODE_LOSSLESS_RAW);

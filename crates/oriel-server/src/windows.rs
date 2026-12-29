@@ -57,17 +57,16 @@ pub(crate) enum Ask {
 /// What clients are told about windows and popups.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event<P> {
-    /// A window appeared, or its names changed.
+    /// A window appeared, or its names or decoration changed.
     Created {
         id: WindowId,
         title: String,
         app_id: String,
         width: u32,
         height: u32,
-    },
-    Decoration {
-        id: WindowId,
-        server_side: bool,
+        maximized: bool,
+        fullscreen: bool,
+        server_side_decoration: bool,
     },
     Parent {
         id: WindowId,
@@ -110,6 +109,9 @@ pub(crate) struct Toplevel {
     width: u32,
     height: u32,
     server_side_decoration: bool,
+    /// As a client last had the window. The next one opens it so.
+    maximized: bool,
+    fullscreen: bool,
     /// As last told to clients.
     pub(crate) dialog_of: DialogOf,
     /// What the app asked for and no client has answered yet with a size of its own.
@@ -285,7 +287,7 @@ impl<P: Clone + PartialEq> Ledger<P> {
             return None;
         }
         toplevel.server_side_decoration = server_side;
-        announced.then_some(Event::Decoration { id, server_side })
+        announced.then(|| created(id, toplevel))
     }
 
     /// Before the window is announced this does nothing: whoever announces it calls again.
@@ -310,8 +312,9 @@ impl<P: Clone + PartialEq> Ledger<P> {
 
     /// A client gave the window its size and state: from here on its desktop knows better
     /// than what the app once asked for.
-    pub(crate) fn answered(&mut self, id: WindowId) {
+    pub(crate) fn answered(&mut self, id: WindowId, maximized: bool, fullscreen: bool) {
         if let Some((_, toplevel)) = self.toplevel_mut(id) {
+            (toplevel.maximized, toplevel.fullscreen) = (maximized, fullscreen);
             toplevel.asked_maximized = None;
             toplevel.asked_fullscreen = None;
         }
@@ -339,10 +342,6 @@ impl<P: Clone + PartialEq> Ledger<P> {
         if !entry.announced && width > 0 && height > 0 {
             entry.announced = true;
             events.push(created(id, toplevel));
-            events.push(Event::Decoration {
-                id,
-                server_side: toplevel.server_side_decoration,
-            });
             events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
         }
         entry.frame = Some(frame.clone());
@@ -407,10 +406,6 @@ impl<P: Clone + PartialEq> Ledger<P> {
         let mut events = Vec::new();
         for (id, toplevel) in self.announced_toplevels() {
             events.push(created(id, toplevel));
-            events.push(Event::Decoration {
-                id,
-                server_side: toplevel.server_side_decoration,
-            });
             events.extend(toplevel.asks().map(|ask| Event::Asked { id, ask }));
             events.extend(self.picture_of(id));
         }
@@ -454,6 +449,9 @@ fn created<P>(id: WindowId, toplevel: &Toplevel) -> Event<P> {
         app_id: toplevel.app_id.clone(),
         width: toplevel.width,
         height: toplevel.height,
+        maximized: toplevel.asked_maximized.unwrap_or(toplevel.maximized),
+        fullscreen: toplevel.asked_fullscreen.unwrap_or(toplevel.fullscreen),
+        server_side_decoration: toplevel.server_side_decoration,
     }
 }
 
@@ -497,7 +495,6 @@ mod tests {
             .iter()
             .map(|event| match event {
                 Event::Created { .. } => "created",
-                Event::Decoration { .. } => "decoration",
                 Event::Parent { .. } => "parent",
                 Event::Asked { .. } => "asked",
                 Event::Frame { .. } => "frame",
@@ -550,14 +547,14 @@ mod tests {
                         app_id,
                         width,
                         height,
+                        server_side_decoration,
+                        ..
                     } => {
                         let window = self.windows.entry(id).or_default();
+                        window.server_side = server_side_decoration;
                         window.title = title;
                         window.app_id = app_id;
                         window.size = (width, height);
-                    }
-                    Event::Decoration { id, server_side } => {
-                        self.window(id).server_side = server_side;
                     }
                     Event::Parent { id, dialog_of } => {
                         if let Some(parent_id) = dialog_of.parent_id {
@@ -626,7 +623,7 @@ mod tests {
         assert_eq!(ledger.set_names(1, "a".into(), "app".into()), None);
         assert_eq!(ledger.snapshot(), vec![]);
         let events = commit(&mut ledger, 1, 7);
-        assert_eq!(kinds(&events), ["created", "decoration", "frame"]);
+        assert_eq!(kinds(&events), ["created", "frame"]);
         assert_eq!(
             events[0],
             Event::Created {
@@ -635,16 +632,16 @@ mod tests {
                 app_id: "app".into(),
                 width: 80,
                 height: 60,
+                maximized: false,
+                fullscreen: false,
+                server_side_decoration: true,
             }
         );
         assert_eq!(kinds(&commit(&mut ledger, 1, 7)), [] as [&str; 0]);
         assert_eq!(kinds(&commit(&mut ledger, 1, 8)), ["frame"]);
         let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full);
         assert_eq!(kinds(&resized), ["frame"]);
-        assert_eq!(
-            kinds(&ledger.snapshot()),
-            ["created", "decoration", "frame", "parent"]
-        );
+        assert_eq!(kinds(&ledger.snapshot()), ["created", "frame", "parent"]);
     }
 
     #[test]
@@ -660,13 +657,14 @@ mod tests {
         assert_eq!(ledger.set_dialog_of(2, dialog), None);
         commit(&mut ledger, 1, 1);
         let announced = commit(&mut ledger, 2, 2);
-        assert_eq!(
-            announced[1],
-            Event::Decoration {
-                id: 2,
-                server_side: true
-            }
-        );
+        let drawn_by_the_desktop = |event: &Event<u32>| match event {
+            Event::Created {
+                server_side_decoration,
+                ..
+            } => *server_side_decoration,
+            other => panic!("expected a window, got {other:?}"),
+        };
+        assert!(drawn_by_the_desktop(&announced[0]));
         // The relationship was not kept: who announces the window tells it.
         let parent = Event::Parent {
             id: 2,
@@ -675,7 +673,8 @@ mod tests {
         assert_eq!(ledger.set_dialog_of(2, dialog), Some(parent.clone()));
         assert_eq!(ledger.set_dialog_of(2, dialog), None);
         assert_eq!(ledger.set_decoration(2, true), None);
-        assert!(ledger.set_decoration(2, false).is_some());
+        let switched = ledger.set_decoration(2, false).unwrap();
+        assert!(!drawn_by_the_desktop(&switched));
         assert!(ledger.set_names(2, "t".into(), String::new()).is_some());
         assert_eq!(ledger.set_names(2, "t".into(), String::new()), None);
         assert_eq!(ledger.snapshot().last(), Some(&parent));
@@ -691,9 +690,9 @@ mod tests {
             ask: Ask::Maximized(true),
         };
         let announced = commit(&mut ledger, 1, 1);
-        assert_eq!(announced[2], asked);
+        assert_eq!(announced[1], asked);
         assert!(ledger.snapshot().contains(&asked));
-        ledger.answered(1);
+        ledger.answered(1, true, false);
         assert!(!ledger.snapshot().contains(&asked));
         let fullscreen = Ask::Fullscreen(false);
         let asked = Event::Asked {
@@ -702,6 +701,36 @@ mod tests {
         };
         assert_eq!(ledger.ask(1, fullscreen), Some(asked.clone()));
         assert!(ledger.snapshot().contains(&asked));
+    }
+
+    #[test]
+    fn a_window_is_told_in_the_state_a_client_last_had_it_in() {
+        let mut ledger = Ledger::default();
+        let state = |events: &Events| match events[0] {
+            Event::Created {
+                maximized,
+                fullscreen,
+                ..
+            } => (maximized, fullscreen),
+            ref other => panic!("expected a window, got {other:?}"),
+        };
+        let asked = |events: &Events| kinds(events).contains(&"asked");
+        ledger.add_toplevel(1, false);
+        ledger.ask(1, Ask::Maximized(true));
+        assert_eq!(state(&commit(&mut ledger, 1, 1)), (true, false));
+        // The client's desktop gives it. A later client opens it so, unasked.
+        ledger.answered(1, true, false);
+        assert_eq!(state(&ledger.snapshot()), (true, false));
+        assert!(!asked(&ledger.snapshot()));
+        ledger.answered(1, true, true);
+        assert_eq!(state(&ledger.snapshot()), (true, true));
+        // The user takes it back, whatever the app once asked for.
+        ledger.answered(1, false, false);
+        assert_eq!(state(&ledger.snapshot()), (false, false));
+        // Asked while no client is there to answer.
+        ledger.ask(1, Ask::Fullscreen(true));
+        assert_eq!(state(&ledger.snapshot()), (false, true));
+        assert!(asked(&ledger.snapshot()));
     }
 
     #[test]
@@ -851,7 +880,7 @@ mod tests {
                     _ => Ask::Fullscreen(random.below(2) == 0),
                 };
                 if random.below(3) == 0 {
-                    ledger.answered(id);
+                    ledger.answered(id, random.below(2) == 0, random.below(2) == 0);
                 }
                 ledger.ask(id, ask).into_iter().collect()
             }

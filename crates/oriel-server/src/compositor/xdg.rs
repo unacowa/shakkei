@@ -173,10 +173,6 @@ impl XdgShellHandler for AppState {
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         let surf_id = surface.wl_surface().id();
-        surface.with_pending_state(|state| {
-            state.states.unset(xdg_toplevel::State::Maximized);
-        });
-        surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
             self.ask(window_id, Ask::Maximized(false));
         }
@@ -197,10 +193,6 @@ impl XdgShellHandler for AppState {
         _output: Option<wl_output::WlOutput>,
     ) {
         let surf_id = surface.wl_surface().id();
-        surface.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Fullscreen);
-        });
-        surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
             self.ask(window_id, Ask::Fullscreen(true));
         }
@@ -208,10 +200,6 @@ impl XdgShellHandler for AppState {
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         let surf_id = surface.wl_surface().id();
-        surface.with_pending_state(|state| {
-            state.states.unset(xdg_toplevel::State::Fullscreen);
-        });
-        surface.send_pending_configure();
         if let Some(&window_id) = self.surface_to_window.get(&surf_id) {
             self.ask(window_id, Ask::Fullscreen(false));
         }

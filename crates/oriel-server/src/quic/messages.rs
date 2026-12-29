@@ -18,12 +18,18 @@ pub(super) fn message_of(event: CompositorEvent) -> Option<ControlMessage> {
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
+            server_side_decoration,
         } => M::WindowCreated {
             window_id,
             title,
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
+            server_side_decoration,
         },
         E::WindowParent {
             window_id,
@@ -80,13 +86,6 @@ pub(super) fn message_of(event: CompositorEvent) -> Option<ControlMessage> {
             fullscreen,
         },
         E::ShowWindowMenu { window_id, x, y } => M::ShowWindowMenu { window_id, x, y },
-        E::SetDecorationMode {
-            window_id,
-            server_side,
-        } => M::SetDecorationMode {
-            window_id,
-            server_side,
-        },
         E::TextField { window_id, field } => M::TextField { window_id, field },
         E::WindowClosed { window_id } => M::WindowClosed { window_id },
         E::CursorUpdate {

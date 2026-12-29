@@ -227,11 +227,14 @@ fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) 
         moves += i32::from(pkt.had_copy_rect);
         let shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
         if is_picture {
-            let squares = shown.iter().zip(&src).map(|(a, b)| {
-                let d = a.abs_diff(*b) as u64;
-                d * d
-            });
-            let mse = squares.sum::<u64>() as f64 / src.len() as f64;
+            // Its colours are coarser than its brightness.
+            let luma = |bgra: &[u8]| {
+                let [b, g, r] = [0, 1, 2].map(|i| f64::from(bgra[i]));
+                0.0722 * b + 0.7152 * g + 0.2126 * r
+            };
+            let pixels = shown.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0);
+            let squares = pixels.map(|(a, b)| (luma(a) - luma(b)).powi(2));
+            let mse = squares.sum::<f64>() / f64::from(w * h);
             let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
             eprintln!("step {i}: {} bytes, {psnr:.1} dB", pkt.payload.len());
             let expected = if enc.pictures.in_fast_scroll {
@@ -358,7 +361,7 @@ fn a_lost_reference_starts_the_window_over() {
                 enc.vram_state.as_mut().unwrap().fail_upload = true;
             } else {
                 // It has no reconstruction yet.
-                enc.pictures.encoder = Some(h264::Encoder::new(w, h, false).unwrap());
+                enc.pictures.encoder = Some(h264::Encoder::new(w, h, false, true).unwrap());
             }
             enc.advance_test_clock(Duration::from_millis(16));
             let what = format!("{what} after a lost reference ({fail_upload})");
@@ -403,7 +406,7 @@ fn a_picture_inside_a_picture_is_refused() {
 
     let mut data = Vec::new();
     let grey = vec![128u8; (SIZE * SIZE * 3) as usize];
-    h264::Encoder::new(SIZE, SIZE, false)
+    h264::Encoder::new(SIZE, SIZE, false, true)
         .unwrap()
         .encode(&grey, SIZE as usize, 30, &mut data)
         .unwrap();
@@ -482,8 +485,9 @@ fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
         }
     };
     let mut offset = 0;
-    // How far off the picture is after each step.
-    let mut errors = Vec::new();
+    // How far off the picture is after each step, and the part that is replaced in one of them.
+    let (mut errors, mut errors_in_part) = (Vec::new(), Vec::new());
+    let part = |y: u32| (y * w + w / 2) as usize * 4..(y * w + w) as usize * 4;
     let (mut src, mut shown) = (Vec::new(), Vec::new());
     for step in 0..18 {
         offset += match step {
@@ -492,14 +496,28 @@ fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
             _ => 4,
         };
         src = screen(offset);
+        if step >= 10 {
+            // Another page opens beside the one that scrolls.
+            let other = screen(offset + 100_000);
+            for y in h / 2..h {
+                src[part(y)].copy_from_slice(&other[part(y)]);
+            }
+        }
         enc.advance_test_clock(Duration::from_millis(16));
         let pkt = enc.encode_gpu_texture(&texture(&src), 90).unwrap();
         shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
         assert_eq!(enc.pictures.in_fast_scroll, (4..10).contains(&step));
         let off = shown.iter().zip(&src).map(|(a, b)| a.abs_diff(*b) as u64);
         errors.push(off.sum::<u64>() as f64 / f64::from(w * h * 3));
+        let off = (h / 2..h).flat_map(|y| shown[part(y)].iter().zip(&src[part(y)]));
+        let off: u64 = off.map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        errors_in_part.push(off as f64 / f64::from(w * h / 4 * 3));
     }
-    eprintln!("off by {errors:.1?}");
+    eprintln!("off by {errors:.1?}, in the part {errors_in_part:.1?}");
+    assert!(
+        errors_in_part[10] < errors_in_part[9] * 1.1,
+        "what was replaced shows the old page moved"
+    );
     let (sharp, blurred, now) = (errors[3], errors[9], errors[17]);
     assert!(blurred > sharp * 2.0, "the fast scroll was not blurred");
     assert!(now < sharp * 1.1, "still blurred: off by {now:.1}");

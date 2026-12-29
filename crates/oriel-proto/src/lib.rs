@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,13 +561,19 @@ pub enum ControlMessage {
         selected_codec: VideoCodec,
     },
 
-    /// Server -> Client: a new `xdg_toplevel` window appeared.
+    /// Server -> Client: a new `xdg_toplevel` window appeared, or its names or
+    /// decoration changed.
     WindowCreated {
         window_id: WindowId,
         title: String,
         app_id: String,
         width: u32,
         height: u32,
+        /// The state to open the window in. A window the client has already keeps its own.
+        maximized: bool,
+        fullscreen: bool,
+        /// Whether the client's desktop draws the title bar and borders, or the app does.
+        server_side_decoration: bool,
     },
     /// Server -> Client: a toplevel's dialog relationship: the window it is a dialog of
     /// (`xdg_toplevel.set_parent`, X11 `WM_TRANSIENT_FOR`), `None` for an ordinary window,
@@ -614,12 +620,8 @@ pub enum ControlMessage {
     },
     /// Server -> Client: remote app requested the compositor window menu (`xdg_toplevel.show_window_menu`).
     ShowWindowMenu { window_id: WindowId, x: i32, y: i32 },
-    /// Server -> Client: remote app requested server-side or client-side decorations (`zxdg_toplevel_decoration_v1`).
-    SetDecorationMode {
-        window_id: WindowId,
-        server_side: bool,
-    },
-    /// Server -> Client or Client -> Server: window size/state update.
+    /// Server -> Client or Client -> Server: window size/state update. A size of 0 leaves it to
+    /// the app, as in `xdg_toplevel.configure`.
     WindowConfigured {
         window_id: WindowId,
         width: u32,
@@ -1457,26 +1459,9 @@ pub fn bind_quic_udp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::
     let socket = std::net::UdpSocket::bind(addr)?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let fd = socket.as_raw_fd();
-        let rcv_bytes = QUIC_UDP_BUF_BYTES as libc::c_int;
-        let snd_bytes = QUIC_UDP_SNDBUF_BYTES as libc::c_int;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&rcv_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&snd_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        use rustix::net::sockopt;
+        let _ = sockopt::set_socket_recv_buffer_size(&socket, QUIC_UDP_BUF_BYTES);
+        let _ = sockopt::set_socket_send_buffer_size(&socket, QUIC_UDP_SNDBUF_BYTES);
     }
     Ok(socket)
 }
@@ -1568,6 +1553,9 @@ mod tests {
             app_id: "Alacritty".into(),
             width: 1280,
             height: 720,
+            maximized: true,
+            fullscreen: false,
+            server_side_decoration: true,
         };
 
         write_control_message(&mut tx, &original).await.unwrap();

@@ -9,6 +9,7 @@ anyhow.workspace = true
 calloop.workspace = true
 clap.workspace = true
 libc.workspace = true
+rustix.workspace = true
 lz4_flex.workspace = true
 opus.workspace = true
 pipewire.workspace = true

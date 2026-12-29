@@ -183,6 +183,7 @@ fn decode_icon_argb8888_impl(data: &[u8], target_size: u32) -> Option<Vec<u8>> {
         return None;
     }
     let rowstride = scaled.rowstride() as usize;
+    // SAFETY: the loader is closed, so nothing writes to the pixels while they are read.
     let pixels = unsafe { scaled.pixels() };
     rgba_to_centered_argb8888(pixels, w, h, channels, rowstride, target_size as usize)
 }

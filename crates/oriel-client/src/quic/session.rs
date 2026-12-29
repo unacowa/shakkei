@@ -250,12 +250,18 @@ fn ui_event(msg: ControlMessage) -> Option<ClientUiEvent> {
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
+            server_side_decoration,
         } => ClientUiEvent::WindowCreated {
             window_id,
             title,
             app_id,
             width,
             height,
+            maximized,
+            fullscreen,
+            server_side_decoration,
         },
         ControlMessage::PopupCreated {
             window_id,
@@ -319,13 +325,6 @@ fn ui_event(msg: ControlMessage) -> Option<ClientUiEvent> {
         ControlMessage::TextField { window_id, field } => {
             ClientUiEvent::TextField { window_id, field }
         }
-        ControlMessage::SetDecorationMode {
-            window_id,
-            server_side,
-        } => ClientUiEvent::SetDecorationMode {
-            window_id,
-            server_side,
-        },
         ControlMessage::WindowClosed { window_id } => ClientUiEvent::WindowClosed { window_id },
         ControlMessage::CursorUpdate {
             window_id,

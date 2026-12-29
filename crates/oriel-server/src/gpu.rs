@@ -686,6 +686,7 @@ impl GpuImporter {
             Some(QueuedFence::Polled(fence)) => Some(Readback::Polled { readback, fence }),
             None => {
                 // Ensure GL commands retired if the driver gave no fence at all.
+                // SAFETY: takes no pointers, and the context is current here.
                 let _ = self.renderer.with_context(|gl| unsafe { gl.Finish() });
                 self.finish_readback(readback).ok().map(Readback::Ready)
             }
@@ -963,6 +964,7 @@ impl GpuImporter {
             return None;
         }
         // The encoder reads the slot through Vulkan, which doesn't wait for GL work.
+        // SAFETY: takes no pointers, and the context is current here.
         let _ = self.renderer.with_context(|gl| unsafe { gl.Finish() });
 
         Some(GpuFrameHandle {
@@ -1194,6 +1196,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
             if draw_res.is_err() {
                 continue;
             }
+            // SAFETY: takes no pointers, and the context is current here.
             let _ = renderer.with_context(|gl| unsafe { gl.Finish() });
 
             let mut matched_swizzle = None;
@@ -1245,6 +1248,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
             if !second_ok {
                 continue;
             }
+            // SAFETY: takes no pointers, and the context is current here.
             let _ = renderer.with_context(|gl| unsafe { gl.Finish() });
 
             let tf2 = GpuTextureFrame {
@@ -1387,6 +1391,7 @@ mod tests {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: `pfd` is the one entry the call is told of.
                 let _ = unsafe { libc::poll(&mut pfd, 1, 2000) };
                 gpu.finish_readback(readback)
             }
@@ -1482,6 +1487,7 @@ mod tests {
                 let quadrant = Rectangle::from_size((w as i32 / 2, h as i32 / 2).into());
                 frame.clear(corner, &[quadrant]).unwrap();
                 let _ = frame.finish().unwrap();
+                // SAFETY: takes no pointers, and the context is current here.
                 let _ = gpu.renderer.with_context(|gl| unsafe { gl.Finish() });
             }
             let rb = gpu.start_readback(&slot.dmabuf, None).unwrap();
@@ -1617,6 +1623,7 @@ mod tests {
                 frame.clear(Color32F::new(r, g, b, 1.0), &[rect]).unwrap();
             }
             let _ = frame.finish().unwrap();
+            // SAFETY: takes no pointers, and the context is current here.
             let _ = renderer.with_context(|gl| unsafe { gl.Finish() });
         };
 
@@ -1713,6 +1720,7 @@ mod tests {
                 };
                 frame.clear(c, &[cursor_rect]).unwrap();
                 let _ = frame.finish().unwrap();
+                // SAFETY: takes no pointers, and the context is current here.
                 let _ = gpu.renderer.with_context(|gl| unsafe { gl.Finish() });
             }
             let t_ui0 = Instant::now();

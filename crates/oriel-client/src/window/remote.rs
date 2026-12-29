@@ -6,7 +6,11 @@ use oriel_proto::{ControlMessage, FrameRect, WindowId};
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::seat::pointer::CursorIcon;
 use smithay_client_toolkit::shell::{
-    xdg::{popup::Popup, window::Window, XdgSurface},
+    xdg::{
+        popup::Popup,
+        window::{DecorationMode, Window},
+        XdgSurface,
+    },
     WaylandSurface,
 };
 use tracing::warn;
@@ -29,6 +33,8 @@ use super::stats_overlay::StatsOverlay;
 
 pub(super) struct RemoteWindow {
     pub(super) window: Window,
+    /// Who was asked to draw the title bar.
+    pub(super) decoration: DecorationMode,
     pub(super) viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     pub(super) raw_scale: f64,
@@ -39,6 +45,7 @@ pub(super) struct RemoteWindow {
     pub(super) applied_icon: Option<AppliedWindowIcon>,
     pub(super) has_pixel_icon: bool,
     pub(super) configured: bool,
+    /// 0, like `height`, until the app has drawn in a size that was left to it.
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) maximized: bool,
@@ -76,9 +83,11 @@ impl RemoteWindow {
         (raw_scale, effective_scale): (f64, f64),
         (title, app_id): (String, String),
         (width, height): (u32, u32),
+        decoration: DecorationMode,
     ) -> Self {
         Self {
             window,
+            decoration,
             viewport,
             fractional_scale,
             raw_scale,
@@ -159,6 +168,9 @@ impl RemoteWindow {
         };
         self.frame_size = (shape.logical_width, shape.logical_height);
         self.geometry = shape.geometry;
+        if self.width == 0 || self.height == 0 {
+            (self.width, self.height) = (shape.geometry.width, shape.geometry.height);
+        }
         apply_frame_rects(
             self.window.xdg_surface(),
             self.window.wl_surface(),
