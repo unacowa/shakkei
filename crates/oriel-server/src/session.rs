@@ -104,7 +104,7 @@ pub fn validate_host_runtime_dir() -> Result<PathBuf> {
         );
     }
 
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     if meta.uid() != euid {
         bail!(
             "XDG_RUNTIME_DIR ({}) is owned by uid {}, expected current uid {}",
@@ -607,21 +607,11 @@ pub fn apply_x11_env(cmd: &mut Command) -> bool {
 pub fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
-        let ret = unsafe {
-            libc::getrandom(
-                buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                buf.len() - filled,
-                0,
-            )
-        };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("getrandom(2) failed");
+        match rustix::rand::getrandom(&mut buf[filled..], rustix::rand::GetRandomFlags::empty()) {
+            Ok(n) => filled += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err).context("getrandom(2) failed"),
         }
-        filled += ret as usize;
     }
     Ok(())
 }
@@ -707,13 +697,8 @@ fn append_xauth_record(
 }
 
 fn read_hostname() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
-    if rc != 0 {
-        return String::new();
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
+    let uname = rustix::system::uname();
+    uname.nodename().to_string_lossy().into_owned()
 }
 
 fn sh_single_quote(s: &str) -> String {

@@ -74,7 +74,7 @@ pub fn default_trace_socket_path(socket_name: &str) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir).join(socket_name));
     }
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let fallback = PathBuf::from(format!("/run/user/{uid}"));
     if fallback.is_dir() {
         return Ok(fallback.join(socket_name));

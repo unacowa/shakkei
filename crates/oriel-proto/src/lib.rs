@@ -1456,26 +1456,9 @@ pub fn bind_quic_udp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::
     let socket = std::net::UdpSocket::bind(addr)?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let fd = socket.as_raw_fd();
-        let rcv_bytes = QUIC_UDP_BUF_BYTES as libc::c_int;
-        let snd_bytes = QUIC_UDP_SNDBUF_BYTES as libc::c_int;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&rcv_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&snd_bytes as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        use rustix::net::sockopt;
+        let _ = sockopt::set_socket_recv_buffer_size(&socket, QUIC_UDP_BUF_BYTES);
+        let _ = sockopt::set_socket_send_buffer_size(&socket, QUIC_UDP_SNDBUF_BYTES);
     }
     Ok(socket)
 }

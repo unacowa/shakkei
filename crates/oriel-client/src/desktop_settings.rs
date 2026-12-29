@@ -473,7 +473,7 @@ fn spawn_settings_monitor() -> Option<(tokio::process::Child, bool)> {
     // Have the kernel kill it when the client goes. The death signal follows the spawning
     // thread, a tokio worker here, which lives until the process exits; it survives the
     // `stdbuf` exec.
-    let parent = unsafe { libc::getpid() };
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
     // SAFETY: pre_exec runs in the forked child before exec; prctl and getppid are
     // async-signal-safe, and no error path allocates (another thread may have held the
     // malloc lock at fork time).

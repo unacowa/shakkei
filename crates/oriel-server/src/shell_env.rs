@@ -552,7 +552,7 @@ async fn run_shell(
     // `GroupKiller`, so have the kernel kill the shell if this process dies first. The
     // death signal follows the spawning thread: here that is the main thread (startup) or
     // a tokio worker (`attach`), both of which live until the process exits.
-    let parent = unsafe { libc::getpid() };
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
