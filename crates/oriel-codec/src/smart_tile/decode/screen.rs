@@ -7,7 +7,6 @@ use crate::smart_tile::format::TILE_SIZE;
 use crate::smart_tile::pixels::fill_bgra_tile_u32;
 use crate::smart_tile::predict::eval_text_ramp_lut;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_solid_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -35,7 +34,6 @@ pub(super) fn decode_solid_tile(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_palette_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -153,7 +151,6 @@ pub(super) fn decode_palette_tile(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_text_ramp_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -233,7 +230,6 @@ pub(super) fn decode_text_ramp_tile(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_intrabc_ext_tiles(
     sx: u32,
     sy: u32,
@@ -259,7 +255,6 @@ fn validate_intrabc_ext_tiles(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_intrabc_tile(
     raw: &[u8],
     pos: &mut usize,

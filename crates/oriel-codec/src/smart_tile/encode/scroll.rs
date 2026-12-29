@@ -151,8 +151,7 @@ fn row_luma_profile(bgra: &[u8], width: usize, y: usize, x_start: usize, x_end: 
     let seg_w = (span / 4).max(1);
     let step = (seg_w / 16).max(1);
     let mut prof = [0i32; 4];
-    #[allow(clippy::needless_range_loop)]
-    for s in 0..4 {
+    for (s, prof) in prof.iter_mut().enumerate() {
         let sx0 = x_start + s * seg_w;
         let sx1 = (sx0 + seg_w).min(x_end);
         let mut sum = 0i32;
@@ -167,7 +166,7 @@ fn row_luma_profile(bgra: &[u8], width: usize, y: usize, x_start: usize, x_end: 
             cnt += 1;
             x += step;
         }
-        prof[s] = if cnt > 0 { sum / cnt } else { 0 };
+        *prof = if cnt > 0 { sum / cnt } else { 0 };
     }
     prof
 }
@@ -376,8 +375,7 @@ fn detect_vertical_scroll_fuzzy(
 
     let max_mismatches = sample_rows.len() / 4;
     let mut col_matches = vec![false; cols];
-    #[allow(clippy::needless_range_loop)]
-    for c in 0..cols {
+    for (c, matches) in col_matches.iter_mut().enumerate() {
         let x0 = c * 16;
         let mut mismatches = 0usize;
         for &y in &sample_rows {
@@ -418,7 +416,7 @@ fn detect_vertical_scroll_fuzzy(
                 }
             }
         }
-        col_matches[c] = mismatches <= max_mismatches;
+        *matches = mismatches <= max_mismatches;
     }
 
     let mut bx_start = 0usize;
@@ -560,8 +558,7 @@ fn detect_vertical_scroll_band(
 
     let max_mismatches = sample_rows.len() / 4;
     let mut col_matches = vec![false; cols];
-    #[allow(clippy::needless_range_loop)]
-    for c in 0..cols {
+    for (c, matches) in col_matches.iter_mut().enumerate() {
         let x0 = c * 16;
         let mut mismatches = 0usize;
         for &y in &sample_rows {
@@ -575,7 +572,7 @@ fn detect_vertical_scroll_band(
                 }
             }
         }
-        col_matches[c] = mismatches <= max_mismatches;
+        *matches = mismatches <= max_mismatches;
     }
 
     // Find longest contiguous matching column span.
@@ -709,8 +706,7 @@ fn detect_horizontal_scroll(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Opti
     }
 
     let mut row_matches = vec![false; rows];
-    #[allow(clippy::needless_range_loop)]
-    for r in 0..rows {
+    for (r, matches) in row_matches.iter_mut().enumerate() {
         let y0 = r * 16;
         let mut ok = true;
         'outer: for dy in (0..16).step_by(4) {
@@ -725,7 +721,7 @@ fn detect_horizontal_scroll(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Opti
                 }
             }
         }
-        row_matches[r] = ok;
+        *matches = ok;
     }
 
     let mut by_start = 0usize;

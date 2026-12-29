@@ -5,7 +5,6 @@ use anyhow::{bail, Result};
 use crate::smart_tile::format::{RICE_MAX_UNARY, TILE_SIZE};
 use crate::smart_tile::predict::med_predict;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_lossless_med_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -109,7 +108,6 @@ impl<'a> RiceBitReader<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_lossless_residual_tile(
     raw: &[u8],
     pos: &mut usize,

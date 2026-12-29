@@ -14,8 +14,6 @@
 //! `DeviceType::IntegratedGpu`), and gracefully falls back to the AVX2/NEON SIMD path on headless
 //! systems with only software `llvmpipe` or when tile counts are small.
 
-#![allow(clippy::too_many_arguments)]
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -163,7 +161,6 @@ pub fn drm_dev_priority(drm_dev_id: u64) -> u8 {
         .unwrap_or(3)
 }
 
-#[allow(clippy::unnecessary_cast)]
 fn vulkan_adapter_drm_devs(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
     #[cfg(unix)]
     // SAFETY: the raw handles are only asked for their properties, while `hal_adapter` lives.

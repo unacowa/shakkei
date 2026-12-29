@@ -9,7 +9,6 @@ use crate::smart_tile::format::TILE_SIZE;
 /// `(Co, Cg)` back into `disp` while keeping every pixel's exact luma `Y` and alpha untouched.
 /// Eliminates the 4x4 / 8x8 nearest-neighbor red/green staircase on colored edges and gradients
 /// with zero wire-format or encoder/decoder reference changes.
-#[allow(clippy::too_many_arguments)]
 fn smooth_scaled_chroma_band(
     disp: &mut [u8],
     ref_bgra: &[u8],

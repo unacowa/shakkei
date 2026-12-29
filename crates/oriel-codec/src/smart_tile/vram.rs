@@ -6,8 +6,6 @@
 //! Full-Res, Half-Res, and Quarter-Res modes, and progressively refined on idle without
 //! ever copying full window framebuffers to CPU memory.
 
-#![allow(clippy::too_many_arguments)]
-
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};

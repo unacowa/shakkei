@@ -331,7 +331,6 @@ fn decode_plane_rect(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_plane_ext(
     data: &[u8],
     pos: &mut usize,
@@ -650,7 +649,6 @@ pub(crate) fn decode_plane_ext(
 }
 
 /// Decodes only the `8x8` Inter-DCT blocks belonging to active `16x16` quadrants in `dirty_mask`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_plane_masked(
     data: &[u8],
     pos: &mut usize,

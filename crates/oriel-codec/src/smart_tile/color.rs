@@ -4,7 +4,6 @@ use crate::smart_tile::simd::{self, try_avx2, try_neon};
 
 /// Predicts a 64x64 tile's 4:2:0 YCbCr reference planes from `prev_bgra` using 4 independent
 /// `32x32` quadrant half-pel motion vectors `quad_mvs = [TL, TR, BL, BR]`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr420_quad_mvs(
     prev_bgra: &[u8],
     fb_w: u32,
@@ -86,7 +85,6 @@ pub(super) fn bgra_tile_to_ycbcr420_quad_mvs(
 
 /// Converts a BGRA tile at half-pel origin `(x0_hpel, y0_hpel)` into full-resolution 4:4:4 YCbCr
 /// planes (`64x64` each, padded by repeating edge pixels) for `FLAG_CHROMA_444`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr444_hpel(
     bgra: &[u8],
     fb_w: u32,
@@ -148,7 +146,6 @@ pub(super) fn bgra_tile_to_ycbcr444_hpel(
 }
 
 /// Converts full-resolution 4:4:4 YCbCr (+ optional Alpha) planes back to BGRA.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr444_to_bgra_tile(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 64 * 64],
@@ -197,7 +194,6 @@ pub(super) fn ycbcr_to_rgb(y: i32, cb: i32, cr: i32) -> (u8, u8, u8) {
 
 /// Extract a tile `(x0, y0, tw, th)` from a BGRA framebuffer into padded 64x64 Y and 32x32 Cb/Cr planes.
 /// Edge pixels are replicated to fill partial tiles so 8x8 DCT blocks have no artificial sharp borders.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr420(
     bgra: &[u8],
     fb_w: u32,
@@ -220,7 +216,6 @@ pub(super) fn bgra_tile_to_ycbcr420(
 
 /// Extract a motion-predicted tile `(x0_hpel, y0_hpel)` (half-pixel units: `2 * sx + hx`, `2 * sy + hy`)
 /// into padded 64x64 Y and 32x32 Cb/Cr planes using bit-exact integer bilinear interpolation.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr420_hpel(
     bgra: &[u8],
     fb_w: u32,
@@ -242,7 +237,6 @@ pub(super) fn bgra_tile_to_ycbcr420_hpel(
 
 /// Write reconstructed 64x64 Y + 32x32 Cb/Cr (+ optional 64x64 Alpha) planes back into a BGRA tile.
 /// When `a_plane` is `Some`, RGB channels are clamped to `<= A` to preserve valid premultiplied ARGB8888.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr420_to_bgra_tile(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
@@ -266,7 +260,6 @@ pub(super) fn ycbcr420_to_bgra_tile(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr420_cfl_to_bgra_tile(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],
@@ -359,7 +352,6 @@ pub(super) fn bgra_tile_to_alpha_hpel(
 
 /// Extract a 2x2-downsampled tile `(x0, y0, tw, th)` into padded 32x32 Y and 16x16 Cb/Cr planes.
 /// Used for progressive fast motion/scroll encoding at HiDPI (4x fewer pixels & DCT blocks).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr420_half(
     bgra: &[u8],
     fb_w: u32,
@@ -381,7 +373,6 @@ pub(super) fn bgra_tile_to_ycbcr420_half(
 
 /// Write reconstructed 32x32 Y + 16x16 Cb/Cr (+ optional 32x32 Alpha) planes back into a BGRA tile
 /// using deterministic integer bilinear upscaling (bit-identical on encoder and decoder).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr420_half_to_bgra_tile(
     y_plane: &[i32; 32 * 32],
     cb_plane: &[i32; 16 * 16],
@@ -434,7 +425,6 @@ pub(super) fn bgra_tile_to_alpha_half(
 
 /// Extract a 4x4-downsampled tile `(x0, y0, tw, th)` into padded 16x16 Y and 8x8 Cb/Cr planes.
 /// Used as a heavy-congestion fallback for large HiDPI video/motion updates (16x fewer pixels).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bgra_tile_to_ycbcr420_quarter(
     bgra: &[u8],
     fb_w: u32,
@@ -456,7 +446,6 @@ pub(super) fn bgra_tile_to_ycbcr420_quarter(
 
 /// Write reconstructed 16x16 Y + 8x8 Cb/Cr (+ optional 16x16 Alpha) planes back into a BGRA tile
 /// using deterministic integer 4x4 bilinear upscaling (bit-identical on encoder and decoder).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr420_quarter_to_bgra_tile(
     y_plane: &[i32; 16 * 16],
     cb_plane: &[i32; 8 * 8],
@@ -510,7 +499,6 @@ pub(super) fn bgra_tile_to_alpha_quarter(
 
 /// Converts reconstructed 4:2:0 YCbCr (+ optional Alpha) planes back to BGRA, writing **only**
 /// pixels inside `16x16` quadrants whose bit is set in `dirty_mask`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ycbcr420_to_bgra_tile_masked(
     y_plane: &[i32; 64 * 64],
     cb_plane: &[i32; 32 * 32],

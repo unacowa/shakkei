@@ -182,7 +182,6 @@ pub(crate) fn encode_plane_packed_spectral_hf(
 
 /// Forward-DCT + quantize a full Intra plane, reconstruct the **Pass-1 Spectral Base** (`zi < SPECTRAL_SPLIT`)
 /// into `recon_plane`, and append the full quantized `i16x2` blocks (`0..64`) into `out_packed`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_intra_plane_spectral_pass1(
     cur_plane: &[i32],
     recon_plane: &mut [i32],
@@ -246,7 +245,6 @@ pub(crate) fn encode_intra_plane_spectral_pass1(
 
 /// Reconstructs the exact full-DCT Intra plane (`zi = 0..64`) from cached packed `i16x2` blocks.
 /// Used by the encoder on Spectral Pass 2 so encoder and decoder stay 100% bit-identical.
-#[allow(clippy::too_many_arguments)]
 fn reconstruct_intra_plane_from_packed(
     words: &[i32],
     recon_plane: &mut [i32],
@@ -320,7 +318,6 @@ pub(crate) struct EncoderSpectralTile {
 
 /// Emit Spectral Pass 2 (`MODE_FLAG_SPECTRAL_HF`) for a cached tile and reconstruct its
 /// bit-exact full-DCT pixels (`zi = 0..64`) into `dst_bgra` at `(dst_x0, dst_y0)`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_and_reconstruct_spectral_hf_tile(
     state: &EncoderSpectralTile,
     tw: u32,

@@ -145,7 +145,6 @@ pub(super) fn write_solid_tile(
 
 /// Attempt lossless `MODE_SOLID` (1 color) or `MODE_PALETTE` (`2..=16` exact colors) with
 /// per-row `RowColorCache` inheritance and XOR-above-row index prediction.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_write_palette_tile(
     mut ref_bgra: Option<&mut [u8]>,
     cur_bgra: &[u8],
@@ -329,7 +328,6 @@ pub(super) fn try_write_palette_tile(
 /// Attempt 2-endpoint 4-bit linear blend ramp (`MODE_TEXT_RAMP`) for opaque antialiased text tiles
 /// whose intermediate FreeType/GTK shades overflow a 16-color exact palette (`max_ch_err <= 8`).
 /// Returns `Some((has_residual_err, lut, indices_64x64))` when emitted.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_write_text_ramp_core(
     cur_bgra: &[u8],
     fb_w: u32,
@@ -511,7 +509,6 @@ pub(super) fn try_write_text_ramp_core(
 /// `MODE_INTRABC` 8x8 / `MODE_TEXT_RAMP` -> `XOR/RAW`).
 /// Returns `true` iff `MODE_TEXT_RAMP` was chosen with non-zero (`<= 8`) AA quantization error
 /// so the caller marks the tile for idle lossless cleanup.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_scc_or_lossless_tile(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],

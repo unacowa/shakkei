@@ -23,6 +23,8 @@ unused_lifetimes = "warn"
 # and return tuples; restructuring them for these lints hurts readability.
 too_many_arguments = "allow"
 type_complexity = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 await_holding_lock = "warn"
 dbg_macro = "warn"
 get_unwrap = "warn"
@@ -30,6 +32,7 @@ large_futures = "warn"
 mem_forget = "warn"
 rc_mutex = "warn"
 todo = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 anyhow = "1.0"

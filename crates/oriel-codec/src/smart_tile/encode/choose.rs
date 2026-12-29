@@ -55,7 +55,6 @@ fn solve_cfl_q6(sum_yy: i32, sum_yc: i32) -> i8 {
 
 /// Bit-exact 32-bit integer least-squares Chroma-from-Luma `(alpha_cb, alpha_cr)` fitter
 /// matching the GPU WGSL `solve_cfl_q6` reduction bit-for-bit.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_cfl_alphas_cpu(
     cur_bgra: &[u8],
     fb_w: u32,
@@ -182,7 +181,6 @@ pub(crate) fn try_select_planar_intra_pred(cur_plane: &[i32]) -> Option<[u8; 4]>
 /// between `ref_bgra` and `cur_bgra`. Every changed quadrant (even by `1..3`) is marked so smooth
 /// or dark video regions never freeze into stale `16x16` sub-tile blocks, while genuinely static
 /// UI quadrants (`diff == 0`) remain untouched and bit-exact.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_dirty_16x16_mask(
     ref_bgra: &[u8],
     cur_bgra: &[u8],

@@ -31,7 +31,6 @@ pub(crate) fn count_identical_pixels(
     simd::count_identical_pixels_scalar(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_lossless_tile(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],
@@ -109,7 +108,6 @@ fn med_residuals_any(row: &[u8], above: &[u8], out: &mut [u8]) {
 
 /// Emit a raw lossless tile using either JPEG-LS/JXL `MED + Subtract-Green` (`MODE_LOSSLESS_RAW | MODE_FLAG_LOSSLESS_MED`)
 /// when it lowers pixel residual energy on photos/gradients, or plain `MODE_LOSSLESS_RAW`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_lossless_raw_or_med(
     cur_bgra: &[u8],
     fb_w: u32,
@@ -209,7 +207,6 @@ pub(crate) fn write_lossless_raw_or_med(
 /// Encode an extracted 64x64 VRAM tile via `MODE_PALETTE` -> `MODE_TEXT_RAMP` -> `XOR/RAW`.
 /// Returns `Some((has_err, recon_tile_64x64))` only when `MODE_TEXT_RAMP` had `has_err == true`
 /// so the VRAM caller can scatter the exact ramp reconstruction back to VRAM `ref_bgra`.
-#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "gpu-encoder")]
 pub(super) fn write_lossless_tile_extracted(
     cur_tile_64: &[u8],
@@ -344,7 +341,6 @@ impl<'a> RiceBitWriter<'a> {
 /// via 16x16 sub-block adaptive Golomb-Rice coding (`u16` non-zero sub-block skip mask + per-sub-block
 /// 3-bit `k in 0..=5`), falling back to `MODE_SOLID` / `MODE_PALETTE` / `XOR` / `RAW` when estimated
 /// LZ4-compressed fallback size is smaller (eliminating DCT-ringing residual bloat on flat UI).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_lossless_refinement_tile(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],

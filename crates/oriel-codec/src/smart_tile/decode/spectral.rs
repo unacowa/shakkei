@@ -135,7 +135,6 @@ impl DecoderSpectralTile {
 /// Decode Spectral Pass 1 (`zi = 0..SPECTRAL_SPLIT`) for an Intra plane, storing the quantized
 /// Pass-1 coefficients (with inverse-WHT'd DC) into `out_q_base` (`count * SPECTRAL_SPLIT` `i16`s)
 /// and reconstructing the Pass-1 preview into `recon_plane`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_plane_spectral_base(
     data: &[u8],
     pos: &mut usize,
@@ -253,7 +252,6 @@ pub(crate) fn decode_plane_spectral_base(
 
 /// Decode Spectral Pass 2 (`zi = SPECTRAL_SPLIT..64`) for an Intra plane, combining with
 /// cached Pass-1 quantized coefficients `q_base` in the DCT domain for 100% bit-exact full IDCT.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_plane_spectral_hf(
     data: &[u8],
     pos: &mut usize,

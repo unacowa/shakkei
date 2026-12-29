@@ -683,7 +683,6 @@ pub(crate) fn encode_plane_packed(
 
 /// Encode a single plane (`plane_w x plane_w`, 64 or 32) of 8x8 DCT blocks and reconstruct
 /// the exact decoded plane in-place (into `recon_plane`) so encoder and decoder stay bit-identical.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_and_reconstruct_plane_ext(
     cur_plane: &[i32],
     ref_plane: Option<&[i32]>,
@@ -832,7 +831,6 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
 /// Encodes and reconstructs only the `8x8` Inter-DCT blocks belonging to active `16x16` quadrants
 /// in `dirty_mask`. Uses raster-order DC prediction across active blocks and skips loop filtering
 /// so untouched static UI quadrants stay completely isolated and bit-exact.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_and_reconstruct_plane_masked(
     cur_plane: &[i32],
     ref_plane: &[i32],

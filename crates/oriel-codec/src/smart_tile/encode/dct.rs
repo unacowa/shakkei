@@ -62,7 +62,6 @@ type Quant<'a> = (&'a [i32; 64], &'a [i32; 64]);
 /// updating `ref_bgra` only inside active `16x16` quadrants so adjacent static UI stays bit-exact.
 /// Returns `false`, with nothing written, if what was there before would show through. In a video
 /// (`streaming`) that is gone with the next frame, and the interface beside it matters more.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_subblock_masked_dct_inter_tile(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],
@@ -116,7 +115,6 @@ pub(super) fn write_subblock_masked_dct_inter_tile(
 
 /// Send a tile that is on the client with something lacking again, or what it lacks if that is known
 /// (`late`): `reference` gets what the client shows then. Returns how good that is.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_sharpened_tile(
     late: Option<EncoderSpectralTile>,
     is_scc: bool,
@@ -192,7 +190,6 @@ pub(super) fn write_sharpened_tile(
 }
 
 /// Code the planes `range` of Y, Cb, Cr and alpha, on top of `pred` if there is one.
-#[allow(clippy::too_many_arguments)]
 fn code_planes<const L: usize, const C: usize>(
     range: std::ops::Range<usize>,
     grid: Grid,
@@ -262,7 +259,6 @@ impl TileQuant {
 
 /// Code the luma of a full tile in transforms larger than 8x8 if `choice`, one of `PLANE_MODE_*`,
 /// is one. `corners` are those of `pred` if that is a gradient and not another picture.
-#[allow(clippy::too_many_arguments)]
 fn code_large_luma(
     choice: u8,
     quant: &TileQuant,

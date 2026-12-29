@@ -33,8 +33,10 @@ use super::AppState;
 /// Using `X11Surface` as a `KeyboardTarget` ensures Smithay sends `XSetInputFocus` and
 /// `WM_TAKE_FOCUS` to X11 clients (required for X11 menus/popups in Chromium, GTK, etc.).
 #[derive(Debug, Clone, PartialEq)]
-// Short-lived values; boxing `X11Surface` would allocate on every focus change.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived, and a box would mean an allocation on every focus change"
+)]
 pub(super) enum KeyboardFocusTarget {
     Wayland(WlSurface),
     X11(X11Surface),
@@ -120,8 +122,10 @@ impl KeyboardTarget<AppState> for KeyboardFocusTarget {
 /// windows only through `X11Surface`, whose drag target smithay's window manager turns into
 /// XDND.
 #[derive(Debug, Clone, PartialEq)]
-// Short-lived values; boxing `X11Surface` would allocate on every pointer move.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived, and a box would mean an allocation on every pointer move"
+)]
 pub(crate) enum PointerFocusTarget {
     Wayland(WlSurface),
     X11(X11Surface),

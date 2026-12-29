@@ -235,7 +235,6 @@ pub(crate) fn hash_8x8_direct(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn block_8x8_equals(
     src_bgra: &[u8],
     dst_bgra: &[u8],
@@ -267,7 +266,6 @@ fn block_8x8_equals(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_write_whole_tile_intrabc(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],
@@ -353,7 +351,6 @@ pub(super) struct SubBlockIntraBcPlan {
     pub(super) non_solid_subs: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_subblock_intrabc(
     ref_bgra: &[u8],
     cur_bgra: &[u8],
@@ -529,7 +526,6 @@ pub(super) fn plan_subblock_intrabc(
     plan
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_subblock_intrabc(
     ref_bgra: &mut [u8],
     cur_bgra: &[u8],

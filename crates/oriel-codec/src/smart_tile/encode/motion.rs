@@ -5,7 +5,6 @@ use crate::smart_tile::simd::{self, try_avx2, try_neon};
 /// Fast 4-quadrant `32x32` sub-tile motion search for a 64x64 tile when a single tile MV leaves
 /// high residual error (e.g. moving foreground object crossing static background).
 /// Returns `Some([(dx_h, dy_h); 4])` only when the 4 quadrants beat the single MV by >= 25%.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_find_quad_mvs_32x32(
     prev_ref: &[u8],
     cur_bgra: &[u8],
@@ -94,7 +93,6 @@ pub(crate) fn tile_equals(
     tile_equals_shifted(a, b, fb_w, x0, y0, x0, y0, tw, th)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_equals_shifted(
     src_fb: &[u8],
     dst_fb: &[u8],
@@ -121,7 +119,6 @@ pub(crate) fn tile_equals_shifted(
 /// via per-8x8-block signed mean conservation (`|mean_diff| <= 8`), exact alpha equality, whole-tile
 /// mean L1 error `<= 8`, and `mv_sad * 4 < zero_sad`. A block that is plain now must have been so,
 /// or a thin line that is gone would stay.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tile_near_matches_shifted(
     prev_full: &[u8],
     cur_chunk: &[u8],
@@ -212,7 +209,6 @@ pub(super) fn tile_near_matches_shifted(
 
 /// Fast sampled RGB SAD between `src_fb[sx, sy]` and `dst_fb[dx, dy]` (every 4th pixel)
 /// to choose between zero-MV and frame-scroll-MV temporal prediction.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tile_bgra_sad(
     src_fb: &[u8],
     dst_fb: &[u8],
@@ -245,7 +241,6 @@ pub(super) fn tile_bgra_sad(
 }
 
 /// Ultra-fast 8x8-grid sampled RGB SAD (64 pixels per 64x64 tile) for 2D diamond motion search.
-#[allow(clippy::too_many_arguments)]
 fn tile_bgra_sad_fast(
     src_fb: &[u8],
     dst_fb: &[u8],
@@ -279,7 +274,6 @@ fn tile_bgra_sad_fast(
 
 /// Sampled 8x8-grid RGB SAD at half-pixel reference coordinates `(x0_hpel, y0_hpel)`
 /// (`2 * sx + hx`, `2 * sy + hy`, `hx, hy in {0, 1}`).
-#[allow(clippy::too_many_arguments)]
 fn tile_bgra_sad_hpel_fast(
     src_fb: &[u8],
     dst_fb: &[u8],
@@ -362,7 +356,6 @@ fn tile_bgra_sad_hpel_fast(
 /// sub-pixel precision in half-pixel units `[-48, +48]`) seeded from `(0, 0)` and the left-neighbor
 /// tile's half-pel MV `seed_mv_hpel`. Returns `Some((dx_hpel, dy_hpel, sx_hpel, sy_hpel))` only
 /// when the motion-compensated match beats zero-MV by at least 20%.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_local_mv_2d(
     prev_full: &[u8],
     cur_band: &[u8],

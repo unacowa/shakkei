@@ -169,7 +169,6 @@ pub(super) fn sync_stale_tiles(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn copy_tile_from_prev(
     src_fb: &[u8],
     dst_fb: &mut [u8],

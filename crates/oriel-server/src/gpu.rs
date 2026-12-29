@@ -1143,7 +1143,6 @@ fn allocate_zero_copy_slot(
 
 /// Verify end-to-end Vulkan DMABUF export -> GLES `Bind<Dmabuf>` render -> Vulkan `wgpu` compute
 /// readback (including Y-orientation, channel order, and pooled second-frame cache invalidation).
-#[allow(clippy::unnecessary_cast)]
 fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCopyConfig> {
     let dev_id = node.dev_id();
     let engine = engine_for_drm_dev(dev_id)?;

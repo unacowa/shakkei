@@ -395,7 +395,6 @@ impl DctTile<'_> {
 }
 
 /// Decode the planes of one tile, on top of `refs` in the inter modes.
-#[allow(clippy::too_many_arguments)]
 fn decode_planes<const L: usize, const C: usize>(
     raw: &[u8],
     pos: &mut usize,

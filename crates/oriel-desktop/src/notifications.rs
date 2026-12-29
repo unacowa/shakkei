@@ -503,7 +503,6 @@ impl NotificationServer {
         vec!["actions", "body", "body-markup", "icon-static"]
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn notify(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,

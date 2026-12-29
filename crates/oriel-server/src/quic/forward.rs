@@ -46,7 +46,6 @@ pub(super) struct EventForwarder {
 }
 
 impl EventForwarder {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         conn: quinn::Connection,
         selected_codec: VideoCodec,

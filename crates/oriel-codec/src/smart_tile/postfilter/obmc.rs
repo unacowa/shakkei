@@ -8,7 +8,6 @@ use crate::smart_tile::format::TILE_SIZE;
 /// using the neighbor's half-pel motion prediction from `prev_bgra` (gated by a 36-level edge
 /// threshold so foreground silhouettes are not ghosted), leaving `self.bgra` and UI untouched.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn obmc_blend_pixel(
     dst: &mut [u8],
     prev_bgra: &[u8],
@@ -50,7 +49,6 @@ fn obmc_blend_pixel(
     dst[d_off + 2] = ((dst[d_off + 2] as i32 * w_own + pr * weight + 8) >> 4) as u8;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_obmc_horizontal_seam_row(
     bgra: &mut [u8],
     prev_bgra: &[u8],
@@ -127,7 +125,6 @@ fn apply_obmc_horizontal_seam_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_obmc_band(
     bgra: &mut [u8],
     prev_bgra: &[u8],
@@ -221,7 +218,6 @@ fn apply_obmc_band(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_obmc_video_seams(
     bgra: &mut [u8],
     prev_bgra: &[u8],

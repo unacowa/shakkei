@@ -4,7 +4,6 @@ use crate::pool;
 use crate::smart_tile::format::TILE_SIZE;
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn deblock_seam_6tap(
     bgra: &mut [u8],
     p2_o: usize,
@@ -69,7 +68,6 @@ fn deblock_seam_6tap(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn deblock_horizontal_seam_row(
     bgra: &mut [u8],
     w: usize,
@@ -116,7 +114,6 @@ fn deblock_horizontal_seam_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn deblock_band(
     bgra: &mut [u8],
     w: usize,
