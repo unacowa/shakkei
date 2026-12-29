@@ -5,24 +5,15 @@ use std::os::unix::io::OwnedFd;
 use oriel_proto::selection::ReceivedClipboard;
 use oriel_proto::text_input::TextInputEdit;
 use oriel_proto::{TabletToolFrame, TabletToolType, WindowId};
-use smithay::backend::input::{ButtonState, InputTime, KeyState};
-use smithay::input::keyboard::{FilterResult, Keycode};
-use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::backend::input::InputTime;
 use smithay::utils::SERIAL_COUNTER;
-use smithay::wayland::seat::WaylandFocus;
-use smithay::wayland::selection::primary_selection::set_primary_selection;
-use smithay::wayland::selection::SelectionTarget;
-use tracing::{debug, info};
-
-use crate::text_input::TextInputHandler;
+use tracing::debug;
 
 use super::activation::WindowInfo;
-use super::drag::{DragData, HostDragSource};
+use super::drag::HostDragSource;
 use super::events::{CompositorEvent, SelectionFetcher};
-use super::input::{scroll_frame, BTN_LEFT};
-use super::keyboard::{clear_keyboard_focus_and_keys, repeat_held_key, sync_keyboard_enter};
-use super::scale::sanitize_scale;
-use super::selection::{HostClipboard, SelectionOwner};
+use super::input::scroll_frame;
+use super::selection::HostClipboard;
 use super::AppState;
 
 /// Commands sent from the QUIC server loop to the headless compositor.
@@ -224,15 +215,14 @@ impl CompositorCommand {
 
 impl AppState {
     pub(super) fn handle_command(&mut self, cmd: CompositorCommand) {
+        use CompositorCommand as C;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.start_time.elapsed().as_millis() as u32;
         if cmd.is_user_input() {
-            if let Some(idle) = &mut self.presence.notifier {
-                idle.notify_activity(&self.seat);
-            }
+            self.presence.user_did_something(&self.seat);
         }
         match cmd {
-            CompositorCommand::ConfigureWindow {
+            C::ConfigureWindow {
                 window_id,
                 width,
                 height,
@@ -254,163 +244,49 @@ impl AppState {
                 tiled,
                 resizing,
             ),
-            CompositorCommand::SessionReady => {
-                self.launches.session_ready = true;
-                self.maybe_launch_initial_command();
+            C::CloseWindow { window_id } => self.close_window(window_id),
+            C::ListWindows { reply } => {
+                let _ = reply.send(self.list_windows());
             }
-            CompositorCommand::SetDisplayScale { scale_factor } => {
-                let scale = sanitize_scale(scale_factor);
-                if (self.screen.display_scale - scale).abs() > 0.005 {
-                    debug!(
-                        old = self.screen.display_scale,
-                        new = scale,
-                        "updating session display scale"
-                    );
-                    self.screen.display_scale = scale;
-                    self.update_output_and_xwayland_scale();
-                }
-            }
-            // Nobody counts as idle while the user is active on the client's computer; the
-            // idle time then starts over from the moment they stopped.
-            CompositorCommand::SetUserIdle { idle } => {
-                if let Some(state) = &mut self.presence.notifier {
-                    state.set_is_inhibited(!idle && self.presence.follows_client);
-                }
-            }
-            CompositorCommand::SetServerDownscale { enabled } => {
-                if self.downscale.enabled != enabled {
-                    info!(enabled, "server-side HiDPI frame downscaling changed");
-                    self.downscale.enabled = enabled;
-                    self.recomposite_all();
-                }
-            }
-            CompositorCommand::CloseWindow { window_id } => {
-                debug!(window_id, "CloseWindow command received from client");
-                if let Some(tracked) = self.windows.get(&window_id) {
-                    if let Some(toplevel) = tracked.window.toplevel() {
-                        toplevel.send_close();
-                    }
-                } else if let Some(popup) = self.popup_windows.get(&window_id) {
-                    popup.surface.send_popup_done();
-                } else if let Some(xwin) = self.x11.windows.get(&window_id) {
-                    let _ = xwin.surface.close();
-                } else if let Some(xpop) = self.x11.popups.get(&window_id) {
-                    let _ = xpop.surface.close();
-                }
-            }
-            CompositorCommand::PointerMotion { .. }
-            | CompositorCommand::PointerButton { .. }
-            | CompositorCommand::PointerAxis { .. }
+
+            C::SetDisplayScale { scale_factor } => self.set_display_scale(scale_factor),
+            C::SetServerDownscale { enabled } => self.set_server_downscale(enabled),
+
+            // The session's drag is over for the client, which moves its own pointer now.
+            C::PointerMotion { .. } | C::PointerButton { .. } | C::PointerAxis { .. }
                 if self.outgoing_drag_ending() => {}
-            CompositorCommand::PointerMotion { window_id, x, y }
-                if self.drags.x11_settling.is_some() =>
-            {
-                // See `settle_x11_drag`; replayed by `resume_x11_drag`.
-                self.focused_window_id = window_id;
-                self.last_pointer_motion = Some((window_id, x, y));
+            C::PointerMotion { window_id, x, y } => {
+                self.pointer_motion(window_id, x, y, serial, time_ms);
             }
-            CompositorCommand::PointerMotion { window_id, x, y } => {
-                self.focused_window_id = window_id;
-                self.last_pointer_motion = Some((window_id, x, y));
-                if let Some(drag) = self.drags.outgoing.as_mut() {
-                    // Back over a remote window.
-                    drag.outside = false;
-                }
-                if let Some(pointer) = self.seat.get_pointer() {
-                    let (focus, location) = self.pointer_target(window_id, x, y);
-                    pointer.motion(
-                        self,
-                        focus,
-                        &MotionEvent {
-                            location,
-                            serial,
-                            time: InputTime::from_millis(time_ms),
-                        },
-                    );
-                    pointer.frame(self);
-                }
-            }
-            CompositorCommand::DragStart {
-                window_id,
-                x,
-                y,
-                clip,
-                fetch,
-            } => {
-                let source = HostDragSource::new(clip, fetch, self.event_tx.clone());
-                self.start_host_drag(window_id, x, y, source, serial, time_ms);
-            }
-            CompositorCommand::DragMotion { window_id, x, y } => {
-                if self.host_drag_active() {
-                    if let Some(pointer) = self.seat.get_pointer() {
-                        let (focus, location) = self.pointer_target(window_id, x, y);
-                        pointer.motion(
-                            self,
-                            focus,
-                            &MotionEvent {
-                                location,
-                                serial,
-                                time: InputTime::from_millis(time_ms),
-                            },
-                        );
-                        pointer.frame(self);
-                    }
-                }
-            }
-            CompositorCommand::DragLeave => self.cancel_host_drag(serial, time_ms),
-            CompositorCommand::OutgoingDragLeave => self.outgoing_drag_left(serial, time_ms),
-            CompositorCommand::OutgoingDragEnd => self.end_outgoing_drag(serial, time_ms),
-            CompositorCommand::DragDrop => {
-                if self.host_drag_active() {
-                    if let Some(pointer) = self.seat.get_pointer() {
-                        // The drag grab drops once no button is held.
-                        pointer.button(
-                            self,
-                            &ButtonEvent {
-                                serial,
-                                time: InputTime::from_millis(time_ms),
-                                button: BTN_LEFT,
-                                state: ButtonState::Released,
-                            },
-                        );
-                        pointer.frame(self);
-                    }
-                }
-            }
-            CompositorCommand::PointerLeave { window_id } => {
-                if let Some(pointer) = self.seat.get_pointer() {
-                    // Ignore a stale leave if the pointer already entered another window.
-                    let owner = pointer
-                        .current_focus()
-                        .and_then(|f| self.window_for_surface(&*f.wl_surface()?));
-                    if owner == Some(window_id) {
-                        let location = pointer.current_location();
-                        pointer.motion(
-                            self,
-                            None,
-                            &MotionEvent {
-                                location,
-                                serial,
-                                time: InputTime::from_millis(time_ms),
-                            },
-                        );
-                        pointer.frame(self);
-                    }
-                }
-            }
-            CompositorCommand::PointerButton {
+            C::PointerLeave { window_id } => self.pointer_leave(window_id, serial, time_ms),
+            C::PointerButton {
                 window_id,
                 button,
                 pressed,
             } => self.pointer_button(serial, time_ms, window_id, button, pressed),
-            CompositorCommand::TabletAdded {
+            C::PointerAxis {
+                window_id,
+                dx,
+                dy,
+                source,
+                v120,
+                stop,
+            } => {
+                debug!(window_id, dx, dy, ?source, ?v120, ?stop, "scroll input");
+                let time = InputTime::from_millis(time_ms);
+                self.scroll(window_id, scroll_frame(time, (dx, dy), source, v120, stop));
+            }
+            C::ReleaseInput => self.release_input(serial, time_ms),
+            C::SetUserIdle { idle } => self.presence.client_says_idle(idle),
+
+            C::TabletAdded {
                 tablet_id,
                 name,
                 usb_id,
                 path,
             } => self.handle_tablet_added(tablet_id, name, usb_id, path),
-            CompositorCommand::TabletRemoved { tablet_id } => self.handle_tablet_removed(tablet_id),
-            CompositorCommand::TabletToolAdded {
+            C::TabletRemoved { tablet_id } => self.handle_tablet_removed(tablet_id),
+            C::TabletToolAdded {
                 tool_id,
                 tool_type,
                 hardware_serial,
@@ -423,166 +299,78 @@ impl AppState {
                 hardware_id_wacom,
                 capabilities,
             ),
-            CompositorCommand::TabletToolRemoved { tool_id } => {
-                self.handle_tablet_tool_removed(tool_id, serial, time_ms)
+            C::TabletToolRemoved { tool_id } => {
+                self.handle_tablet_tool_removed(tool_id, serial, time_ms);
             }
-            CompositorCommand::TabletToolFrame(frame) => {
-                self.handle_tablet_tool_frame(frame, serial, time_ms)
-            }
-            CompositorCommand::PointerAxis {
-                window_id,
-                dx,
-                dy,
-                source,
-                v120,
-                stop,
-            } => {
-                self.focused_window_id = window_id;
-                debug!(window_id, dx, dy, ?source, ?v120, ?stop, "scroll input");
-                if let Some(pointer) = self.seat.get_pointer() {
-                    let time = InputTime::from_millis(time_ms);
-                    pointer.axis(self, scroll_frame(time, (dx, dy), source, v120, stop));
-                    pointer.frame(self);
-                }
-            }
-            CompositorCommand::KeyEvent {
+            C::TabletToolFrame(frame) => self.handle_tablet_tool_frame(frame, serial, time_ms),
+
+            C::KeyEvent {
                 window_id,
                 keycode,
                 pressed,
-            } => {
-                self.focused_window_id = window_id;
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    if let Some(target) = self.keyboard_focus_target_for_window(window_id) {
-                        if keyboard.current_focus().as_ref() != Some(&target) {
-                            keyboard.set_focus(self, Some(target), serial);
-                        }
-                    }
-                    let state = if pressed {
-                        KeyState::Pressed
-                    } else {
-                        KeyState::Released
-                    };
-                    let xkb_keycode = Keycode::from(keycode.saturating_add(8));
-                    // Guard against duplicate presses that would double-increment XKB modifier refcounts.
-                    if pressed && keyboard.pressed_keys().contains(&xkb_keycode) {
-                        return;
-                    }
-                    keyboard.input::<(), _>(
-                        self,
-                        xkb_keycode,
-                        state,
-                        serial,
-                        InputTime::from_millis(time_ms),
-                        |_, _, _| FilterResult::Forward,
-                    );
-                }
-            }
-            CompositorCommand::KeyRepeat { window_id, keycode } => {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    // Only repeat into the window the key was pressed in; after a focus
-                    // change the key is no longer held there.
-                    let focus_matches = match (
-                        keyboard.current_focus(),
-                        self.keyboard_focus_target_for_window(window_id),
-                    ) {
-                        (Some(curr), Some(t)) => curr == t,
-                        _ => false,
-                    };
-                    if focus_matches {
-                        repeat_held_key(self, &keyboard, keycode, time_ms);
-                    }
-                }
-            }
-            CompositorCommand::KeyboardEnter {
+            } => self.key_event(window_id, keycode, pressed, serial, time_ms),
+            C::KeyRepeat { window_id, keycode } => self.key_repeat(window_id, keycode, time_ms),
+            C::KeyboardEnter {
                 window_id,
                 pressed_keys,
             } => {
-                self.focused_window_id = window_id;
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    let target = self.keyboard_focus_target_for_window(window_id);
-                    sync_keyboard_enter(self, &keyboard, target, &pressed_keys, serial, time_ms);
-                }
-                // The client forgot the field, or never knew it, and the focus may not have
-                // moved here.
-                self.text_fields.sent = None;
-                self.text_field_changed();
+                self.keyboard_enter(window_id, &pressed_keys, serial, time_ms);
+                self.tell_text_field_again();
             }
-            CompositorCommand::KeyboardLeave { window_id } => {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    let target = self.keyboard_focus_target_for_window(window_id);
-                    let focus_matches = match (keyboard.current_focus(), target.as_ref()) {
-                        (Some(curr), Some(t)) => curr == *t,
-                        (_, None) => self.focused_window_id == window_id,
-                        (None, Some(_)) => true,
-                    };
-                    if focus_matches {
-                        clear_keyboard_focus_and_keys(self, &keyboard, serial, time_ms);
-                    }
-                }
-            }
-            CompositorCommand::TextInputEdit { field_id, edit } => {
-                self.text_fields.inputs.edit(field_id, edit);
-            }
-            CompositorCommand::SelectionRead(event) => {
-                if self.is_current_selection(&event) {
-                    let sent = match &event {
-                        CompositorEvent::ClipboardOffer { .. } => {
-                            &mut self.selections.sent_clipboard
-                        }
-                        _ => &mut self.selections.sent_primary,
-                    };
-                    *sent = Some(event.clone());
-                    let _ = self.event_tx.send(event);
-                }
-            }
-            CompositorCommand::SetClipboard { clip, fetch } => {
+            C::KeyboardLeave { window_id } => self.keyboard_leave(window_id, serial, time_ms),
+            C::TextInputEdit { field_id, edit } => self.edit_text_field(field_id, edit),
+
+            C::SelectionRead(event) => self.selection_read(event),
+            C::SetClipboard { clip, fetch } => {
                 self.set_host_clipboard(HostClipboard { clip, fetch });
             }
-            CompositorCommand::ReadSelection {
+            C::SetPrimarySelection { clip, fetch } => {
+                self.set_host_primary(HostClipboard { clip, fetch });
+            }
+            C::ReadSelection {
                 offer_id,
                 mime,
                 fd,
                 found,
             } => {
-                if self.selections.owned_offer == Some(offer_id) {
-                    let _ = found.send(true);
-                    self.request_owned_clipboard(mime, fd);
-                } else if let Some(drag) = self
-                    .drags
-                    .outgoing
-                    .as_ref()
-                    .filter(|d| d.offer_id == offer_id)
-                {
-                    let _ = found.send(true);
-                    match &drag.data {
-                        DragData::Source(source) => source.send(&mime, fd),
-                        DragData::X11(requests) => {
-                            let _ = requests.send((mime, fd));
-                        }
-                    }
-                    let _ = self.display_handle.flush_clients();
-                } else {
-                    let _ = found.send(false);
-                }
+                let _ = found.send(self.read_offer(offer_id, mime, fd));
             }
-            CompositorCommand::SetPrimarySelection { clip, fetch } => {
-                let mimes = clip.mime_types();
-                self.selections.primary_serial += 1;
-                self.selections.primary_owner = SelectionOwner::RemoteHost;
-                self.selections.primary_data = Some(HostClipboard { clip, fetch });
-                set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
-                if let Some(xwm) = self.x11.wm.as_mut() {
-                    let _ = xwm.new_selection(SelectionTarget::Primary, Some(mimes));
-                }
+
+            C::DragStart {
+                window_id,
+                x,
+                y,
+                clip,
+                fetch,
+            } => {
+                let source = HostDragSource::new(clip, fetch, self.event_tx.clone());
+                self.start_host_drag(window_id, x, y, source, serial, time_ms);
             }
-            CompositorCommand::LaunchApp { exec } => self.launch_app(&exec),
-            CompositorCommand::ListWindows { reply } => {
-                let _ = reply.send(self.list_windows());
+            C::DragMotion { window_id, x, y } => {
+                self.move_host_drag(window_id, x, y, serial, time_ms);
             }
-            CompositorCommand::AppExited { pgid } => {
-                self.launches.groups.remove(&pgid);
+            C::DragLeave => self.cancel_host_drag(serial, time_ms),
+            C::DragDrop => self.drop_host_drag(serial, time_ms),
+            C::OutgoingDragLeave => self.outgoing_drag_left(serial, time_ms),
+            C::OutgoingDragEnd => self.end_outgoing_drag(serial, time_ms),
+
+            C::SessionReady => self.session_ready(),
+            C::LaunchApp { exec } => self.launch_app(&exec),
+            C::AppExited { pgid } => self.launches.exited(pgid),
+
+            C::NotificationClicked {
+                pid,
+                default_action,
+                local_token,
+                reply,
+            } => {
+                let _ = reply.send(self.begin_notification_click(pid, default_action, local_token));
             }
-            CompositorCommand::Snapshot { sync_id, reply } => {
+            C::NotificationActionDelivered { session_token } => {
+                self.schedule_click_fallback(session_token);
+            }
+
+            C::Snapshot { sync_id, reply } => {
                 // The marker goes out on the shared event stream at the exact point the
                 // snapshot is taken, so the requesting connection can tell which streamed
                 // events are older than the snapshot.
@@ -592,44 +380,8 @@ impl AppState {
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
             }
-            CompositorCommand::Picture { window_id, reply } => {
+            C::Picture { window_id, reply } => {
                 let _ = reply.send(self.ledger.picture_of(window_id).map(Into::into));
-            }
-            CompositorCommand::NotificationClicked {
-                pid,
-                default_action,
-                local_token,
-                reply,
-            } => {
-                let token = self.begin_notification_click(pid, default_action, local_token);
-                let _ = reply.send(token);
-            }
-            CompositorCommand::NotificationActionDelivered { session_token } => {
-                self.schedule_click_fallback(session_token);
-            }
-            CompositorCommand::ReleaseInput => {
-                if let Some(state) = &mut self.presence.notifier {
-                    state.set_is_inhibited(false);
-                }
-                self.release_all_tablets_and_tools(serial, time_ms);
-                if let Some(pointer) = self.seat.get_pointer() {
-                    let held: Vec<u32> = self.pressed_buttons.drain().collect();
-                    for button in held {
-                        pointer.button(
-                            self,
-                            &ButtonEvent {
-                                button,
-                                state: smithay::backend::input::ButtonState::Released,
-                                serial,
-                                time: InputTime::from_millis(time_ms),
-                            },
-                        );
-                    }
-                    pointer.frame(self);
-                }
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    clear_keyboard_focus_and_keys(self, &keyboard, serial, time_ms);
-                }
             }
         }
     }

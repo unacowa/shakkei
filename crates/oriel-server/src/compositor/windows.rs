@@ -18,6 +18,22 @@ use super::scale::sanitize_scale;
 use super::AppState;
 
 impl AppState {
+    /// Ask the app to close the window or popup, as its close button does.
+    pub(super) fn close_window(&mut self, window_id: WindowId) {
+        debug!(window_id, "CloseWindow command received from client");
+        if let Some(tracked) = self.windows.get(&window_id) {
+            if let Some(toplevel) = tracked.window.toplevel() {
+                toplevel.send_close();
+            }
+        } else if let Some(popup) = self.popup_windows.get(&window_id) {
+            popup.surface.send_popup_done();
+        } else if let Some(xwin) = self.x11.windows.get(&window_id) {
+            let _ = xwin.surface.close();
+        } else if let Some(xpop) = self.x11.popups.get(&window_id) {
+            let _ = xpop.surface.close();
+        }
+    }
+
     pub(super) fn alloc_window_id(&mut self) -> WindowId {
         let id = self.next_window_id;
         self.next_window_id += 1;

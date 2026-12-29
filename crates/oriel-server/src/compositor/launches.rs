@@ -18,11 +18,11 @@ pub(super) struct Launches {
     pub(super) groups: HashSet<i32>,
     /// The command to launch once `x11_settled` and `session_ready` (see
     /// [`AppState::maybe_launch_initial_command`]).
-    pub(super) initial_command: Vec<String>,
+    initial_command: Vec<String>,
     /// XWayland is ready, failed, or not used, so X11 apps find their `DISPLAY`.
-    pub(super) x11_settled: bool,
+    x11_settled: bool,
     /// [`CompositorCommand::SessionReady`] arrived.
-    pub(super) session_ready: bool,
+    session_ready: bool,
 }
 
 impl Launches {
@@ -33,6 +33,11 @@ impl Launches {
             x11_settled: true,
             session_ready: false,
         }
+    }
+
+    /// The launch with process group `pgid` exited.
+    pub(super) fn exited(&mut self, pgid: i32) {
+        self.groups.remove(&pgid);
     }
 
     /// Hold the initial command until XWayland is ready.
@@ -50,6 +55,11 @@ impl AppState {
             }
             Err(err) => error!(error = %err, exec, "failed to launch remote application"),
         }
+    }
+
+    pub(super) fn session_ready(&mut self) {
+        self.launches.session_ready = true;
+        self.maybe_launch_initial_command();
     }
 
     /// XWayland is ready, or will not be.
@@ -73,7 +83,7 @@ impl AppState {
     }
 
     /// Launch the initial command once XWayland has settled and the session is ready.
-    pub(super) fn maybe_launch_initial_command(&mut self) {
+    fn maybe_launch_initial_command(&mut self) {
         if self.launches.x11_settled
             && self.launches.session_ready
             && !self.launches.initial_command.is_empty()

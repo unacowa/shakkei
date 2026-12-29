@@ -196,7 +196,7 @@ impl AppState {
     }
 
     /// Tell clients a cursor, and remember it for those that connect later.
-    pub(super) fn send_cursor(&mut self, event: CompositorEvent) {
+    fn send_cursor(&mut self, event: CompositorEvent) {
         let of = match &event {
             CompositorEvent::TabletToolCursorUpdate { tool_id, .. }
             | CompositorEvent::TabletToolCursorBitmap { tool_id, .. } => CursorOf::Tool(*tool_id),

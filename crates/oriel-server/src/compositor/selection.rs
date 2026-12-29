@@ -16,7 +16,8 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::primary_selection::{
-    request_primary_client_selection, PrimarySelectionHandler, PrimarySelectionState,
+    request_primary_client_selection, set_primary_selection, PrimarySelectionHandler,
+    PrimarySelectionState,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use tracing::{debug, warn};
@@ -91,6 +92,41 @@ impl AppState {
         }
     }
 
+    /// Make the client's primary selection the session's.
+    pub(super) fn set_host_primary(&mut self, data: HostClipboard) {
+        let mimes = data.clip.mime_types();
+        self.selections.primary_serial += 1;
+        self.selections.primary_owner = SelectionOwner::RemoteHost;
+        self.selections.primary_data = Some(data);
+        set_primary_selection(&self.display_handle, &self.seat, mimes.clone(), ());
+        if let Some(xwm) = self.x11.wm.as_mut() {
+            let _ = xwm.new_selection(SelectionTarget::Primary, Some(mimes));
+        }
+    }
+
+    /// Tell clients a selection that was read on another thread.
+    pub(super) fn selection_read(&mut self, event: CompositorEvent) {
+        if self.is_current_selection(&event) {
+            let sent = match &event {
+                CompositorEvent::ClipboardOffer { .. } => &mut self.selections.sent_clipboard,
+                _ => &mut self.selections.sent_primary,
+            };
+            *sent = Some(event.clone());
+            let _ = self.event_tx.send(event);
+        }
+    }
+
+    /// Have the owner of the clipboard or drag offered as `offer_id` write its data to `fd`.
+    /// Returns whether the offer is still current.
+    pub(super) fn read_offer(&mut self, offer_id: u64, mime: String, fd: OwnedFd) -> bool {
+        if self.selections.owned_offer == Some(offer_id) {
+            self.request_owned_clipboard(mime, fd);
+            true
+        } else {
+            self.read_outgoing_drag(offer_id, mime, fd)
+        }
+    }
+
     /// Answer a session app's paste of type `mime` from the client's selection `ty`: locally
     /// held data right away, anything else fetched from the client.
     pub(super) fn serve_host_selection(&self, ty: SelectionTarget, mime: &str, fd: OwnedFd) {
@@ -112,7 +148,7 @@ impl AppState {
     }
 
     /// Have the session app owning the clipboard write type `mime` to `fd`.
-    pub(super) fn request_owned_clipboard(&mut self, mime: String, fd: OwnedFd) {
+    fn request_owned_clipboard(&mut self, mime: String, fd: OwnedFd) {
         match self.selections.clipboard_owner {
             SelectionOwner::WaylandClient => {
                 let _ = request_data_device_client_selection(&self.seat, mime, fd);

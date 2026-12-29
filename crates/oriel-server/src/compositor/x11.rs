@@ -183,7 +183,7 @@ impl AppState {
         (x, y)
     }
 
-    pub(super) fn cleanup_xwayland_state(&mut self) {
+    fn cleanup_xwayland_state(&mut self) {
         crate::session::clear_x11_env();
         self.x11.wm = None;
         self.x11.display = None;

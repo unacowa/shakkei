@@ -3,6 +3,7 @@
 use crate::idle_inhibit::IdleInhibitors;
 use calloop::LoopHandle;
 use oriel_proto::config::PresenceMode;
+use smithay::input::Seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
@@ -15,9 +16,9 @@ use super::AppState;
 /// Whether the user is there, and whether apps keep the screen on.
 pub(super) struct Presence {
     /// Absent if apps are not to know when the user is away.
-    pub(super) notifier: Option<IdleNotifierState<AppState>>,
+    notifier: Option<IdleNotifierState<AppState>>,
     /// Whether what the client says about its user counts.
-    pub(super) follows_client: bool,
+    follows_client: bool,
     pub(super) inhibitors: IdleInhibitors,
 }
 
@@ -35,6 +36,27 @@ impl Presence {
             notifier,
             follows_client: mode.follows_client(),
             inhibitors: IdleInhibitors::default(),
+        }
+    }
+
+    pub(super) fn user_did_something(&mut self, seat: &Seat<AppState>) {
+        if let Some(notifier) = &mut self.notifier {
+            notifier.notify_activity(seat);
+        }
+    }
+
+    /// Nobody counts as idle while the user is active on the client's computer; the idle time
+    /// then starts over from the moment they stopped.
+    pub(super) fn client_says_idle(&mut self, idle: bool) {
+        if let Some(notifier) = &mut self.notifier {
+            notifier.set_is_inhibited(!idle && self.follows_client);
+        }
+    }
+
+    /// With no client, only what apps see of the user counts: nothing.
+    pub(super) fn client_left(&mut self) {
+        if let Some(notifier) = &mut self.notifier {
+            notifier.set_is_inhibited(false);
         }
     }
 }

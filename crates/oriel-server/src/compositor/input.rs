@@ -1,7 +1,7 @@
 //! The pointer, and what the client's input is for.
 
 use oriel_proto::WindowId;
-use smithay::backend::input::{Axis, AxisSource, InputTime};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
 use smithay::desktop::PopupManager;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -15,6 +15,7 @@ use smithay::wayland::selection::primary_selection::set_primary_focus;
 
 use super::cursor::CursorOf;
 use super::focus::{KeyboardFocusTarget, PointerFocusTarget};
+use super::keyboard::clear_keyboard_focus_and_keys;
 use super::AppState;
 
 impl AppState {
@@ -65,6 +66,92 @@ impl AppState {
         match focus_and_loc {
             Some((surf, origin, loc)) => (Some((surf, origin)), loc),
             None => (None, (x, y).into()),
+        }
+    }
+
+    /// Move the session's pointer to surface-local `x`/`y` of `window_id`.
+    pub(super) fn move_pointer(
+        &mut self,
+        window_id: WindowId,
+        x: f64,
+        y: f64,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            let (focus, location) = self.pointer_target(window_id, x, y);
+            pointer.motion(
+                self,
+                focus,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time: InputTime::from_millis(time_ms),
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    pub(super) fn pointer_motion(
+        &mut self,
+        window_id: WindowId,
+        x: f64,
+        y: f64,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        self.focused_window_id = window_id;
+        self.last_pointer_motion = Some((window_id, x, y));
+        if self.drags.holds_pointer() {
+            return;
+        }
+        self.drags.back_over_a_window();
+        self.move_pointer(window_id, x, y, serial, time_ms);
+    }
+
+    pub(super) fn pointer_leave(&mut self, window_id: WindowId, serial: Serial, time_ms: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        // Ignore a stale leave if the pointer already entered another window.
+        let owner = pointer
+            .current_focus()
+            .and_then(|f| self.window_for_surface(&*f.wl_surface()?));
+        if owner == Some(window_id) {
+            self.pointer_to_nowhere(serial, time_ms);
+        }
+    }
+
+    pub(super) fn scroll(&mut self, window_id: WindowId, frame: AxisFrame) {
+        self.focused_window_id = window_id;
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.axis(self, frame);
+            pointer.frame(self);
+        }
+    }
+
+    /// Let go of everything the client held: it is gone.
+    pub(super) fn release_input(&mut self, serial: Serial, time_ms: u32) {
+        self.presence.client_left();
+        self.release_all_tablets_and_tools(serial, time_ms);
+        if let Some(pointer) = self.seat.get_pointer() {
+            let held: Vec<u32> = self.pressed_buttons.drain().collect();
+            for button in held {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial,
+                        time: InputTime::from_millis(time_ms),
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            clear_keyboard_focus_and_keys(self, &keyboard, serial, time_ms);
         }
     }
 
@@ -162,9 +249,9 @@ impl AppState {
     ) {
         if let Some(pointer) = self.seat.get_pointer() {
             let state = if pressed {
-                smithay::backend::input::ButtonState::Pressed
+                ButtonState::Pressed
             } else {
-                smithay::backend::input::ButtonState::Released
+                ButtonState::Released
             };
             pointer.button(
                 self,

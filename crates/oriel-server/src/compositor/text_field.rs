@@ -1,6 +1,6 @@
 //! The text field that has the focus, for the input method on the client.
 
-use oriel_proto::text_input::TextField;
+use oriel_proto::text_input::{TextField, TextInputEdit};
 use oriel_proto::WindowId;
 use smithay::reexports::wayland_server::Resource;
 
@@ -15,6 +15,19 @@ pub(super) struct TextFields {
     pub(super) inputs: TextInputs,
     /// The text field the client was last told of, and its window.
     pub(super) sent: Option<(WindowId, TextField)>,
+}
+
+impl AppState {
+    pub(super) fn edit_text_field(&mut self, field_id: u32, edit: TextInputEdit) {
+        self.text_fields.inputs.edit(field_id, edit);
+    }
+
+    /// The client came to a window: it forgot the field, or never knew it, and the focus may
+    /// not have moved here.
+    pub(super) fn tell_text_field_again(&mut self) {
+        self.text_fields.sent = None;
+        self.text_field_changed();
+    }
 }
 
 impl TextInputHandler for AppState {

@@ -12,7 +12,7 @@ use smithay::wayland::compositor::{
     with_states, with_surface_tree_downward, SubsurfaceCachedState, TraversalAction,
 };
 use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::damage::{DamageRect, FrameDamage};
 use crate::downscale::scaled_size;
@@ -29,7 +29,7 @@ use super::AppState;
 /// Frames made smaller for a client whose screen shows them so.
 pub(super) struct Downscale {
     /// See `CompositorCommand::SetServerDownscale`.
-    pub(super) enabled: bool,
+    enabled: bool,
     scaler: BoxDownscaler,
     /// Recent downscaled frames, reused once nothing else holds them.
     pool: Vec<Arc<Vec<u8>>>,
@@ -102,6 +102,14 @@ impl SurfaceSignature {
 pub(super) type CachedFrame = windows::Frame<FramePixels>;
 
 impl AppState {
+    pub(super) fn set_server_downscale(&mut self, enabled: bool) {
+        if self.downscale.enabled != enabled {
+            info!(enabled, "server-side HiDPI frame downscaling changed");
+            self.downscale.enabled = enabled;
+            self.recomposite_all();
+        }
+    }
+
     /// The buffered surfaces of the tree under `root` as `CompositeSignature::surfaces`.
     fn tree_buffer_signature(&self, root: &WlSurface) -> Vec<SurfaceSignature> {
         let mut out = Vec::new();
@@ -174,7 +182,7 @@ impl AppState {
 
     /// Recomposite every Wayland window and popup, e.g. after a setting that changes how
     /// frames are built.
-    pub(super) fn recomposite_all(&mut self) {
+    fn recomposite_all(&mut self) {
         let windows: Vec<(WindowId, WlSurface)> = self
             .windows
             .iter()

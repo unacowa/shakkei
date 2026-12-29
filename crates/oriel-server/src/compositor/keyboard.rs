@@ -2,12 +2,95 @@
 
 use std::collections::HashSet;
 
+use oriel_proto::WindowId;
 use smithay::backend::input::{InputTime, KeyState};
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode};
 use smithay::input::SeatHandler;
 use smithay::utils::{Serial, SERIAL_COUNTER};
 
-pub(super) fn sync_keyboard_enter<D: SeatHandler + 'static>(
+use super::AppState;
+
+impl AppState {
+    pub(super) fn key_event(
+        &mut self,
+        window_id: WindowId,
+        keycode: u32,
+        pressed: bool,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        self.focused_window_id = window_id;
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if let Some(target) = self.keyboard_focus_target_for_window(window_id) {
+            if keyboard.current_focus().as_ref() != Some(&target) {
+                keyboard.set_focus(self, Some(target), serial);
+            }
+        }
+        let state = if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        let xkb_keycode = Keycode::from(keycode.saturating_add(8));
+        // Guard against duplicate presses that would double-increment XKB modifier refcounts.
+        if pressed && keyboard.pressed_keys().contains(&xkb_keycode) {
+            return;
+        }
+        keyboard.input::<(), _>(
+            self,
+            xkb_keycode,
+            state,
+            serial,
+            InputTime::from_millis(time_ms),
+            |_, _, _| FilterResult::Forward,
+        );
+    }
+
+    /// Only repeats into the window the key was pressed in; after a focus change the key is no
+    /// longer held there.
+    pub(super) fn key_repeat(&mut self, window_id: WindowId, keycode: u32, time_ms: u32) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let target = self.keyboard_focus_target_for_window(window_id);
+        if target.is_some() && keyboard.current_focus() == target {
+            repeat_held_key(self, &keyboard, keycode, time_ms);
+        }
+    }
+
+    pub(super) fn keyboard_enter(
+        &mut self,
+        window_id: WindowId,
+        pressed_keys: &[u32],
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        self.focused_window_id = window_id;
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let target = self.keyboard_focus_target_for_window(window_id);
+            sync_keyboard_enter(self, &keyboard, target, pressed_keys, serial, time_ms);
+        }
+    }
+
+    pub(super) fn keyboard_leave(&mut self, window_id: WindowId, serial: Serial, time_ms: u32) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let target = self.keyboard_focus_target_for_window(window_id);
+        let focus_matches = match (keyboard.current_focus(), target.as_ref()) {
+            (Some(curr), Some(t)) => curr == *t,
+            (_, None) => self.focused_window_id == window_id,
+            (None, Some(_)) => true,
+        };
+        if focus_matches {
+            clear_keyboard_focus_and_keys(self, &keyboard, serial, time_ms);
+        }
+    }
+}
+
+fn sync_keyboard_enter<D: SeatHandler + 'static>(
     state: &mut D,
     keyboard: &KeyboardHandle<D>,
     target: Option<D::KeyboardFocus>,
@@ -70,7 +153,7 @@ const NON_REPEATING_KEYS: [u32; 11] = [29, 42, 54, 56, 58, 69, 70, 97, 100, 125,
 /// synthesize presses the same way, so a key that is still held keeps looking held (no
 /// spurious release) to programs that poll key state. Does nothing unless the key is held,
 /// e.g. when its release already arrived. Returns whether the repeat was delivered.
-pub(super) fn repeat_held_key<D: SeatHandler + 'static>(
+fn repeat_held_key<D: SeatHandler + 'static>(
     state: &mut D,
     keyboard: &KeyboardHandle<D>,
     evdev_keycode: u32,

@@ -129,6 +129,19 @@ impl AppState {
         self.screen.display_scale
     }
 
+    pub(super) fn set_display_scale(&mut self, scale_factor: f64) {
+        let scale = sanitize_scale(scale_factor);
+        if (self.screen.display_scale - scale).abs() > 0.005 {
+            debug!(
+                old = self.screen.display_scale,
+                new = scale,
+                "updating session display scale"
+            );
+            self.screen.display_scale = scale;
+            self.update_output_and_xwayland_scale();
+        }
+    }
+
     pub(super) fn update_output_and_xwayland_scale(&mut self) {
         let max_scale = self
             .windows

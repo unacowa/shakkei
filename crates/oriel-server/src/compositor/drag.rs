@@ -24,7 +24,6 @@ use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::commands::CompositorCommand;
 use super::events::{CompositorEvent, SelectionFetcher};
 use super::input::BTN_LEFT;
 use super::selection::{
@@ -46,6 +45,21 @@ pub(super) struct Drags {
     /// An X11 app's drag whose file list is being read: set once read (see
     /// `settle_x11_drag`).
     pub(super) x11_settling: Option<Arc<AtomicBool>>,
+}
+
+impl Drags {
+    /// An X11 app's drag is being read (see `settle_x11_drag`): the client's pointer moves
+    /// are replayed by `resume_x11_drag`.
+    pub(super) fn holds_pointer(&self) -> bool {
+        self.x11_settling.is_some()
+    }
+
+    /// The client's pointer is over a remote window.
+    pub(super) fn back_over_a_window(&mut self) {
+        if let Some(drag) = &mut self.outgoing {
+            drag.outside = false;
+        }
+    }
 }
 
 impl AppState {
@@ -94,6 +108,43 @@ impl AppState {
         );
         pointer.frame(self);
         let _ = self.display_handle.flush_clients();
+    }
+
+    pub(super) fn move_host_drag(
+        &mut self,
+        window_id: WindowId,
+        x: f64,
+        y: f64,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        if self.host_drag_active() {
+            self.move_pointer(window_id, x, y, serial, time_ms);
+        }
+    }
+
+    pub(super) fn drop_host_drag(&mut self, serial: Serial, time_ms: u32) {
+        if self.host_drag_active() {
+            // The drag grab drops once no button is held.
+            self.emit_raw_pointer_button(serial, time_ms, BTN_LEFT, false);
+        }
+    }
+
+    /// Have the app whose drag is offered as `offer_id` write its data to `fd`. Returns
+    /// whether that drag still goes on.
+    pub(super) fn read_outgoing_drag(&mut self, offer_id: u64, mime: String, fd: OwnedFd) -> bool {
+        let drag = self.drags.outgoing.as_ref();
+        let Some(drag) = drag.filter(|d| d.offer_id == offer_id) else {
+            return false;
+        };
+        match &drag.data {
+            DragData::Source(source) => source.send(&mime, fd),
+            DragData::X11(requests) => {
+                let _ = requests.send((mime, fd));
+            }
+        }
+        let _ = self.display_handle.flush_clients();
+        true
     }
 
     /// Hold an X11 app's drag still while its file list is read (the first read of its data),
@@ -153,7 +204,7 @@ impl AppState {
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.start_time.elapsed().as_millis() as u32;
         self.pointer_to_nowhere(serial, time_ms);
-        self.handle_command(CompositorCommand::PointerMotion { window_id, x, y });
+        self.pointer_motion(window_id, x, y, serial, time_ms);
         let _ = self.display_handle.flush_clients();
     }
 
@@ -262,7 +313,7 @@ impl AppState {
 
     /// Whether the client's drag over the session's apps is in progress (not yet dropped
     /// or cancelled).
-    pub(super) fn host_drag_active(&self) -> bool {
+    fn host_drag_active(&self) -> bool {
         self.drags
             .host
             .as_ref()
