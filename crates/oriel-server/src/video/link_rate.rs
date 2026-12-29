@@ -32,8 +32,9 @@
     clippy::unwrap_used
 )]
 
-use oriel_proto::WindowId;
-use std::{collections::VecDeque, time::Duration};
+use oriel_proto::{flight, WindowId};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Frames are sent at most this often.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -65,6 +66,18 @@ pub(crate) struct LinkRate {
     /// When the last byte so far arrived.
     link_free_ns: u64,
     slow: bool,
+    /// For the flight record: when the server's clock began and how long the path takes one
+    /// way, and when the frames that are not decoded yet arrived.
+    epoch: Option<Instant>,
+    one_way: Duration,
+    undecoded: VecDeque<(WindowId, u64, Instant)>,
+}
+
+/// A row of the flight record for one stage of one frame on its way to the client. Several
+/// frames are underway at once, and a row holds only what does not overlap; rows of the same
+/// name are shown as one.
+fn lane(name: &'static str, frame: u64) -> flight::Lane {
+    flight::Lane { name, id: frame }
 }
 
 impl LinkRate {
@@ -113,6 +126,7 @@ impl LinkRate {
         };
         // The client was not reading when the frame came: the times are its own, not the link's.
         if late {
+            self.record_arrival(&sent, first_ns, last_ns, late);
             return;
         }
         let spread_ns = last_ns.checked_sub(first_ns);
@@ -139,6 +153,7 @@ impl LinkRate {
         {
             self.transits.pop_front();
         }
+        self.record_arrival(&sent, first_ns, last_ns, late);
         let fastest = self.transits.iter().map(|t| t.1).min().unwrap_or(transit);
         let due_ns = sent.at_ns.saturating_add_signed(fastest);
         let queued = due_ns.saturating_add(CLEARLY_QUEUED_NS) <= self.link_free_ns;
@@ -160,6 +175,81 @@ impl LinkRate {
         }
     }
 
+    /// What the sender knows of the path, for the flight record.
+    pub(crate) fn path(&mut self, epoch: Instant, one_way: Duration) {
+        (self.epoch, self.one_way) = (Some(epoch), one_way);
+    }
+
+    /// The flight record gets the frame's way to the client. The fastest of the recent frames
+    /// took the path's own delay, which is half of the shortest round trip if both ways take
+    /// as long: that tells the client's clock from the server's, as in NTP. If they do not, the
+    /// times are off by up to that half, which the record names.
+    fn record_arrival(&mut self, sent: &Sent, first_ns: u64, last_ns: u64, late: bool) {
+        if !flight::recording() {
+            return;
+        }
+        let (Some(epoch), Some(fastest)) = (self.epoch, self.transits.iter().map(|t| t.1).min())
+        else {
+            return;
+        };
+        let on_server = |client_ns: u64| {
+            let ns = client_ns.saturating_add_signed(fastest.saturating_neg());
+            epoch.checked_add(Duration::from_nanos(ns).saturating_add(self.one_way))
+        };
+        let (Some(written), Some(first), Some(last)) = (
+            epoch.checked_add(Duration::from_nanos(sent.at_ns)),
+            on_server(first_ns),
+            on_server(last_ns),
+        ) else {
+            return;
+        };
+        let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let frame = super::frame_id(sent.window_id, sent.pts_ns);
+        flight::stage(
+            lane("network", frame),
+            c"network",
+            frame,
+            written,
+            last,
+            &[
+                ("window", sent.window_id),
+                ("pts_ns", sent.pts_ns),
+                ("bytes", sent.bytes as u64),
+                (
+                    "first_byte_us",
+                    micros(first.saturating_duration_since(written)),
+                ),
+                ("late", u64::from(late)),
+                ("clock_error_us", micros(self.one_way)),
+            ],
+        );
+        if self.undecoded.len() >= 64 {
+            self.undecoded.pop_front();
+        }
+        self.undecoded
+            .push_back((sent.window_id, sent.pts_ns, last));
+    }
+
+    /// The client's word that it decoded the frames of a window up to `pts_ns` came at `at`.
+    pub(crate) fn decoded(&mut self, window_id: WindowId, pts_ns: u64, at: Instant) {
+        let at = at.checked_sub(self.one_way).unwrap_or(at);
+        self.undecoded.retain(|&(window, pts, arrived)| {
+            if window != window_id || pts > pts_ns {
+                return true;
+            }
+            let frame = super::frame_id(window, pts);
+            flight::stage(
+                lane("client", frame),
+                c"decode",
+                frame,
+                arrived,
+                at,
+                &[("window", window), ("pts_ns", pts)],
+            );
+            false
+        });
+    }
+
     /// Whether the client has not reported this frame yet.
     pub(crate) fn on_its_way(&self, window_id: WindowId, pts_ns: u64) -> bool {
         self.outstanding
@@ -170,6 +260,7 @@ impl LinkRate {
     /// Stop waiting for the frames of a window that was closed.
     pub(crate) fn forget(&mut self, window_id: WindowId) {
         self.outstanding.retain(|s| s.window_id != window_id);
+        self.undecoded.retain(|u| u.0 != window_id);
     }
 
     /// Stop waiting for any frame: the reports are overdue, and whichever window they belong to
