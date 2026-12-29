@@ -1,11 +1,135 @@
 //! The two passes of a tile sent low frequencies first.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
+use crate::smart_tile::color::{ycbcr420_cfl_to_bgra_tile, ycbcr420_to_bgra_tile};
 use crate::smart_tile::dct::{apply_inv_superblock_wht_dcs, idct_8x8, C4, ZIGZAG};
+use crate::smart_tile::decode::dct::{DctDecodeScratch, Grid};
 use crate::smart_tile::decode::plane::read_coeff;
+use crate::smart_tile::decode::tile::{TileAt, TileReader};
 use crate::smart_tile::format::SPECTRAL_SPLIT;
 use crate::smart_tile::loop_filter::deblock_and_sao_plane;
+
+/// Cached Pass-1 quantized spectral base coefficients (`zi = 0..SPECTRAL_SPLIT`) for an Intra
+/// tile awaiting Spectral Pass 2 (`MODE_FLAG_SPECTRAL_HF`).
+pub(crate) struct DecoderSpectralTile {
+    quality: u8,
+    is_scc: bool,
+    /// How much of the luma to add to Cb and Cr, for `is_scc`.
+    chroma_from_luma: (i8, i8),
+    /// Quantized Pass-1 coefficients (`(num_luma + 2 * num_chroma) * SPECTRAL_SPLIT` `i16`s).
+    q_base: Vec<i16>,
+}
+
+impl TileReader<'_> {
+    /// Decode a tile's low frequencies, and return them for `spectral_hf_tile`.
+    pub(super) fn spectral_base_tile(
+        &mut self,
+        at: TileAt,
+        is_scc: bool,
+        bgra: &mut [u8],
+        sc: &mut DctDecodeScratch,
+    ) -> Result<DecoderSpectralTile> {
+        let (quality, chroma_from_luma) = if is_scc {
+            let weights = self.chroma_from_luma("MODE_DCT_SCC_INTRA spectral")?;
+            (self.packet.quality, weights)
+        } else {
+            (self.tile_quality()?, (0, 0))
+        };
+        let (luma_q, chroma_q) = self.quant.tables(quality);
+        let Grid { luma, chroma } = Grid::new(at, 1);
+        let blocks = luma.x * luma.y + 2 * chroma.x * chroma.y;
+        let mut q_base = Vec::with_capacity(blocks * SPECTRAL_SPLIT);
+        for (out, plane, quant) in [
+            (&mut sc.recon_y[..], luma, luma_q),
+            (&mut sc.recon_cb[..], chroma, chroma_q),
+            (&mut sc.recon_cr[..], chroma, chroma_q),
+        ] {
+            decode_plane_spectral_base(
+                self.packet.raw,
+                &mut self.pos,
+                out,
+                plane.dim,
+                plane.x,
+                plane.y,
+                quant,
+                !is_scc,
+                &mut q_base,
+            )?;
+        }
+        let state = DecoderSpectralTile {
+            quality,
+            is_scc,
+            chroma_from_luma,
+            q_base,
+        };
+        state.show(at, sc, bgra, self.packet.size.0);
+        Ok(state)
+    }
+
+    /// Decode the rest of a tile whose low frequencies came earlier, as `state`.
+    pub(super) fn spectral_hf_tile(
+        &mut self,
+        at: TileAt,
+        is_scc: bool,
+        state: Option<DecoderSpectralTile>,
+        bgra: &mut [u8],
+        sc: &mut DctDecodeScratch,
+    ) -> Result<()> {
+        let (tx, ty) = (at.tx, at.ty);
+        let scc = if is_scc { "SCC " } else { "" };
+        let state = state.with_context(|| {
+            format!("spectral HF {scc}tile ({tx}, {ty}) has no cached base state")
+        })?;
+        if state.is_scc != is_scc {
+            let other = if is_scc { "non-SCC" } else { "SCC" };
+            bail!("spectral HF {scc}tile ({tx}, {ty}) mismatched {other} base state");
+        }
+        let (luma_q, chroma_q) = self.quant.tables(state.quality);
+        let Grid { luma, chroma } = Grid::new(at, 1);
+        let luma_len = luma.x * luma.y * SPECTRAL_SPLIT;
+        let chroma_len = chroma.x * chroma.y * SPECTRAL_SPLIT;
+        if state.q_base.len() != luma_len + 2 * chroma_len {
+            bail!("spectral HF {scc}tile ({tx}, {ty}) cache length mismatch");
+        }
+        let (base_y, base_c) = state.q_base.split_at(luma_len);
+        let (base_cb, base_cr) = base_c.split_at(chroma_len);
+        for (base, out, plane, quant) in [
+            (base_y, &mut sc.recon_y[..], luma, luma_q),
+            (base_cb, &mut sc.recon_cb[..], chroma, chroma_q),
+            (base_cr, &mut sc.recon_cr[..], chroma, chroma_q),
+        ] {
+            decode_plane_spectral_hf(
+                self.packet.raw,
+                &mut self.pos,
+                base,
+                out,
+                plane.dim,
+                plane.x,
+                plane.y,
+                quant,
+                !is_scc,
+            )?;
+        }
+        state.show(at, sc, bgra, self.packet.size.0);
+        Ok(())
+    }
+}
+
+impl DecoderSpectralTile {
+    fn show(&self, at: TileAt, sc: &DctDecodeScratch, bgra: &mut [u8], width: u32) {
+        let TileAt {
+            x0, top, tw, th, ..
+        } = at;
+        let (y, cb, cr) = (&sc.recon_y, &sc.recon_cb, &sc.recon_cr);
+        if self.is_scc {
+            let (acb, acr) = self.chroma_from_luma;
+            ycbcr420_cfl_to_bgra_tile(y, cb, cr, None, acb, acr, bgra, width, x0, top, tw, th);
+        } else {
+            ycbcr420_to_bgra_tile(y, cb, cr, None, bgra, width, x0, top, tw, th);
+        }
+    }
+}
 
 /// Decode Spectral Pass 1 (`zi = 0..SPECTRAL_SPLIT`) for an Intra plane, storing the quantized
 /// Pass-1 coefficients (with inverse-WHT'd DC) into `out_q_base` (`count * SPECTRAL_SPLIT` `i16`s)

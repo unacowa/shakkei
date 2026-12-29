@@ -6,9 +6,10 @@ use crate::pool;
 use crate::smart_tile::color::{
     bgra_tile_to_alpha, bgra_tile_to_ycbcr420, ycbcr420_to_bgra_tile_masked,
 };
-use crate::smart_tile::decode::band::decode_gpu_batch_band;
+use crate::smart_tile::decode::band::decode_band;
+use crate::smart_tile::decode::dct::DctDecodeScratch;
 use crate::smart_tile::decode::plane::{decode_plane_masked, read_coeff};
-use crate::smart_tile::decode::DctDecodeScratch;
+use crate::smart_tile::decode::tile::PacketTiles;
 use crate::smart_tile::format::{
     MODE_DCT_INTER, MODE_DCT_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA, MODE_FLAG_MV,
     PLANE_MODE_CBP, PLANE_MODE_DENSE, PLANE_MODE_ZERO, TILE_SIZE,
@@ -54,7 +55,7 @@ fn skip_dct_block(raw: &[u8], pos: &mut usize) -> Result<()> {
 }
 
 /// The position after a DCT tile of `mode` whose contents start at `pos`, if
-/// `decode_gpu_batch_band` can decode it by itself. `None` too for a malformed one, to be
+/// `decode_band` can decode it by itself. `None` too for a malformed one, to be
 /// reported by whoever decodes it.
 pub(super) fn end_of_batch_tile(
     raw: &[u8],
@@ -181,19 +182,8 @@ pub(super) struct PendingTiles {
 pub(super) enum LaterTile {
     /// For `decode_masked_tile`, from its mask on.
     Masked { has_alpha: bool },
-    /// For `decode_gpu_batch_band`, from its header on.
+    /// For `decode_band`, from its header on.
     Batch { end: usize },
-}
-
-/// What decoding a packet's tiles needs, whichever thread does it.
-#[derive(Clone, Copy)]
-pub(super) struct PacketTiles<'a> {
-    pub(super) raw: &'a [u8],
-    pub(super) size: (u32, u32),
-    pub(super) quality: u8,
-    pub(super) quant: (&'a [i32; 64], &'a [i32; 64]),
-    pub(super) has_tile_aq: bool,
-    pub(super) frame_mv: Option<(i16, i16)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,7 +263,7 @@ impl PendingTiles {
             return Ok(());
         }
         let (width, _) = packet.size;
-        let cols = width.div_ceil(TILE_SIZE) as usize;
+        let cols = packet.cols();
         let stride = width as usize * 4;
         let band_bytes = TILE_SIZE as usize * stride;
         let this = &*self;
@@ -319,7 +309,7 @@ fn decode_later_tile(
     kind: LaterTile,
 ) -> Result<()> {
     let (width, height) = packet.size;
-    let cols = width.div_ceil(TILE_SIZE) as usize;
+    let cols = packet.cols();
     let (tx, ty) = ((tidx % cols) as u32, (tidx / cols) as u32);
     let (x0, y0) = (tx * TILE_SIZE, ty * TILE_SIZE);
     let (raw, quant) = (packet.raw, packet.quant);
@@ -330,26 +320,13 @@ fn decode_later_tile(
             let at = (x0, 0, tw, th);
             decode_masked_tile(raw, &mut pos, quant, has_alpha, band, width, at, sc)
         }
-        LaterTile::Batch { end } => decode_gpu_batch_band(
-            &raw[pos..end],
-            1,
-            ty,
-            ty + 1,
-            y0,
-            width,
-            height,
-            cols,
-            packet.quality,
-            packet.has_tile_aq,
-            true,
-            packet.frame_mv,
-            prev,
-            band,
-            quant.0,
-            quant.1,
-            sc,
-        )
-        .map(|_| ()),
+        LaterTile::Batch { end } => {
+            let packet = PacketTiles {
+                raw: &raw[pos..end],
+                ..packet
+            };
+            decode_band(packet, 1, ty..ty + 1, prev, band, sc).map(|_| ())
+        }
     })
 }
 

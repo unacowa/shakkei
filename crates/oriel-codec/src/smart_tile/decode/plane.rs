@@ -332,30 +332,6 @@ fn decode_plane_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode_plane(
-    data: &[u8],
-    pos: &mut usize,
-    ref_plane: Option<&[i32]>,
-    recon_plane: &mut [i32],
-    plane_dim: usize,
-    blocks_x: usize,
-    blocks_y: usize,
-    quant: &[i32; 64],
-) -> Result<()> {
-    decode_plane_ext(
-        data,
-        pos,
-        ref_plane,
-        recon_plane,
-        plane_dim,
-        blocks_x,
-        blocks_y,
-        quant,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_plane_ext(
     data: &[u8],
     pos: &mut usize,
