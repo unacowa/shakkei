@@ -95,6 +95,32 @@ impl TileTrack {
                 | TileFidelity::QuarterDct { .. }
         )
     }
+
+    /// The tile changed. `strong` is false if hardly anyone would see it, as with the glow next to
+    /// a video: that does not make a still tile a moving one. It does keep a moving one moving, so
+    /// that a dark scene does not turn a video into large exact tiles.
+    pub(super) fn note_change(&mut self, now: Instant, is_keyframe: bool, strong: bool) {
+        let weak = !strong && !self.is_dct() && self.motion_streak < MOTION_STREAK_THRESHOLD;
+        let last = self.last_change.replace(now);
+        let goes_on = last.is_some_and(|t| now.duration_since(t) <= MOTION_WINDOW);
+        self.motion_streak = if is_keyframe {
+            0
+        } else if goes_on && !weak {
+            self.motion_streak.saturating_add(1)
+        } else {
+            1
+        };
+    }
+
+    /// The tile did not change.
+    pub(super) fn note_rest(&mut self, now: Instant) {
+        if self
+            .last_change
+            .is_some_and(|t| now.duration_since(t) > MOTION_WINDOW)
+        {
+            self.motion_streak = 0;
+        }
+    }
 }
 
 /// Per tile (row-major, `cols` x `rows`), whether any of the `rects` `(x, y, w, h)` touches it.
