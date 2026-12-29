@@ -5,6 +5,13 @@
 //! make single frames unreliable; the frames of a short while together are not. Salsify (NSDI
 //! 2018) and Pudica (NSDI 2024) use the receiving rate in the same way.
 //!
+//! A frame counts when it was sent as fast as QUIC took it, also if the congestion window held
+//! part of it back: BBR and Linux count such samples too, and leave out only what the sender
+//! or the receiver itself slowed down. Here that is a frame paced for the sake of audio, and one
+//! the client came to late because its decoder was behind (`late`). Leaving those out keeps the
+//! last estimate; it needs no probing to come back up, since every frame is a burst that shows
+//! the link's rate and not the video's, as in SQP (2022).
+//!
 //! Small frames sent close together queue behind each other and arrive as one, and mobile base
 //! stations hand out data in bursts, which hides how long a small frame took. So a frame that had
 //! to queue is counted from the end of the one before it.
@@ -37,7 +44,7 @@ struct Sent {
     bytes: usize,
     /// On the server's clock.
     at_ns: u64,
-    /// It left in one burst, so its spread is the network's.
+    /// It was sent as fast as QUIC took it, so its spread is the network's.
     burst: bool,
 }
 
@@ -86,6 +93,7 @@ impl LinkRate {
         pts_ns: u64,
         first_ns: u64,
         last_ns: u64,
+        late: bool,
     ) {
         const KEEP_NS: u64 = 3_000_000_000;
         const TRANSITS_NS: u64 = 2_000_000_000;
@@ -103,6 +111,10 @@ impl LinkRate {
         let Some(sent) = self.outstanding.remove(at) else {
             return;
         };
+        // The client was not reading when the frame came: the times are its own, not the link's.
+        if late {
+            return;
+        }
         let spread_ns = last_ns.checked_sub(first_ns);
         let (Some(..=TOO_LONG_NS), Some(transit)) =
             (spread_ns, first_ns.checked_signed_diff(sent.at_ns))
@@ -241,7 +253,7 @@ mod tests {
             let start = i * 20 * MS;
             link.sent(1, i, 100_000, start, true);
             let late = |n: u64| (n * 7 % 4) * 2 * MS;
-            link.arrived(1, i, start + late(i), start + 8 * MS + late(i + 1));
+            link.arrived(1, i, start + late(i), start + 8 * MS + late(i + 1), false);
         }
     }
 
@@ -263,7 +275,7 @@ mod tests {
         steady(&mut link, 0, 25);
         for i in 25..36u64 {
             link.sent(1, i, 50_000, i * 50 * MS, true);
-            link.arrived(1, i, i * 50 * MS, i * 50 * MS + 40 * MS);
+            link.arrived(1, i, i * 50 * MS, i * 50 * MS + 40 * MS, false);
         }
         let rate = link.bytes_per_second().unwrap();
         assert!((1.2e6..1.3e6).contains(&rate), "{rate}");
@@ -290,7 +302,7 @@ mod tests {
         link.forget_all();
         assert!(link.has_room(rtt, false));
         // Reports of unknown frames change nothing.
-        link.arrived(3, 1, 0, 1);
+        link.arrived(3, 1, 0, 1, false);
         assert!(link.has_room(rtt, false));
     }
 
@@ -300,8 +312,23 @@ mod tests {
         steady(&mut link, 0, 25);
         let before = link.bytes_per_second();
         link.sent(1, 500, 100_000, 510 * MS, false);
-        link.arrived(1, 500, 510 * MS, 900 * MS);
+        link.arrived(1, 500, 510 * MS, 900 * MS, false);
         assert_eq!(link.bytes_per_second(), before);
+    }
+
+    #[test]
+    fn frames_the_client_came_to_late_do_not_count() {
+        let mut link = LinkRate::default();
+        steady(&mut link, 0, 25);
+        let before = link.bytes_per_second();
+        // Its decoder was 30 ms behind: the frames seem to follow each other that slowly.
+        for i in 25..50u64 {
+            link.sent(1, i, 100_000, i * 20 * MS, true);
+            link.arrived(1, i, i * 30 * MS, i * 30 * MS, true);
+            assert!(!link.on_its_way(1, i));
+        }
+        assert_eq!(link.bytes_per_second(), before);
+        assert!(link.has_room(Duration::ZERO, false));
     }
 
     #[test]
@@ -312,7 +339,7 @@ mod tests {
         for i in 0..100u64 {
             link.sent(1, i, 50_000, i * 3 * MS, true);
             let end = ((i + 1) * 4).next_multiple_of(5) * MS + 20 * MS;
-            link.arrived(1, i, end, end);
+            link.arrived(1, i, end, end, false);
         }
         let rate = link.bytes_per_second().unwrap();
         assert!((11e6..14e6).contains(&rate), "{rate}");
@@ -325,7 +352,7 @@ mod tests {
         let run = |link: &mut LinkRate, from: u64, bytes: usize| {
             for i in from..from + 40 {
                 link.sent(1, i, bytes, i * 20 * MS, true);
-                link.arrived(1, i, i * 20 * MS, i * 20 * MS + 8 * MS);
+                link.arrived(1, i, i * 20 * MS, i * 20 * MS + 8 * MS, false);
             }
         };
         run(&mut link, 0, 150_000);
@@ -344,7 +371,7 @@ mod tests {
         steady(&mut link, 0, 25);
         let (rate, budget) = (link.bytes_per_second(), link.frame_budget());
         link.sent(1, 25, 60_000, 600 * MS, true);
-        link.arrived(1, 25, 600 * MS, 640 * MS);
+        link.arrived(1, 25, 600 * MS, 640 * MS, false);
         assert!(link.frame_budget().unwrap() < budget.unwrap() / 4.0);
         assert!(link.bytes_per_second().unwrap() > rate.unwrap() / 2.0);
     }
@@ -365,11 +392,11 @@ mod tests {
             let mut link = LinkRate::default();
             steady(&mut link, 0, 25);
             link.sent(1, 500, 100_000, 510 * MS, true);
-            link.arrived(1, 500, first_ns, last_ns);
+            link.arrived(1, 500, first_ns, last_ns, false);
             // The link got slower meanwhile.
             for i in 26..46u64 {
                 link.sent(1, i, 50_000, i * 50 * MS, true);
-                link.arrived(1, i, i * 50 * MS, i * 50 * MS + 40 * MS);
+                link.arrived(1, i, i * 50 * MS, i * 50 * MS + 40 * MS, false);
             }
             let rate = link.bytes_per_second().unwrap_or(0.0);
             assert!(
@@ -387,7 +414,7 @@ mod tests {
         link.sent(1, 25, 60_000, 600 * MS, true);
         link.sent(1, 26, 200_000, 601 * MS, true);
         assert!(link.has_room(rtt, false));
-        link.arrived(1, 25, 600 * MS, 640 * MS);
+        link.arrived(1, 25, 600 * MS, 640 * MS, false);
         assert!(!link.has_room(rtt, false));
     }
 }

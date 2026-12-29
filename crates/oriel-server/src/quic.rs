@@ -31,7 +31,9 @@ use crate::damage::FrameDamage;
 use crate::media::WindowVideoEncoder;
 use crate::resync::{Resync, Step};
 use crate::video::link_rate::LinkRate;
-use crate::video::{spawn_window_video_pipeline, RawVideoFrame, WindowVideoPipeline};
+use crate::video::{
+    spawn_window_video_pipeline, RawVideoFrame, VideoSettings, WindowVideoPipeline,
+};
 
 /// A single-use session token waiting to be used.
 #[derive(Debug, Clone)]
@@ -1852,8 +1854,9 @@ async fn run_display_session(
                         pts_ns,
                         first_ns,
                         last_ns,
+                        late,
                     }) => {
-                        fwd.frame_arrived(window_id, pts_ns, first_ns, last_ns);
+                        fwd.frame_arrived(window_id, pts_ns, first_ns, last_ns, late);
                     }
                     Some(ControlMessage::SetTracingAllowed { allowed }) => {
                         oriel_proto::live_trace::set_allowed(allowed);
@@ -2344,12 +2347,19 @@ impl EventForwarder {
         }
     }
 
-    fn frame_arrived(&self, window_id: WindowId, pts_ns: u64, first_ns: u64, last_ns: u64) {
-        debug!(window_id, pts_ns, first_ns, last_ns, "frame arrived");
+    fn frame_arrived(
+        &self,
+        window_id: WindowId,
+        pts_ns: u64,
+        first_ns: u64,
+        last_ns: u64,
+        late: bool,
+    ) {
+        debug!(window_id, pts_ns, first_ns, last_ns, late, "frame arrived");
         self.link_rate
             .lock()
             .unwrap()
-            .arrived(window_id, pts_ns, first_ns, last_ns);
+            .arrived(window_id, pts_ns, first_ns, last_ns, late);
         for pipeline in self.video_pipelines.values() {
             pipeline.link_changed();
         }
@@ -2886,6 +2896,7 @@ impl EventForwarder {
                 let pipeline = self.video_pipelines.entry(window_id).or_insert_with(|| {
                     spawn_window_video_pipeline(
                         window_id,
+                        VideoSettings::from(&config::get().performance),
                         conn.clone(),
                         selected_codec,
                         session_start,

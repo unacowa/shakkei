@@ -843,6 +843,9 @@ pub enum ControlMessage {
         pts_ns: u64,
         first_ns: u64,
         last_ns: u64,
+        /// The client was not reading when the frame came, so the times are later than the
+        /// network's: it had to wait for its decoder with the frame before.
+        late: bool,
     },
     /// Client -> Server: updates the session's active display scale factor (>= 1.0)
     /// used for virtual `wl_output` fallback and global XWayland HiDPI scaling.
