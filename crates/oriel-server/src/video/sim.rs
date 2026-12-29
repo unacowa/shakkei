@@ -85,6 +85,8 @@ struct Client {
     reads_ahead: usize,
     reader_free: f64,
     reader_waited: bool,
+    /// Frames it came to late without saying so.
+    unnoticed: u32,
     /// When the decoder took each of the last frames from the receiver.
     taken: VecDeque<f64>,
     decoded: f64,
@@ -100,8 +102,8 @@ struct Answer {
 }
 
 impl Client {
-    fn receive(&mut self, (first, last): (f64, f64)) -> Answer {
-        let first = first.max(self.reader_free);
+    fn receive(&mut self, (arrived, last): (f64, f64)) -> Answer {
+        let first = arrived.max(self.reader_free);
         let last = last.max(first);
         // The receiver hands the frame over once the decoder took the one `reads_ahead` before.
         let room = if self.taken.len() >= self.reads_ahead {
@@ -110,6 +112,9 @@ impl Client {
             0.0
         };
         let late = std::mem::replace(&mut self.reader_waited, room > last);
+        if arrived < self.reader_free - 1e-9 && !late {
+            self.unnoticed += 1;
+        }
         self.reader_free = last.max(room);
         let start = self.reader_free.max(self.decoded);
         self.taken.push_back(start);
@@ -162,6 +167,10 @@ struct Sim {
     scroll: Option<(f64, f64)>,
     /// Pieces of exact pixels that follow when the window rests.
     refinements: u32,
+    /// The frames are not lossy: their size does not follow the quality.
+    lossless: bool,
+    /// For each pause, the seconds from the last frame until the exact pixels were decoded.
+    refined_after: Vec<f64>,
 }
 
 fn ns(t: f64) -> u64 {
@@ -212,6 +221,7 @@ impl Sim {
                 reads_ahead: 16,
                 reader_free: 0.0,
                 reader_waited: false,
+                unnoticed: 0,
                 taken: VecDeque::new(),
                 decoded: 0.0,
             },
@@ -219,6 +229,8 @@ impl Sim {
             previews: false,
             scroll: None,
             refinements: 0,
+            lossless: false,
+            refined_after: Vec::new(),
         }
     }
 
@@ -317,15 +329,21 @@ impl Sim {
                 }
                 continue;
             }
-            wait_from = None;
+            let waited = wait_from.take().is_some();
+            if kind == Kind::Frame {
+                let idle = Duration::from_secs_f64(t - last_sent_at);
+                pacer.rested(&moment(t), idle, MAX_QUALITY);
+            }
             let quality = pacer.quality();
             let steps = f64::from(MAX_QUALITY) - f64::from(quality);
-            let bytes = self.frame_bytes / 2f64.powf(steps / 16.0);
+            let bytes = if self.lossless {
+                self.frame_bytes
+            } else {
+                self.frame_bytes / 2f64.powf(steps / 16.0)
+            };
             let (bytes, encode) = match kind {
                 Kind::Frame => {
                     last_frame = newest;
-                    let idle = Duration::from_secs_f64(t - last_sent_at);
-                    pacer.rested(&moment(t), idle, MAX_QUALITY);
                     last_sent_at = t;
                     detail = self.previews;
                     refinements_left = self.refinements;
@@ -348,6 +366,10 @@ impl Sim {
             let cwnd = self.net.cwnd(t);
             let budget = pacer.sending(&moment(t), congested, pts_ns, bytes);
             let answer = self.client.receive(self.net.carry(t, bytes));
+            if kind == Kind::Refresh && refinements_left == 0 {
+                pacer.refined(instant(t), MAX_QUALITY, waited);
+                self.refined_after.push(answer.decoded - last_sent_at);
+            }
             let back = self.net.round_trip / 2.0;
             events.push((
                 answer.last + back,
@@ -378,7 +400,7 @@ impl Sim {
                 SentFrame {
                     pts_ns,
                     bytes,
-                    used_lossy: kind != Kind::Refresh,
+                    used_lossy: kind != Kind::Refresh && !self.lossless,
                     is_refresh: kind == Kind::Refresh,
                     ack_timed_out,
                     send_elapsed: Duration::from_secs_f64(blocked),
@@ -559,4 +581,43 @@ fn a_long_round_trip_keeps_the_frame_rate() {
     let late = since(&sent, 2.0);
     assert!(per_second(&late, 4.0) > 55.0);
     assert!(longest_queue_ms(&late) < 50.0);
+}
+
+#[test]
+fn exact_pixels_of_a_resting_window_come_quickly() {
+    // As fast as the client decodes them (40 pieces of 4 ms after 35 ms), near and far.
+    for (round_trip_ms, at_most) in [(0.5, 0.21), (100.0, 0.26)] {
+        let mut sim = Sim::new(vec![(0.0, 1000.0 * MBIT)], round_trip_ms);
+        sim.scroll = Some((1.8, 1.7));
+        sim.refinements = 40;
+        sim.client.decode = vec![(0.0, 0.004)];
+        sim.run(8.0);
+        assert_eq!(sim.refined_after.len(), 2);
+        assert!(sim.refined_after.iter().all(|&after| after < at_most));
+    }
+}
+
+#[test]
+fn a_receiver_that_falls_behind_says_so() {
+    for (decode, reads_ahead) in [(0.030, 16), (0.012, 1), (0.012, 16)] {
+        let mut sim = scrolled_page();
+        sim.client.decode = vec![(0.0, decode)];
+        sim.client.reads_ahead = reads_ahead;
+        let sent = sim.run(11.0);
+        assert_eq!(sim.client.unnoticed, 0);
+        // What a link of 1 Gbit/s carries in a frame's time, and no more.
+        assert!(sent.iter().all(|s| s.budget < 2e6));
+    }
+}
+
+#[test]
+fn frames_that_do_not_follow_the_quality_do_not_queue() {
+    let mut sim = Sim::new(vec![(0.0, 20.0 * MBIT)], 40.0);
+    sim.frame_bytes = 100e3;
+    sim.lossless = true;
+    let sent = sim.run(6.0);
+    show("lossless", &sent, 6.0);
+    let late = since(&sent, 2.0);
+    assert!(longest_queue_ms(&late) < 50.0);
+    assert!(per_second(&late, 4.0) > 20.0);
 }
