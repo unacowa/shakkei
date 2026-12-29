@@ -107,7 +107,6 @@ pub(crate) struct PathStats {
     pub(crate) rtt: Duration,
     /// Zero while unknown.
     pub(crate) min_rtt: Duration,
-    pub(crate) cwnd: u64,
     pub(crate) sent_packets: u64,
     pub(crate) lost_packets: u64,
     pub(crate) congestion_events: u64,
@@ -348,11 +347,10 @@ impl Pacer {
         congested: bool,
         pts_ns: u64,
         bytes: usize,
-        cwnd: u64,
     ) -> Option<f64> {
-        // The congestion window or the pacing for audio would stretch the frame, not the link.
-        let burst = u64::try_from(bytes).is_ok_and(|bytes| bytes.saturating_mul(2) <= cwnd)
-            && !(at.audio_active && congested);
+        // The pacing for audio stretches the frame, not the link. A frame that the congestion
+        // window holds back is still sent as fast as the link takes it, as far as QUIC knows.
+        let burst = !(at.audio_active && congested);
         let at_ns = at.now.saturating_duration_since(self.session_start);
         let at_ns = u64::try_from(at_ns.as_nanos()).unwrap_or(u64::MAX);
         let mut link = self.link_rate();
@@ -495,8 +493,8 @@ mod tests {
         link.sent(2, 50, 1000, 50, true);
         let mut q = VecDeque::from([10, 20, 30, 40]);
         assert_eq!(arrived_undecoded(&q, &link, 1), 0);
-        link.arrived(1, 10, 60, 61);
-        link.arrived(1, 20, 62, 63);
+        link.arrived(1, 10, 60, 61, false);
+        link.arrived(1, 20, 62, 63, false);
         assert_eq!(arrived_undecoded(&q, &link, 1), 2);
         prune_acked_pts(&mut q, 10);
         assert_eq!(arrived_undecoded(&q, &link, 1), 1);

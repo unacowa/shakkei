@@ -46,12 +46,10 @@ impl OutgoingFrame {
     }
 }
 
-fn path_stats(conn: &quinn::Connection) -> PathStats {
-    let path = conn.stats().path;
+fn path_stats(path: &quinn::PathStats) -> PathStats {
     PathStats {
         rtt: path.rtt,
         min_rtt: path.min_rtt,
-        cwnd: path.cwnd,
         sent_packets: path.sent_packets,
         lost_packets: path.lost_packets,
         congestion_events: path.congestion_events,
@@ -91,7 +89,7 @@ impl VideoSender {
             settings,
             max_quality,
             link_rate,
-            &path_stats(&conn),
+            &path_stats(&conn.stats().path),
             Instant::now(),
         );
         Self {
@@ -211,7 +209,6 @@ impl VideoSender {
             recently_congested,
             frame.pts_ns,
             frame.data.len(),
-            live_stats.cwnd,
         );
         // When audio is playing over a recently congested link, spread medium/large frames
         // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
@@ -229,14 +226,14 @@ impl VideoSender {
         } else {
             limit_wait + send_start.elapsed()
         };
-        let path = path_stats(&self.conn);
+        let path = self.conn.stats().path;
         let quality = self.pacer.quality();
         let report = self.pacer.sent(
             &Moment {
                 now: Instant::now(),
                 audio_active,
             },
-            &path,
+            &path_stats(&path),
             SentFrame {
                 pts_ns: hdr.pts_ns,
                 bytes: frame.data.len(),

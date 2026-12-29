@@ -1844,8 +1844,9 @@ async fn run_display_session(
                         pts_ns,
                         first_ns,
                         last_ns,
+                        late,
                     }) => {
-                        fwd.frame_arrived(window_id, pts_ns, first_ns, last_ns);
+                        fwd.frame_arrived(window_id, pts_ns, first_ns, last_ns, late);
                     }
                     Some(ControlMessage::SetTracingAllowed { allowed }) => {
                         oriel_proto::live_trace::set_allowed(allowed);
@@ -2331,12 +2332,19 @@ impl EventForwarder {
         }
     }
 
-    fn frame_arrived(&self, window_id: WindowId, pts_ns: u64, first_ns: u64, last_ns: u64) {
-        debug!(window_id, pts_ns, first_ns, last_ns, "frame arrived");
+    fn frame_arrived(
+        &self,
+        window_id: WindowId,
+        pts_ns: u64,
+        first_ns: u64,
+        last_ns: u64,
+        late: bool,
+    ) {
+        debug!(window_id, pts_ns, first_ns, last_ns, late, "frame arrived");
         self.link_rate
             .lock()
             .unwrap()
-            .arrived(window_id, pts_ns, first_ns, last_ns);
+            .arrived(window_id, pts_ns, first_ns, last_ns, late);
         for pipeline in self.video_pipelines.values() {
             pipeline.link_changed();
         }

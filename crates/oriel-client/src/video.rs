@@ -10,6 +10,7 @@ use oriel_proto::{
     config, read_video_frame_timed, ControlMessage, FrameRect, VideoCodec, VideoFrameHeader,
     WindowId,
 };
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -330,16 +331,23 @@ impl Presenter {
 /// What the arrival times of frames are counted from.
 static RECEIVE_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Receive a window's frames in a task of its own, while the previous one is being decoded, so
-/// that arrival times are the network's own.
+/// Frames the receiver holds for the decoder before it stops reading: more than a server has
+/// on their way to a window at once (`performance.max_frames_in_flight`).
+const READ_AHEAD: usize = 16;
+
+/// Receive a window's frames in a task of its own, also while the decoder is behind, so that
+/// arrival times are the network's own. WebRTC likewise takes them where packets come in, ahead
+/// of its jitter buffer and decoder.
 fn spawn_receiver(
     mut stream: quinn::RecvStream,
     window_id: WindowId,
     server_tx: mpsc::UnboundedSender<ControlMessage>,
 ) -> (mpsc::Receiver<(VideoFrameHeader, Vec<u8>)>, OwnedTask) {
-    let (received_tx, received_rx) = mpsc::channel(1);
+    let (received_tx, received_rx) = mpsc::channel(READ_AHEAD);
     let epoch = *RECEIVE_EPOCH;
     let task = tokio::spawn(async move {
+        // Whether handing over the frame before had to wait for the decoder.
+        let mut late = false;
         loop {
             match read_video_frame_timed(&mut stream).await {
                 Ok(Some((hdr, payload, first))) => {
@@ -349,10 +357,18 @@ fn spawn_receiver(
                         pts_ns: hdr.pts_ns,
                         first_ns: ns(first),
                         last_ns: ns(Instant::now()),
+                        late,
                     });
-                    if received_tx.send((hdr, payload)).await.is_err() {
-                        break;
-                    }
+                    late = match received_tx.try_send((hdr, payload)) {
+                        Ok(()) => false,
+                        Err(TrySendError::Full(frame)) => {
+                            if received_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                            true
+                        }
+                        Err(TrySendError::Closed(_)) => break,
+                    };
                 }
                 Ok(None) => break,
                 Err(err) => {

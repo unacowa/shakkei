@@ -71,7 +71,6 @@ impl Net {
         PathStats {
             rtt: Duration::from_secs_f64(self.round_trip + self.queue(t)),
             min_rtt: Duration::from_secs_f64(self.round_trip),
-            cwnd: self.cwnd(t),
             sent_packets: 0,
             lost_packets: 0,
             congestion_events: 0,
@@ -85,6 +84,7 @@ struct Client {
     /// Frames the receiver may hold for the decoder before it stops reading.
     reads_ahead: usize,
     reader_free: f64,
+    reader_waited: bool,
     /// When the decoder took each of the last frames from the receiver.
     taken: VecDeque<f64>,
     decoded: f64,
@@ -94,6 +94,8 @@ struct Client {
 struct Answer {
     first: f64,
     last: f64,
+    /// The receiver came to the frame late: it had to wait for the decoder with the one before.
+    late: bool,
     decoded: f64,
 }
 
@@ -107,6 +109,7 @@ impl Client {
         } else {
             0.0
         };
+        let late = std::mem::replace(&mut self.reader_waited, room > last);
         self.reader_free = last.max(room);
         let start = self.reader_free.max(self.decoded);
         self.taken.push_back(start);
@@ -117,14 +120,22 @@ impl Client {
         Answer {
             first,
             last,
+            late,
             decoded: self.decoded,
         }
     }
 }
 
 enum Event {
-    Arrived { pts_ns: u64, first: f64, last: f64 },
-    Decoded { pts_ns: u64 },
+    Arrived {
+        pts_ns: u64,
+        first: f64,
+        last: f64,
+        late: bool,
+    },
+    Decoded {
+        pts_ns: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -198,8 +209,9 @@ impl Sim {
             },
             client: Client {
                 decode: vec![(0.0, 0.005)],
-                reads_ahead: 1,
+                reads_ahead: 16,
                 reader_free: 0.0,
+                reader_waited: false,
                 taken: VecDeque::new(),
                 decoded: 0.0,
             },
@@ -249,11 +261,13 @@ impl Sim {
                         pts_ns,
                         first,
                         last,
+                        late,
                     } => link_rate.lock().unwrap().arrived(
                         1,
                         pts_ns,
                         ns(first + CLIENT_CLOCK),
                         ns(last + CLIENT_CLOCK),
+                        late,
                     ),
                     Event::Decoded { pts_ns } => pacer.acked(pts_ns),
                 }
@@ -332,7 +346,7 @@ impl Sim {
             let pts_ns = ns(t);
             let congested = pacer.recently_congested(&moment(t));
             let cwnd = self.net.cwnd(t);
-            let budget = pacer.sending(&moment(t), congested, pts_ns, bytes, cwnd);
+            let budget = pacer.sending(&moment(t), congested, pts_ns, bytes);
             let answer = self.client.receive(self.net.carry(t, bytes));
             let back = self.net.round_trip / 2.0;
             events.push((
@@ -341,6 +355,7 @@ impl Sim {
                     pts_ns,
                     first: answer.first,
                     last: answer.last,
+                    late: answer.late,
                 },
             ));
             events.push((answer.decoded + back, Event::Decoded { pts_ns }));
@@ -466,7 +481,6 @@ fn a_slow_link_gets_coarser_frames_and_no_queue() {
 }
 
 #[test]
-#[ignore = "fails: frames larger than half the congestion window are not measured"]
 fn a_link_that_gets_slower_is_noticed() {
     let mut sim = Sim::new(vec![(0.0, 1000.0 * MBIT), (3.0, 20.0 * MBIT)], 40.0);
     let sent = sim.run(8.0);
@@ -494,7 +508,6 @@ fn scrolled_page() -> Sim {
 }
 
 #[test]
-#[ignore = "fails: a client behind with decoding is taken for a slow link"]
 fn a_page_scrolled_now_and_then_keeps_its_quality() {
     let mut sim = scrolled_page();
     let sent = sim.run(11.0);
@@ -503,7 +516,6 @@ fn a_page_scrolled_now_and_then_keeps_its_quality() {
 }
 
 #[test]
-#[ignore = "fails: a client behind with decoding is taken for a slow link"]
 fn a_client_that_decodes_slowly_for_a_while_gets_the_quality_back() {
     let mut sim = scrolled_page();
     sim.client.decode = vec![(0.0, 0.004), (1.0, 0.012), (5.5, 0.004)];
@@ -514,7 +526,6 @@ fn a_client_that_decodes_slowly_for_a_while_gets_the_quality_back() {
 }
 
 #[test]
-#[ignore = "fails: a client behind with decoding is taken for a slow link"]
 fn a_client_that_decodes_slowly_keeps_the_quality_of_a_fast_link() {
     let mut sim = scrolled_page();
     sim.client.decode = vec![(0.0, 0.012)];
@@ -523,6 +534,21 @@ fn a_client_that_decodes_slowly_keeps_the_quality_of_a_fast_link() {
     let late = since(&sent, 3.0);
     assert!(median_quality(&late) >= MAX_QUALITY - 2);
     assert!(lowest_quality(&late) >= 84);
+}
+
+#[test]
+fn a_client_that_stops_reading_is_not_a_slow_link() {
+    // So far behind, or reading so little ahead, that frames wait for the receiver.
+    for (decode, reads_ahead) in [(0.030, 16), (0.012, 1)] {
+        let mut sim = scrolled_page();
+        sim.client.decode = vec![(0.0, decode)];
+        sim.client.reads_ahead = reads_ahead;
+        let sent = sim.run(11.0);
+        show("receiver waits", &sent, 11.0);
+        let late = since(&sent, 3.0);
+        assert!(median_quality(&late) >= MAX_QUALITY - 2);
+        assert!(lowest_quality(&late) >= 84);
+    }
 }
 
 #[test]
