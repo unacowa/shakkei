@@ -218,6 +218,12 @@ impl SeatHandler for ClientApp {
         }
         if capability == Capability::Pointer {
             self.lose_pointer();
+            // It is not said to leave. The app sets its cursor again when the next one enters.
+            let window_id = self.input.pointer_window_id;
+            self.release_pressed_buttons(window_id);
+            let _ = self
+                .ctrl_tx
+                .send(ControlMessage::PointerLeave { window_id });
             self.cursor.themed_pointer = None;
         }
     }
