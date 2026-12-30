@@ -474,8 +474,11 @@ mod tests {
 
         let (client1, mut peer1) = UnixStream::pair().unwrap();
         let (client2, mut peer2) = UnixStream::pair().unwrap();
-        peer1.set_nonblocking(true).unwrap();
-        peer2.set_nonblocking(true).unwrap();
+        // An end is waited for: a process that another test starts just now holds a copy of
+        // every socket until it runs its program.
+        for peer in [&peer1, &peer2] {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
 
         let conn1 = wayland_client::Connection::from_socket(client1).unwrap();
         let conn2 = wayland_client::Connection::from_socket(client2).unwrap();
@@ -496,11 +499,13 @@ mod tests {
         assert_eq!(peer1.read(&mut buf).unwrap(), 0);
 
         // Peer 2 is still alive (conn2 and its LIVE_SOURCES entry remain open).
+        peer2.set_nonblocking(true).unwrap();
         assert_eq!(
             peer2.read(&mut buf).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
 
+        peer2.set_nonblocking(false).unwrap();
         unregister_live_sources(&conn2);
         drop(conn2);
         assert_eq!(peer2.read(&mut buf).unwrap(), 0);

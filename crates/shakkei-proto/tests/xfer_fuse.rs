@@ -739,6 +739,25 @@ async fn cancelling_a_transfer_paused_by_the_reader_ends_its_reads() {
 
 /// A reader held by a paused transfer can be killed, and its held request then ends with
 /// the transfer; unmounting lets held reads go.
+/// Wait until the paused read of `reader` is listed. A transfer is listed only from an age on,
+/// so before that an empty list does not say that it ended; and one that ends takes along a
+/// pause of its file asked for in the meantime.
+async fn held(conn: &quinn::Connection, reader: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !transfers::list(conn.stable_id()).iter().any(|t| t.paused) {
+        let ended = reader.try_wait().unwrap();
+        assert!(
+            ended.is_none(),
+            "the read must be held, but its reader ended: {ended:?}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never started"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paused_readers_can_be_killed() {
     let src = scratch("pause-kill-src");
@@ -773,8 +792,7 @@ async fn paused_readers_can_be_killed() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(dd.try_wait().unwrap().is_none(), "the read must be held");
+    held(&reader_conn, &mut dd).await;
     dd.kill().unwrap();
     let start = std::time::Instant::now();
     let status = tokio::task::spawn_blocking(move || dd.wait().unwrap())
@@ -809,12 +827,7 @@ async fn paused_readers_can_be_killed() {
         .env("LC_ALL", "C") // its complaint says why, should it end early
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let ended = dd.try_wait().unwrap();
-    assert!(
-        ended.is_none(),
-        "the read must be held, but dd ended: {ended:?}"
-    );
+    held(&reader_conn, &mut dd).await;
     let unmounted = tokio::task::spawn_blocking(move || drop(mount));
     let status = tokio::time::timeout(
         Duration::from_secs(5),
