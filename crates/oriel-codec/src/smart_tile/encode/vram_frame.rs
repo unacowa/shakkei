@@ -177,7 +177,10 @@ impl SmartTileEncoder {
         let mut picture = None;
         if as_picture {
             match self.encode_as_picture(now, start.quality, &mut changed) {
-                Picture::Whole(packet) => return Ok(packet),
+                Picture::Whole(packet) => {
+                    self.release_previous_frame();
+                    return Ok(packet);
+                }
                 Picture::Part(packet) => picture = Some(packet),
                 Picture::Failed => return self.encode_gpu_texture(frame, quality),
             }
@@ -217,7 +220,15 @@ impl SmartTileEncoder {
         } else {
             self.encode_vram_tiles(&frame, has_picture, t_scanned)?
         };
+        self.release_previous_frame();
         Ok(packet.behind(picture))
+    }
+
+    /// The app may be waiting for its buffer.
+    fn release_previous_frame(&mut self) {
+        if let Some(vram_state) = &mut self.vram_state {
+            vram_state.release_previous_frame();
+        }
     }
 
     /// Encode a frame in ordinary memory because the GPU cannot.

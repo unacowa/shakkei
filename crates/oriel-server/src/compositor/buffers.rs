@@ -17,11 +17,11 @@ use smithay::wayland::compositor::{
     add_pre_commit_hook, with_states, CompositorClientState, CompositorHandler, CompositorState,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
-use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
+use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::xwayland::XWaylandClientData;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::damage::{surface_damage_to_frame, FrameDamage, SurfaceView};
 use crate::gpu::{BgraFrame, FramePixels, ImportedFrame};
@@ -179,6 +179,19 @@ impl CompositorHandler for AppState {
                     (None, None) => (None, None),
                 }
             };
+            if get_dmabuf(&buffer).is_ok() {
+                let buffer_use = self.gpu.use_buffer(buffer, release_point);
+                let app_frame = match &frame {
+                    Some((_, _, FramePixels::Gpu(handle))) => handle.app_frame(),
+                    _ => None,
+                };
+                // Of a copied one, the use is over.
+                if let Some(app_frame) = app_frame {
+                    app_frame.keep(buffer_use);
+                }
+            } else {
+                buffer.release();
+            }
             if shm_damage.is_none() {
                 self.buffers.shm_frames.remove(&surface.id());
             }
@@ -207,7 +220,6 @@ impl CompositorHandler for AppState {
                         FrameDamage::Full;
                 }
             }
-            release_buffer(buffer, release_point);
         }
 
         self.surface_contents_updated(surface);
@@ -215,6 +227,7 @@ impl CompositorHandler for AppState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.forget_surface_buffer(&surface.id());
+        self.gpu.surface_buffers.remove(&surface.id());
         self.pending_kde_decorations.remove(&surface.id());
         if let Some(jobs) = self.gpu.jobs_of_surface.remove(&surface.id()) {
             for id in jobs {
@@ -454,16 +467,6 @@ fn shm_source<T>(buffer: &WlBuffer, f: impl FnOnce(&ShmSource) -> T) -> Option<T
     .ok()
 }
 
-/// Hand a buffer back to its client, signalling its explicit-sync release point if any.
-fn release_buffer(buffer: WlBuffer, release_point: Option<DrmSyncPoint>) {
-    if let Some(point) = release_point {
-        if let Err(err) = point.signal() {
-            warn!(error = %err, "failed to signal explicit-sync release point");
-        }
-    }
-    buffer.release();
-}
-
 /// The region of a buffer selected by a `wp_viewport` source rectangle, in buffer pixels, or
 /// `None` when the whole buffer is used. Clients such as Chromium allocate padded buffers and
 /// crop them this way.
@@ -545,7 +548,11 @@ fn read_shm_buffer(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 impl BufferHandler for AppState {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if get_dmabuf(buffer).is_ok() {
+            self.forget_destroyed_buffers();
+        }
+    }
 }
 
 impl ShmHandler for AppState {

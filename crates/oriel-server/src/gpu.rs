@@ -6,7 +6,7 @@
 //!
 //! When `SmartTileGpuEngine` supports Vulkan `DMA-BUF` sharing on the same render node, client
 //! dmabufs (resolving vendor modifiers, DCC/CCS compression, external YUV, and `wp_viewporter`
-//! crops) are rendered directly into pooled Vulkan-exported linear `Dmabuf` textures in VRAM
+//! crops) that the encoder cannot read where they are are rendered into pooled Vulkan-exported linear `Dmabuf` textures in VRAM
 //! and handed straight to `SmartTileEncoder::encode_gpu_texture` with **zero CPU pixel copies**.
 //! Otherwise, falls back to asynchronous GLES PBO readback into CPU `BGRA`.
 
@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use oriel_codec::smart_tile::dmabuf::{DmabufImage, DmabufPlane, ImportedImage};
 use oriel_codec::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
-use oriel_codec::smart_tile::vram::{ExportedDmabufTexture, GpuTextureFrame};
+use oriel_codec::smart_tile::vram::{ExportedDmabufTexture, FrameMemory, GpuTextureFrame};
 use smithay::backend::allocator::dmabuf::{
-    Dmabuf, DmabufFlags, DmabufMapping, DmabufMappingMode, DmabufSyncFlags,
+    Dmabuf, DmabufFlags, DmabufMapping, DmabufMappingMode, DmabufSyncFlags, WeakDmabuf,
 };
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode, NodeType};
@@ -41,6 +42,7 @@ use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::drm_syncobj::supports_syncobj_eventfd;
 use tracing::{debug, info, warn};
 
+use crate::app_frames::AppFrame;
 use crate::shm_frames::ShmSource;
 
 /// Readback textures kept for reuse; one per buffer size, so windows and subsurfaces of
@@ -224,10 +226,18 @@ impl Drop for CheckedOutSlot {
     }
 }
 
+/// Whose memory a frame is in.
+#[derive(Clone)]
+enum FrameHold {
+    /// A copy of ours.
+    Slot(Arc<CheckedOutSlot>),
+    App(Arc<AppFrame>),
+}
+
 /// Reference-counted handle to a VRAM-resident window texture (recycled automatically on drop).
 #[derive(Clone)]
 pub struct GpuFrameHandle {
-    inner: Arc<CheckedOutSlot>,
+    inner: FrameHold,
     pub crop_x: u32,
     pub crop_y: u32,
     pub width: u32,
@@ -247,8 +257,12 @@ impl std::fmt::Debug for GpuFrameHandle {
 
 impl PartialEq for GpuFrameHandle {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-            && self.crop_x == other.crop_x
+        let same = match (&self.inner, &other.inner) {
+            (FrameHold::Slot(a), FrameHold::Slot(b)) => Arc::ptr_eq(a, b),
+            (FrameHold::App(a), FrameHold::App(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        same && self.crop_x == other.crop_x
             && self.crop_y == other.crop_y
             && self.width == other.width
             && self.height == other.height
@@ -257,8 +271,31 @@ impl PartialEq for GpuFrameHandle {
 impl Eq for GpuFrameHandle {}
 
 impl GpuFrameHandle {
+    /// The app's buffer it is in, if it is not a copy.
+    pub(crate) fn app_frame(&self) -> Option<&Arc<AppFrame>> {
+        match &self.inner {
+            FrameHold::App(frame) => Some(frame),
+            FrameHold::Slot(_) => None,
+        }
+    }
+
+    fn dmabuf(&self) -> &Dmabuf {
+        match &self.inner {
+            FrameHold::App(frame) => &frame.dmabuf,
+            FrameHold::Slot(slot) => &slot.slot.as_ref().expect("CheckedOutSlot live").dmabuf,
+        }
+    }
+
     pub fn as_texture_frame(&self) -> GpuTextureFrame {
-        let slot = self.inner.slot.as_ref().expect("CheckedOutSlot live");
+        let checked_out = match &self.inner {
+            FrameHold::App(frame) => {
+                let position = (self.crop_x, self.crop_y);
+                let size = (self.width, self.height);
+                return frame.image.frame(position, size, frame.take());
+            }
+            FrameHold::Slot(slot) => slot,
+        };
+        let slot = checked_out.slot.as_ref().expect("CheckedOutSlot live");
         GpuTextureFrame {
             engine: Arc::clone(&slot.exported.engine),
             texture: slot.exported.texture.clone(),
@@ -268,8 +305,8 @@ impl GpuFrameHandle {
             width: self.width,
             height: self.height,
             rb_swizzle: slot.rb_swizzle,
-            external_memory: true,
-            hold: Some(self.inner.clone()),
+            memory: FrameMemory::Shared,
+            hold: Some(checked_out.clone()),
         }
     }
 
@@ -362,6 +399,8 @@ struct ZeroCopyConfig {
     rb_swizzle: bool,
     render_transform: Transform,
     pool: Arc<Mutex<ZeroCopyPoolInner>>,
+    /// The buffers of apps as the encoder sees them, or `None` for those it cannot read.
+    imported: HashMap<WeakDmabuf, Option<Arc<ImportedImage>>>,
 }
 
 /// Offscreen GLES renderer that turns client dmabufs into VRAM `GpuFrameHandle`s (or CPU BGRA fallback).
@@ -501,6 +540,58 @@ impl GpuImporter {
                 false
             }
         }
+    }
+
+    /// The part `crop` of `dmabuf` as a frame without a copy, or why there has to be one. The app
+    /// must not draw to the buffer as long as the frame exists.
+    pub(crate) fn read_in_place(
+        &mut self,
+        dmabuf: &Dmabuf,
+        crop: Option<Rectangle<f64, BufferCoord>>,
+    ) -> std::result::Result<GpuFrameHandle, &'static str> {
+        let Some(zc) = self.zero_copy.as_mut() else {
+            return Err("the encoder shares no memory with the renderer");
+        };
+        if !dmabuf.flags().is_empty() {
+            return Err("the rows are in another order");
+        }
+        let src = crop.unwrap_or_else(|| Rectangle::from_size(dmabuf.size().to_f64()));
+        let whole = src.to_i32_round::<i32>();
+        if whole.to_f64() != src || whole.is_empty() {
+            return Err("the crop is not on whole pixels");
+        }
+        let image = zc.imported.entry(dmabuf.weak()).or_insert_with(|| {
+            let started = Instant::now();
+            let format = dmabuf.format();
+            let result = import_app_buffer(&zc.engine, self.node, dmabuf);
+            debug!(
+                size = ?dmabuf.size(),
+                format = ?format.code,
+                modifier = ?format.modifier,
+                planes = dmabuf.num_planes(),
+                import_us = started.elapsed().as_micros() as u64,
+                refused = result.as_ref().err().map(|err| format!("{err:#}")),
+                "showed the encoder an app's buffer"
+            );
+            result.ok().map(Arc::new)
+        });
+        let image = image.as_ref().ok_or("the encoder cannot read the buffer")?;
+        Ok(GpuFrameHandle {
+            crop_x: whole.loc.x as u32,
+            crop_y: whole.loc.y as u32,
+            width: whole.size.w as u32,
+            height: whole.size.h as u32,
+            inner: FrameHold::App(Arc::new(AppFrame::new(dmabuf.clone(), Arc::clone(image)))),
+        })
+    }
+
+    /// Let go of the memory of buffers that apps destroyed.
+    pub(crate) fn forget_destroyed(&mut self) {
+        if let Some(zc) = self.zero_copy.as_mut() {
+            zc.imported.retain(|dmabuf, _| !dmabuf.is_gone());
+            zc.engine.poll_device();
+        }
+        let _ = self.renderer.cleanup_texture_cache();
     }
 
     /// Queue a VRAM-to-VRAM blit (zero CPU copy) or fallback CPU readback of `dmabuf` without blocking.
@@ -671,10 +762,10 @@ impl GpuImporter {
         }
 
         let handle = GpuFrameHandle {
-            inner: Arc::new(CheckedOutSlot {
+            inner: FrameHold::Slot(Arc::new(CheckedOutSlot {
                 slot: Some(slot),
                 pool,
-            }),
+            })),
             crop_x: 0,
             crop_y: 0,
             width: w,
@@ -796,10 +887,9 @@ impl GpuImporter {
             for (pixels, w, h, dst) in layers {
                 let (texture, src) = match pixels {
                     FramePixels::Gpu(handle) => {
-                        let source = handle.inner.slot.as_ref().expect("CheckedOutSlot live");
                         let texture = self
                             .renderer
-                            .import_dmabuf(&source.dmabuf, None)
+                            .import_dmabuf(handle.dmabuf(), None)
                             .map_err(|e| anyhow!("failed to import surface frame: {e:?}"))?;
                         let src = Rectangle::<i32, BufferCoord>::new(
                             (handle.crop_x as i32, handle.crop_y as i32).into(),
@@ -863,10 +953,10 @@ impl GpuImporter {
                 sync(DmabufSyncFlags::END | DmabufSyncFlags::WRITE)
             });
         let handle = GpuFrameHandle {
-            inner: Arc::new(CheckedOutSlot {
+            inner: FrameHold::Slot(Arc::new(CheckedOutSlot {
                 slot: Some(slot),
                 pool,
-            }),
+            })),
             crop_x: 0,
             crop_y: 0,
             width,
@@ -969,10 +1059,10 @@ impl GpuImporter {
         let _ = self.renderer.with_context(|gl| unsafe { gl.Finish() });
 
         Some(GpuFrameHandle {
-            inner: Arc::new(CheckedOutSlot {
+            inner: FrameHold::Slot(Arc::new(CheckedOutSlot {
                 slot: Some(slot),
                 pool,
-            }),
+            })),
             crop_x: 0,
             crop_y: 0,
             width,
@@ -1103,6 +1193,31 @@ impl GpuImporter {
     }
 }
 
+fn import_app_buffer(
+    engine: &Arc<SmartTileGpuEngine>,
+    node: DrmNode,
+    dmabuf: &Dmabuf,
+) -> Result<ImportedImage> {
+    let format = dmabuf.format();
+    let planes = dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides());
+    let planes = planes.map(|((fd, offset), stride)| {
+        Ok(DmabufPlane {
+            fd: fd.try_clone_to_owned()?,
+            offset,
+            stride,
+        })
+    });
+    let image = DmabufImage {
+        gpu: node.dev_id(),
+        width: dmabuf.size().w.try_into()?,
+        height: dmabuf.size().h.try_into()?,
+        format: format.code as u32,
+        modifier: format.modifier.into(),
+        planes: planes.collect::<Result<_>>()?,
+    };
+    ImportedImage::new(engine, image)
+}
+
 fn allocate_zero_copy_slot(
     engine: &Arc<SmartTileGpuEngine>,
     node: DrmNode,
@@ -1210,7 +1325,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
                     width: 16,
                     height: 16,
                     rb_swizzle,
-                    external_memory: true,
+                    memory: FrameMemory::Shared,
                     hold: None,
                 };
                 let Some(bytes) = tf.read_to_cpu_bgra() else {
@@ -1260,7 +1375,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
                 width: 16,
                 height: 16,
                 rb_swizzle,
-                external_memory: true,
+                memory: FrameMemory::Shared,
                 hold: None,
             };
             if let Some(bytes2) = tf2.read_to_cpu_bgra() {
@@ -1279,6 +1394,7 @@ fn probe_zero_copy(renderer: &mut GlesRenderer, node: DrmNode) -> Option<ZeroCop
                         rb_swizzle,
                         render_transform,
                         pool: Arc::new(Mutex::new(ZeroCopyPoolInner::default())),
+                        imported: HashMap::new(),
                     });
                 }
             }
@@ -1375,6 +1491,7 @@ fn open_syncobj_device(node: &DrmNode) -> Option<DrmDeviceFd> {
 mod tests {
     use super::*;
     use crate::damage::FrameDamage;
+    use crate::gbm::Gbm;
     use crate::media::WindowVideoEncoder;
     use oriel_codec::smart_tile::SmartTileDecoder;
     use oriel_proto::VideoCodec;
@@ -1765,6 +1882,105 @@ mod tests {
             ((ui_imp_us + ui_enc_us) as f64 / iters as f64) / 1000.0,
             ui_bytes,
         );
+    }
+
+    /// Something new in every `step`, with gradients, so that no two colours can be mixed up.
+    fn draw_like_an_app(gpu: &mut GpuImporter, dmabuf: &mut Dmabuf, step: i32) {
+        let size: Size<i32, Physical> = (dmabuf.size().w, dmabuf.size().h).into();
+        let mut fb = gpu.renderer.bind(dmabuf).unwrap();
+        let mut frame = gpu
+            .renderer
+            .render(&mut fb, size, Transform::Normal)
+            .unwrap();
+        let full = Rectangle::from_size(size);
+        frame
+            .clear(Color32F::new(0.1, 0.3, 0.6, 1.0), &[full])
+            .unwrap();
+        for i in 0..60 {
+            let alpha = if i % 3 == 0 { 0.6 } else { 1.0 };
+            let level = |k: i32| ((i * k + step * 31) % 256) as f32 / 255.0 * alpha;
+            let color = Color32F::new(level(37), level(91), level(151), alpha);
+            let at = ((i * 53 + step * 7) % size.w, (i * 29 + step * 3) % size.h);
+            let rect = Rectangle::new(at.into(), (70 + i, 40).into());
+            frame.clear(color, &[rect]).unwrap();
+        }
+        let _ = frame.finish().unwrap();
+        drop(fb);
+        // SAFETY: takes no pointers, and the context is current here.
+        let _ = gpu.renderer.with_context(|gl| unsafe { gl.Finish() });
+    }
+
+    /// Whichever way an app's buffer is taken in, the client sees the same, also when the app draws
+    /// to it again.
+    #[test]
+    fn buffers_read_in_place_look_like_copies() {
+        let Ok(Some(mut gpu)) = GpuImporter::new(&GpuMode::Auto) else {
+            eprintln!("Skipping in-place test: no hardware EGL GPU available");
+            return;
+        };
+        let Some(gbm) = Gbm::open(gpu.node()).filter(|_| gpu.zero_copy.is_some()) else {
+            eprintln!("Skipping in-place test: no GBM, or no DMABUF sharing");
+            return;
+        };
+        let (w, h) = (500u32, 300u32);
+        let crop = Rectangle::new((8.0, 4.0).into(), (450.0, 280.0).into());
+        let can_draw = gpu.renderer.egl_context().dmabuf_render_formats().clone();
+        let mut read = Vec::new();
+        for format in gpu.formats() {
+            let is_explicit = format.modifier != Modifier::Invalid;
+            if !is_explicit || !can_draw.contains(&format) {
+                continue;
+            }
+            let Some(mut dmabuf) = gbm.allocate((w, h), format) else {
+                continue;
+            };
+            let encoder = || {
+                let mut encoder = WindowVideoEncoder::new(VideoCodec::SmartTile);
+                if let WindowVideoEncoder::SmartTile(enc) = &mut encoder {
+                    enc.set_h264(false);
+                }
+                (encoder, SmartTileDecoder::new())
+            };
+            let mut ways = [encoder(), encoder()];
+            for step in 0..4 {
+                draw_like_an_app(&mut gpu, &mut dmabuf, step);
+                let crop = (step >= 2).then_some(crop);
+                let Ok(frame) = gpu.read_in_place(&dmabuf, crop) else {
+                    break;
+                };
+                let in_place = (frame.width, frame.height, FramePixels::Gpu(frame));
+                let copy = gpu.start_readback(&dmabuf, crop).unwrap();
+                let copy = wait_readback_ready(&mut gpu, copy).unwrap();
+                let want = [in_place.2.to_cpu_bgra(), copy.2.to_cpu_bgra()];
+                // The GPU does not always round to the nearest when it makes 8 bits of 10.
+                let has_10_bits = (format.code as u32).to_le_bytes().ends_with(b"30");
+                let worst = want[0].iter().zip(&*want[1]).map(|(a, b)| a.abs_diff(*b));
+                let worst = worst.max().unwrap();
+                assert!(
+                    worst <= has_10_bits.into(),
+                    "{format:?} step {step}: {worst}"
+                );
+                let mut shown = Vec::new();
+                for ((encoder, decoder), (w, h, pixels)) in ways.iter_mut().zip([in_place, copy]) {
+                    let pts = (step as u64 + 1) * 1_000_000_000;
+                    let sent = encoder
+                        .encode_frame(w, h, pts, &pixels, &FrameDamage::Full, 75)
+                        .unwrap();
+                    let mut last = decoder.decode(w, h, &sent.data).unwrap();
+                    while let Some(more) = encoder.encode_lossless_refresh(w, h, pts) {
+                        last = decoder.decode(w, h, &more.data).unwrap();
+                    }
+                    shown.push(last);
+                }
+                assert!(shown[0] == *want[0], "{format:?} step {step}: in place");
+                assert!(shown[1] == *want[1], "{format:?} step {step}: from a copy");
+                if step == 0 {
+                    read.push(format);
+                }
+            }
+        }
+        eprintln!("read {} formats in place", read.len());
+        assert!(read.iter().any(|f| f.code == Fourcc::Argb8888));
     }
 
     #[test]

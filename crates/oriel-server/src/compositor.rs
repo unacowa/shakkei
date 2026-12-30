@@ -161,7 +161,7 @@ impl AppState {
     ) -> Result<Self> {
         let compositor_state = CompositorState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
-        let gpu = Gpu::open(dh, &options.gpu)?;
+        let gpu = Gpu::open(dh, &loop_handle, &options.gpu)?;
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let kde_decoration_state =
             KdeDecorationState::new::<Self>(dh, KdeDefaultDecorationMode::Server);

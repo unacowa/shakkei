@@ -123,7 +123,7 @@ fn subblock_16x16_mask_stops_video_spillover_onto_adjacent_ui_and_rejects_bad_ma
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         let upload = |src: &[u8]| {
@@ -463,7 +463,7 @@ fn mixed_content_scrolled_video_crops_edges_and_converges_all_static_tiles_on_cp
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         run_scenario(
@@ -616,7 +616,7 @@ fn mixed_content_ambient_glow_outside_video_stays_lossless_and_preserves_16x16_c
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         run_ambient(
@@ -753,7 +753,7 @@ fn panning_blurred_interior_video_tile_is_not_dropped_by_ambient_filter() {
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         check_path(

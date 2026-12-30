@@ -14,6 +14,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use bytemuck::{Pod, Zeroable};
 
+use super::dmabuf::hand_over;
 use super::encode::scroll::most_voted;
 use super::gpu::SmartTileGpuEngine;
 use super::TILE_SIZE;
@@ -76,7 +77,7 @@ struct IngestParamsUniform {
     rows: u32,
     crop_x: u32,
     crop_y: u32,
-    rb_swizzle: u32,
+    pixel_flags: u32,
     is_keyframe: u32,
 }
 
@@ -105,7 +106,7 @@ pub struct VramPrepParamsUniform {
     pub mode: u32,
     pub prev_crop_x: u32,
     pub prev_crop_y: u32,
-    pub prev_rb_swizzle: u32,
+    pub prev_pixel_flags: u32,
     pub _pad: u32,
 }
 
@@ -421,6 +422,17 @@ impl VramPipelines {
     }
 }
 
+/// Who else has to do with the memory of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMemory {
+    /// Nobody.
+    Private,
+    /// We made it, and another API draws to it.
+    Shared,
+    /// It is an app's (see `dmabuf.rs`). If `is_opaque`, there is no meaning in its alpha.
+    App { is_opaque: bool },
+}
+
 /// GPU texture frame descriptor passed to `SmartTileEncoder::encode_gpu_texture`.
 #[derive(Clone)]
 pub struct GpuTextureFrame {
@@ -432,7 +444,7 @@ pub struct GpuTextureFrame {
     pub width: u32,
     pub height: u32,
     pub rb_swizzle: bool,
-    pub external_memory: bool,
+    pub memory: FrameMemory,
     /// Keeps the texture from being drawn to again. Without it, the frame is not used once the
     /// next one is there.
     pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -765,7 +777,32 @@ fn build_external_memory_barrier_cmd(device: &wgpu::Device) -> Option<wgpu::Comm
     }
 }
 
+/// Submit `enc`, which reads `frame`.
+fn submit_reading(
+    engine: &SmartTileGpuEngine,
+    enc: wgpu::CommandEncoder,
+    frame: Option<&GpuTextureFrame>,
+) {
+    let dev = engine.device();
+    let (before, after) = match frame.map(|f| (f.memory, &f.texture)) {
+        None | Some((FrameMemory::Private, _)) => (None, None),
+        Some((FrameMemory::Shared, _)) => (build_external_memory_barrier_cmd(dev), None),
+        Some((FrameMemory::App { .. }, texture)) => (
+            hand_over(dev, texture, true),
+            hand_over(dev, texture, false),
+        ),
+    };
+    let commands = [before, Some(enc.finish()), after];
+    engine.queue().submit(commands.into_iter().flatten());
+}
+
 impl GpuTextureFrame {
+    /// How the shaders have to read the pixels (`PIXELS_*` in `vram.wgsl`).
+    fn pixel_flags(&self) -> u32 {
+        let no_alpha = self.memory == FrameMemory::App { is_opaque: true };
+        u32::from(self.rb_swizzle) | (u32::from(no_alpha) << 1)
+    }
+
     /// Read the cropped `GpuTextureFrame` back into tightly-packed CPU `BGRA` bytes
     /// via a single `copy_texture_to_buffer` staging transfer (no temporary `VramWindowState`).
     /// Used only for startup zero-copy probing and rare cold fallbacks (`Snapshot`, `Lz4Delta`, etc.).
@@ -783,7 +820,6 @@ impl GpuTextureFrame {
             return None;
         }
         let dev = self.engine.device();
-        let queue = self.engine.queue();
         let row_bytes = (self.width as usize).checked_mul(4)?;
         let total_bytes = row_bytes.checked_mul(self.height as usize)?;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
@@ -827,15 +863,16 @@ impl GpuTextureFrame {
                 depth_or_array_layers: 1,
             },
         );
-        if self.external_memory {
-            if let Some(barrier_cmd) = build_external_memory_barrier_cmd(dev) {
-                queue.submit([barrier_cmd, enc.finish()]);
-            } else {
-                queue.submit(Some(enc.finish()));
-            }
-        } else {
-            queue.submit(Some(enc.finish()));
+        if matches!(self.memory, FrameMemory::App { .. }) {
+            // Where the encoder expects it.
+            let back = wgpu::wgt::TextureTransition {
+                texture: &self.texture,
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE,
+            };
+            enc.transition_resources(std::iter::empty(), std::iter::once(back));
         }
+        submit_reading(&self.engine, enc, Some(self));
 
         let slice = staging.slice(0..staging_size);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -876,9 +913,23 @@ impl GpuTextureFrame {
         if !ok {
             return None;
         }
-        if self.rb_swizzle {
+        if self.texture.format() == wgpu::TextureFormat::Rgb10a2Unorm {
+            for px in out.as_chunks_mut::<4>().0 {
+                let bits = u32::from_le_bytes(*px);
+                let color = |shift: u32| (((bits >> shift & 0x3FF) * 255 + 511) / 1023) as u8;
+                *px = [color(20), color(10), color(0), (bits >> 30) as u8 * 85];
+            }
+        }
+        // The copy has the bytes in the order of the format, not as a shader gets them.
+        let is_rgba = self.texture.format() == wgpu::TextureFormat::Rgba8Unorm;
+        if self.rb_swizzle != is_rgba {
             for px in out.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
+            }
+        }
+        if self.memory == (FrameMemory::App { is_opaque: true }) {
+            for px in out.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
             }
         }
         Some(out)
@@ -1427,6 +1478,11 @@ impl VramWindowState {
         self.last_frame.is_some() || self.prev_frame.is_some()
     }
 
+    /// Give back the frame before the one just encoded.
+    pub fn release_previous_frame(&mut self) {
+        self.prev_frame = None;
+    }
+
     /// Give back the frames held.
     pub fn release_frames(&mut self) {
         self.last_frame = None;
@@ -1489,7 +1545,7 @@ impl VramWindowState {
             rows,
             crop_x: frame.crop_x,
             crop_y: frame.crop_y,
-            rb_swizzle: u32::from(frame.rb_swizzle),
+            pixel_flags: frame.pixel_flags(),
             is_keyframe: ingest_flags,
         };
         write_uniform_if_changed(
@@ -1689,15 +1745,7 @@ impl VramWindowState {
             );
         }
 
-        if frame.external_memory {
-            if let Some(barrier_cmd) = build_external_memory_barrier_cmd(dev) {
-                queue.submit([barrier_cmd, enc.finish()]);
-            } else {
-                queue.submit(Some(enc.finish()));
-            }
-        } else {
-            queue.submit(Some(enc.finish()));
-        }
+        submit_reading(&engine, enc, Some(frame));
 
         let scan_slice = scan_staging.slice(0..scan_bytes);
         let (tx1, rx1) = std::sync::mpsc::channel();
@@ -2091,7 +2139,7 @@ impl VramWindowState {
                 },
             prev_crop_x: prev_source.map_or(0, |f| f.crop_x),
             prev_crop_y: prev_source.map_or(0, |f| f.crop_y),
-            prev_rb_swizzle: prev_source.map_or(0, |f| f.rb_swizzle.into()),
+            prev_pixel_flags: prev_source.map_or(0, GpuTextureFrame::pixel_flags),
             _pad: 0,
         };
         queue.write_buffer(&self.prep_uniform, 0, bytemuck::bytes_of(&prep_uni));
@@ -2257,7 +2305,7 @@ impl VramWindowState {
             );
         }
 
-        queue.submit(Some(enc.finish()));
+        submit_reading(&self.engine, enc, prev_source);
         if swap_refs {
             std::mem::swap(&mut self.ref_buf, &mut self.prev_ref_buf);
         }

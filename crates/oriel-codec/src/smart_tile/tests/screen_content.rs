@@ -587,7 +587,7 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
                 width: w,
                 height: h,
                 rb_swizzle: false,
-                external_memory: false,
+                memory: vram::FrameMemory::Private,
                 hold: None,
             };
             let mut venc = SmartTileEncoder::new();

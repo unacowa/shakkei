@@ -714,7 +714,7 @@ fn av1_and_jxl_wave2_all_7_features_roundtrip_bit_exact_and_reject_bad_packets()
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         let upload = |src: &[u8]| {

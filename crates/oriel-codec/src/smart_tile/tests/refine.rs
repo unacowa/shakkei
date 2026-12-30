@@ -647,7 +647,7 @@ fn two_stage_bayer_progressive_refresh_and_half_res_hysteresis() {
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         let upload = |src: &[u8]| {
@@ -824,7 +824,7 @@ fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         let upload = |src: &[u8]| {
@@ -1293,7 +1293,7 @@ fn spectral_progressive_dct_is_bit_exact_saves_pass1_bandwidth_and_matches_cpu_a
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         run_lifecycle(

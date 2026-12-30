@@ -2,10 +2,13 @@
 //! over QUIC. The `oriel-server` binary is a thin entry point over these
 //! modules; they are a library so integration tests can drive them.
 
+mod app_frames;
 pub mod audio;
 pub mod compositor;
 pub mod damage;
 pub mod downscale;
+#[cfg(test)]
+mod gbm;
 pub mod gpu;
 mod idle_inhibit;
 pub mod login_session;

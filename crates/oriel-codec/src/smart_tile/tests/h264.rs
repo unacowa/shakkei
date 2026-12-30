@@ -209,7 +209,7 @@ fn check_h264_lockstep(background: bool, network_changes: bool, releases: bool) 
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         enc.set_slow_network(network_changes && i % 4 >= 2);
@@ -353,7 +353,7 @@ fn a_lost_reference_starts_the_window_over() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         (src, frame)
@@ -505,7 +505,7 @@ fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: Some(Arc::new(())),
         }
     };

@@ -1,10 +1,12 @@
-//! Copies buffers drawn on the GPU before the commit that brings them is applied.
+//! Takes in buffers drawn on the GPU before the commit that brings them is applied: where they are,
+//! or else as a copy.
 
 use crate::gpu::{GpuImporter, GpuMode};
 use anyhow::{Context, Result};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,12 +16,12 @@ use tracing::info;
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{Interest, Mode, PostAction};
+use calloop::{Interest, LoopHandle, Mode, PostAction};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Buffer as _;
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::sync::Fence as _;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::Rectangle;
 use smithay::wayland::compositor::{
@@ -28,11 +30,14 @@ use smithay::wayland::compositor::{
 use smithay::wayland::dmabuf::{
     get_dmabuf, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
 };
-use smithay::wayland::drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState};
+use smithay::wayland::drm_syncobj::{
+    DrmSyncPoint, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
+};
 use smithay::wayland::viewporter::ViewportCachedState;
 use tracing::{debug, warn};
 
-use crate::gpu::{ImportedFrame, PendingReadback, Readback};
+use crate::app_frames::{BufferUse, EndedUse, SurfaceBuffers};
+use crate::gpu::{FramePixels, ImportedFrame, PendingReadback, Readback};
 
 use super::buffers::buffer_crop;
 use super::AppState;
@@ -51,11 +56,22 @@ pub(super) struct Gpu {
     next_job: u64,
     /// Readback job ids per surface, in commit order.
     pub(super) jobs_of_surface: HashMap<ObjectId, VecDeque<u64>>,
+    /// The dmabufs of each surface.
+    pub(super) surface_buffers: HashMap<ObjectId, SurfaceBuffers>,
+    /// How many commits each `wl_buffer` that is not given back is in use for.
+    uses: HashMap<ObjectId, usize>,
+    use_ended_tx: calloop::channel::Sender<EndedUse>,
+    /// Some buffers were destroyed, and what was made of them will be too.
+    has_destroyed: bool,
 }
 
 impl Gpu {
     /// Open the GPU selected by `mode` and advertise its dmabuf formats to clients.
-    pub(super) fn open(dh: &DisplayHandle, mode: &GpuMode) -> Result<Self> {
+    pub(super) fn open(
+        dh: &DisplayHandle,
+        loop_handle: &LoopHandle<'static, AppState>,
+        mode: &GpuMode,
+    ) -> Result<Self> {
         let mut dmabuf = DmabufState::new();
         let importer = match open_importer(dh, &mut dmabuf, mode) {
             Ok(Some(importer)) => Some(importer),
@@ -79,6 +95,14 @@ impl Gpu {
             .as_ref()
             .and_then(GpuImporter::syncobj_device)
             .map(|device| DrmSyncobjState::new::<AppState>(dh, device));
+        let (use_ended_tx, use_ended) = calloop::channel::channel();
+        loop_handle
+            .insert_source(use_ended, |event, _, state| {
+                if let calloop::channel::Event::Msg(ended) = event {
+                    state.end_buffer_use(ended);
+                }
+            })
+            .map_err(|err| anyhow::anyhow!("cannot hear when buffers are free: {err}"))?;
         Ok(Self {
             importer,
             trim_timer_armed: false,
@@ -87,7 +111,27 @@ impl Gpu {
             jobs: HashMap::new(),
             next_job: 0,
             jobs_of_surface: HashMap::new(),
+            surface_buffers: HashMap::new(),
+            uses: HashMap::new(),
+            use_ended_tx,
+            has_destroyed: false,
         })
+    }
+
+    /// Note that a commit shows `buffer`, until what this returns is dropped.
+    pub(super) fn use_buffer(
+        &mut self,
+        buffer: WlBuffer,
+        release_point: Option<DrmSyncPoint>,
+    ) -> BufferUse {
+        *self.uses.entry(buffer.id()).or_default() += 1;
+        BufferUse {
+            ended: Some(EndedUse {
+                buffer,
+                release_point,
+            }),
+            tell: self.use_ended_tx.clone(),
+        }
     }
 }
 
@@ -107,6 +151,40 @@ fn open_importer(
 }
 
 impl AppState {
+    /// Give a buffer back to its app, unless another commit still uses it.
+    fn end_buffer_use(&mut self, ended: EndedUse) {
+        let EndedUse {
+            buffer,
+            release_point,
+        } = ended;
+        if let Some(Err(err)) = release_point.map(|point| point.signal()) {
+            warn!(error = %err, "failed to signal explicit-sync release point");
+        }
+        if let Entry::Occupied(mut uses) = self.gpu.uses.entry(buffer.id()) {
+            *uses.get_mut() -= 1;
+            if *uses.get() == 0 {
+                uses.remove();
+                buffer.release();
+            }
+        }
+        if !buffer.is_alive() {
+            self.forget_destroyed_buffers();
+        }
+    }
+
+    /// Let go of what was made of buffers that were just destroyed, once they are gone.
+    pub(super) fn forget_destroyed_buffers(&mut self) {
+        if std::mem::replace(&mut self.gpu.has_destroyed, true) {
+            return;
+        }
+        self.loop_handle.insert_idle(|state| {
+            state.gpu.has_destroyed = false;
+            if let Some(gpu) = state.gpu.importer.as_mut() {
+                gpu.forget_destroyed();
+            }
+        });
+    }
+
     pub(super) fn ensure_gpu_trim_timer(&mut self) {
         if self.gpu.trim_timer_armed || self.gpu.importer.is_none() {
             return;
@@ -172,6 +250,7 @@ pub(super) struct ReadbackJob {
 /// State carried through the stages of one readback.
 struct ReadbackContext {
     id: u64,
+    surface: ObjectId,
     dmabuf: Dmabuf,
     crop: Option<Rectangle<f64, smithay::utils::Buffer>>,
     client: Client,
@@ -265,6 +344,7 @@ impl AppState {
         add_blocker(surface, ReadbackBlocker(released.clone()));
         let ctx = ReadbackContext {
             id,
+            surface: surface.id(),
             dmabuf: dmabuf.clone(),
             crop,
             client,
@@ -349,7 +429,8 @@ impl AppState {
         }
     }
 
-    /// Stage 2: queue the GPU copy, then (stage 3) map it once its fence signals.
+    /// Stage 2: use the buffer as it is, or else queue the GPU copy, then (stage 3) map it once its
+    /// fence signals.
     fn run_readback(&mut self, ctx: ReadbackContext) {
         debug!(id = ctx.id, "client rendering finished");
         let readback_res = {
@@ -357,6 +438,29 @@ impl AppState {
                 self.complete_readback(ctx, None);
                 return;
             };
+            let buffers = self
+                .gpu
+                .surface_buffers
+                .entry(ctx.surface.clone())
+                .or_default();
+            let in_place = if buffers.can_lend(&ctx.dmabuf) {
+                gpu.read_in_place(&ctx.dmabuf, ctx.crop)
+            } else {
+                Err("the app would have no buffer left")
+            };
+            let (known, lent) = buffers.counts();
+            match in_place {
+                Ok(frame) => {
+                    if let Some(frame) = frame.app_frame() {
+                        buffers.lend(frame);
+                    }
+                    debug!(id = ctx.id, known, lent, "reading client buffer in place");
+                    let frame = (frame.width, frame.height, FramePixels::Gpu(frame));
+                    self.complete_readback(ctx, Some(frame));
+                    return;
+                }
+                Err(reason) => debug!(id = ctx.id, known, lent, reason, "copying client buffer"),
+            }
             gpu.start_readback(&ctx.dmabuf, ctx.crop)
         };
         self.ensure_gpu_trim_timer();
@@ -474,7 +578,7 @@ impl AppState {
 
     /// Record the frame and let the held commit apply.
     fn complete_readback(&mut self, ctx: ReadbackContext, frame: Option<ImportedFrame>) {
-        debug!(id = ctx.id, "client buffer copied");
+        debug!(id = ctx.id, "client buffer taken in");
         if let Some(job) = self.gpu.jobs.get_mut(&ctx.id) {
             job.frame = frame;
         }

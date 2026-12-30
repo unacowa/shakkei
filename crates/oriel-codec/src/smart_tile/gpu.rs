@@ -221,6 +221,11 @@ impl SmartTileGpuEngine {
         self.supports_dmabuf
     }
 
+    /// The render node of the GPU, or its primary one without that.
+    pub(crate) fn drm_dev(&self) -> Option<u64> {
+        self.drm_dev_id
+    }
+
     /// Drive pending `wgpu` resource reclamation without blocking.
     #[inline]
     pub fn poll_device(&self) {

@@ -45,7 +45,7 @@ fn vram_scroll_at_changing_speed_stays_in_lockstep_and_predicts_steady_moves() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     // Text and a photo-like column under a fixed header; the header's tiles never change.
@@ -162,7 +162,7 @@ fn vram_rows_packed_in_parallel_match_serial_packing_byte_for_byte() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     // Per tile: solid, few colors, antialiased text, noise, or a gradient. The left half of
@@ -341,7 +341,7 @@ fn vram_static_ui_tile_beside_playing_video_settles_without_idle() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let make_frame = |video_seed: u32, ui_phase: u32| -> Vec<u8> {
@@ -525,7 +525,7 @@ fn vram_resident_gpu_texture_encoding_is_bit_exact_and_zero_cpu_buffer() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
 
@@ -777,7 +777,7 @@ fn partial_tile_half_and_quarter_res_zero_drift_across_cpu_and_all_gpus() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
 
@@ -873,7 +873,7 @@ fn vram_motion_at_the_top_left_edges_stays_in_lockstep() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     // Columns that move by different steps, so that the tiles look into the frame before.
@@ -999,7 +999,7 @@ fn interior_video_tiles_with_partial_subblocks_stay_on_gpu_batch() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         }
     };
@@ -1085,7 +1085,7 @@ fn rotating_video_does_not_trigger_false_scroll_mv_on_vram() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let upload = |bgra: &[u8]| {
@@ -1187,7 +1187,7 @@ fn panning_high_contrast_photo_at_q95_avoids_stale_near_skip_squares_on_vram() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let upload = |bgra: &[u8]| {
@@ -1324,7 +1324,7 @@ fn vram_scc_tile_in_half_res_video_cluster_does_not_overflow_qblocks() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let upload = |bgra: &[u8]| {
@@ -1434,7 +1434,7 @@ fn a_scrolled_photo_is_coded_once() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: held.then(|| Arc::new(()) as _),
         }
     };

@@ -84,7 +84,7 @@ struct IngestParams {
     rows: u32,
     crop_x: u32,
     crop_y: u32,
-    rb_swizzle: u32,
+    pixel_flags: u32,
     is_keyframe: u32,
 }
 
@@ -115,17 +115,23 @@ var<workgroup> wg_row_px: array<u32, 128>;
 var<workgroup> wg_top_left_px: u32;
 var<workgroup> wg_fast_slot: u32;
 
-fn load_tex_bgra(x: u32, y: u32, crop_x: u32, crop_y: u32, rb_swizzle: u32) -> u32 {
+// Red and blue are swapped.
+const PIXELS_RGBA: u32 = 1u;
+// The alpha means nothing.
+const PIXELS_OPAQUE: u32 = 2u;
+
+fn load_tex_bgra(x: u32, y: u32, crop_x: u32, crop_y: u32, pixel_flags: u32) -> u32 {
     let c = textureLoad(ingest_tex, vec2<i32>(i32(crop_x + x), i32(crop_y + y)), 0);
-    return pack_bgra(c, rb_swizzle);
+    return pack_bgra(c, pixel_flags);
 }
 
-fn pack_bgra(c: vec4<f32>, rb_swizzle: u32) -> u32 {
+fn pack_bgra(c: vec4<f32>, pixel_flags: u32) -> u32 {
     let r = u32(clamp(c.x * 255.0 + 0.5, 0.0, 255.0));
     let g = u32(clamp(c.y * 255.0 + 0.5, 0.0, 255.0));
     let b = u32(clamp(c.z * 255.0 + 0.5, 0.0, 255.0));
-    let a = u32(clamp(c.w * 255.0 + 0.5, 0.0, 255.0));
-    if (rb_swizzle != 0u) {
+    let is_opaque = (pixel_flags & PIXELS_OPAQUE) != 0u;
+    let a = select(u32(clamp(c.w * 255.0 + 0.5, 0.0, 255.0)), 255u, is_opaque);
+    if ((pixel_flags & PIXELS_RGBA) != 0u) {
         return r | (g << 8u) | (b << 16u) | (a << 24u);
     }
     return b | (g << 8u) | (r << 16u) | (a << 24u);
@@ -158,7 +164,7 @@ fn ingest_and_scan_vram(
             y0,
             ingest_params.crop_x,
             ingest_params.crop_y,
-            ingest_params.rb_swizzle,
+            ingest_params.pixel_flags,
         );
     }
     workgroupBarrier();
@@ -190,7 +196,7 @@ fn ingest_and_scan_vram(
                 y0 + row,
                 ingest_params.crop_x,
                 ingest_params.crop_y,
-                ingest_params.rb_swizzle,
+                ingest_params.pixel_flags,
             );
             if (px == 0u) {
                 wg_row_first[row] = cur_px;
@@ -713,7 +719,7 @@ struct VramPrepParams {
     mode: u32,
     prev_crop_x: u32,
     prev_crop_y: u32,
-    prev_rb_swizzle: u32,
+    prev_pixel_flags: u32,
     _pad: u32,
 }
 
@@ -906,7 +912,7 @@ fn prepare_vram_tile_mvs(
                     ),
                     0,
                 );
-                if (pack_bgra(c, prep_params.prev_rb_swizzle) != cp) {
+                if (pack_bgra(c, prep_params.prev_pixel_flags) != cp) {
                     diff = diff | 4u;
                 }
             }

@@ -52,7 +52,11 @@ A part that cannot say in a line what it must not know is a module, not a crate.
 
 ## The way of a picture
 
-commit → read back or map → composite → newest per window → encode → QUIC → decode → pace →
+commit → take in → composite → newest per window → encode → QUIC → decode → pace →
 newest per window → local commit. Popups go the same way: the control stream carries no
 pictures but cursors, so that keys and messages do not wait behind one. A picture can arrive
 before the message that opens its window, and waits for it in the client's mailbox. Each added step or thread switch costs latency: measure it.
+
+An app's GPU buffer is taken in where it is: the encoder reads the app's memory, and the app gets
+the buffer back when the last reader has dropped the frame. `gpu.rs` copies it first if the encoder
+cannot read it, or if the app would have no buffer left to draw in (`app_frames.rs`).

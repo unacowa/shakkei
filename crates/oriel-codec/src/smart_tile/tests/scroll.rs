@@ -695,7 +695,7 @@ fn smooth_scroll_antialiased_text_stays_crisp_with_near_mv_skip_and_converges_lo
             crop_x: 0,
             crop_y: 0,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: None,
         };
         let upload = |src: &[u8]| {
@@ -881,7 +881,7 @@ fn text_leaves_no_specks_where_the_page_is_plain_after_a_jump_on_vram() {
         width: size.0,
         height: size.1,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let mut enc = SmartTileEncoder::new();

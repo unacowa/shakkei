@@ -14,6 +14,8 @@ mod color;
 mod compression;
 mod dct;
 mod decode;
+#[cfg(feature = "gpu-encoder")]
+pub mod dmabuf;
 mod encode;
 mod format;
 #[cfg(feature = "gpu-encoder")]

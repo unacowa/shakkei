@@ -415,7 +415,7 @@ fn chunked_gpu_batch_roundtrip_matches_serial_decode_and_rejects_nested() {
         width: w,
         height: h,
         rb_swizzle: false,
-        external_memory: false,
+        memory: vram::FrameMemory::Private,
         hold: None,
     };
     let make_frame = |step: u32| -> Vec<u8> {
