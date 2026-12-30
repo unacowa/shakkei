@@ -74,6 +74,7 @@ fn solve_cfl_q6(sum_yy: i32, sum_yc: i32) -> i32 {
 
 // ---------------------------------------------------------------------------
 // Kernel 1: Ingest `texture_2d<f32>` (cropped) -> `cur_bgra` + Dirty/Opaque/Solid Scan
+// One workgroup for each tile in `ingest_tiles`.
 // ---------------------------------------------------------------------------
 
 struct IngestParams {
@@ -99,6 +100,7 @@ struct ScanOutBuffer {
 @group(0) @binding(3) var<storage, read_write> ingest_cur_bgra: array<u32>;
 @group(0) @binding(4) var<storage, read_write> ingest_scan_out: ScanOutBuffer;
 @group(0) @binding(5) var<storage, read_write> ingest_fast_extract: array<u32>;
+@group(0) @binding(6) var<storage, read> ingest_tiles: array<u32>;
 
 var<workgroup> wg_scan_dirty: atomic<u32>;
 var<workgroup> wg_scan_sb_dirty: atomic<u32>;
@@ -134,11 +136,7 @@ fn ingest_and_scan_vram(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let tidx = wid.x;
-    let total_tiles = ingest_params.cols * ingest_params.rows;
-    if (tidx >= total_tiles) {
-        return;
-    }
+    let tidx = ingest_tiles[wid.x];
     let tx = tidx % ingest_params.cols;
     let ty = tidx / ingest_params.cols;
     let x0 = tx * 64u;

@@ -72,9 +72,10 @@ impl WindowVideoEncoder {
         quality: u8,
     ) -> Result<EncodedFrame> {
         match (self, pixels) {
-            // The VRAM scan compares every tile on the GPU, so damage would save it little.
             (Self::SmartTile(enc), FramePixels::Gpu(gpu_handle)) => {
-                let pkt = enc.encode_gpu_texture(&gpu_handle.as_texture_frame(), quality)?;
+                let frame = gpu_handle.as_texture_frame();
+                let rects = damage.clipped_rects(width, height);
+                let pkt = enc.encode_gpu_texture_with_damage(&frame, quality, rects.as_deref())?;
                 Ok(EncodedFrame {
                     pts_ns,
                     width,

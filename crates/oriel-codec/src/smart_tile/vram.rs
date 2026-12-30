@@ -244,6 +244,7 @@ impl VramPipelines {
                 bgl_storage(3, false),
                 bgl_storage(4, false),
                 bgl_storage(5, false),
+                bgl_storage(6, true),
             ],
         });
         let ingest_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -704,6 +705,9 @@ impl ExportedDmabufTexture {
 /// and every live dmabuf makes each GPU submission slightly more expensive.
 const INGEST_BG_CACHE_LEN: usize = 4;
 
+/// Fewer changed tiles than this are never searched for a scroll (as in `vram.wgsl`).
+pub const SCROLL_MIN_TILES: usize = 12;
+
 /// Words behind the line summaries in `scroll_buf` for the scroll checks' results.
 const SCROLL_CHECK_WORDS: usize = 12;
 
@@ -912,8 +916,12 @@ pub struct VramWindowState {
     prev_frame: Option<GpuTextureFrame>,
 
     tiles_capacity: usize,
+    /// The tiles to scan, and those last written to it.
+    scan_list_buf: Option<wgpu::Buffer>,
+    last_scan_list: Vec<u8>,
     scan_buf: Option<wgpu::Buffer>,
     scan_staging: Option<wgpu::Buffer>,
+    /// `SCAN_FLAG_*` and colour of every tile of the last frame, or 0 if it was not scanned.
     scan_host: Vec<u32>,
 
     scroll_capacity_u32: usize,
@@ -1068,6 +1076,8 @@ impl VramWindowState {
             ref_buf: None,
             prev_ref_buf: None,
             tiles_capacity: 0,
+            scan_list_buf: None,
+            last_scan_list: Vec::new(),
             scan_buf: None,
             scan_staging: None,
             scan_host: Vec::new(),
@@ -1182,6 +1192,13 @@ impl VramWindowState {
         if self.tiles_capacity < total_tiles || shrink_tiles {
             let cap = total_tiles.next_power_of_two().max(256);
             let bytes = ((2 + cap * 2) * 4) as u64;
+            self.scan_list_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vram_scan_list_buf"),
+                size: (cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.last_scan_list.clear();
             self.scan_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vram_scan_buf"),
                 size: bytes,
@@ -1419,9 +1436,13 @@ impl VramWindowState {
     /// Pass 1: Ingest `GpuTextureFrame` into `cur_buf`, scan dirty/opaque/solid tiles,
     /// optimistically extract up to `FAST_UI_MAX_TILES` non-solid UI tiles, and optionally
     /// compute scroll hashes/profiles in the same GPU submit.
+    ///
+    /// Only the `tiles` are read. The others must have the pixels of the frame before, and be exact
+    /// in the reference.
     pub fn ingest_and_scan(
         &mut self,
         frame: &GpuTextureFrame,
+        tiles: &[u32],
         is_keyframe: bool,
         probe_scroll: bool,
         enable_fast_ui: bool,
@@ -1439,7 +1460,14 @@ impl VramWindowState {
         let cols = frame.width.div_ceil(TILE_SIZE);
         let rows = frame.height.div_ceil(TILE_SIZE);
         let total_tiles = (cols * rows) as usize;
-        let do_scroll = probe_scroll && !is_keyframe && frame.width >= 192 && frame.height >= 192;
+        if tiles.iter().any(|&t| t as usize >= total_tiles) {
+            return None;
+        }
+        let do_scroll = probe_scroll
+            && !is_keyframe
+            && frame.width >= 192
+            && frame.height >= 192
+            && tiles.len() >= SCROLL_MIN_TILES;
         let do_fast_ui = enable_fast_ui && !is_keyframe;
         self.yuv_staging
             .extend(self.yuv_ready.take().map(|(_, copy)| copy));
@@ -1469,6 +1497,14 @@ impl VramWindowState {
             &self.ingest_uniform,
             &mut self.last_ingest_uniform,
             bytemuck::bytes_of(&ingest_uni),
+        );
+
+        let scan_list_buf = self.scan_list_buf.as_ref()?;
+        write_uniform_if_changed(
+            queue,
+            scan_list_buf,
+            &mut self.last_scan_list,
+            bytemuck::cast_slice(tiles),
         );
 
         let ref_buf = self.ref_buf.as_ref()?;
@@ -1521,6 +1557,10 @@ impl VramWindowState {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: fast_ex_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: scan_list_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -1608,7 +1648,7 @@ impl VramWindowState {
             });
             cpass.set_pipeline(&pipes.ingest_pipeline);
             cpass.set_bind_group(0, &ingest_bg, &[]);
-            cpass.dispatch_workgroups(total_tiles as u32, 1, 1);
+            cpass.dispatch_workgroups(tiles.len() as u32, 1, 1);
 
             if let Some(ref sbg) = scroll_bg {
                 cpass.set_bind_group(0, sbg, &[]);
@@ -1733,7 +1773,10 @@ impl VramWindowState {
             let dc = words[0] as usize;
             let fc = words[1] as usize;
             self.scan_host.clear();
-            self.scan_host.extend_from_slice(&words[2..]);
+            self.scan_host.resize(total_tiles * 2, 0);
+            for t in tiles.iter().map(|&t| t as usize * 2) {
+                self.scan_host[t..t + 2].copy_from_slice(&words[2 + t..4 + t]);
+            }
             (dc, fc)
         };
         scan_staging.unmap();
@@ -1743,7 +1786,7 @@ impl VramWindowState {
             // A wrong move costs far more than an H.264 picture.
             let max_rest = if self.strict_scroll { 30 } else { 65 };
             let t_search = std::time::Instant::now();
-            let candidate = if dirty_count >= 12 {
+            let candidate = if dirty_count >= SCROLL_MIN_TILES {
                 let mapped = scroll_staging
                     .slice(0..scroll_bytes)
                     .get_mapped_range()

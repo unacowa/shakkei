@@ -681,3 +681,49 @@ async fn run_window_video_pipeline(
     // Dropping the stream finishes it.
     let _ = pipeline.run(&notify).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::damage::DamageRect;
+
+    #[tokio::test]
+    async fn a_frame_has_the_damage_of_those_skipped_before_it() {
+        let rect = |x: i32| DamageRect::new((x, 0).into(), (4, 4).into());
+        let part = |x: i32| FrameDamage::Rects(vec![rect(x)]);
+        let damage_after = |frames: Vec<(u32, FrameDamage)>| {
+            let pipeline = WindowVideoPipeline {
+                window_id: 1,
+                link_rate: Arc::default(),
+                latest_frame: Arc::default(),
+                notify: Arc::default(),
+                ack_tx: watch::channel(0).0,
+                resizing: Arc::default(),
+                task: tokio::spawn(async {}),
+            };
+            for (width, damage) in frames {
+                pipeline.push_frame(RawVideoFrame {
+                    captured_pts_ns: 0,
+                    width,
+                    height: 50,
+                    logical_width: width,
+                    logical_height: 50,
+                    geometry: FrameRect::full(width, 50),
+                    input_bounds: FrameRect::full(width, 50),
+                    opaque: FrameRect::NONE,
+                    pixels: FramePixels::Cpu(Arc::default()),
+                    damage,
+                });
+            }
+            let newest = pipeline.latest_frame.lock().unwrap().take();
+            newest.map(|frame| frame.damage)
+        };
+        let all = FrameDamage::Rects(vec![rect(0), rect(10), rect(20)]);
+        let small = vec![(100, part(0)), (100, part(10)), (100, part(20))];
+        assert_eq!(damage_after(small), Some(all));
+        let after_whole = vec![(100, FrameDamage::Full), (100, part(0))];
+        assert_eq!(damage_after(after_whole), Some(FrameDamage::Full));
+        let resized = vec![(90, part(0)), (100, part(0))];
+        assert_eq!(damage_after(resized), Some(FrameDamage::Full));
+    }
+}

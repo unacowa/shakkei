@@ -14,8 +14,8 @@ use crate::smart_tile::encode::picture::PictureTile;
 use crate::smart_tile::encode::screen::{classify_cpu_tile, write_solid_tile, CPU_SCAN_SCC};
 use crate::smart_tile::encode::tile::{moved_from, DirtyTile, TilePolicy};
 use crate::smart_tile::encode::track::{
-    remap_tiles_preserve_overlap, TileFidelity, TileTrack, MOTION_STREAK_THRESHOLD, MOTION_WINDOW,
-    SPECTRAL_BURST_MIN_TILES,
+    damaged_tile_mask, remap_tiles_preserve_overlap, TileFidelity, TileTrack,
+    MOTION_STREAK_THRESHOLD, MOTION_WINDOW, SPECTRAL_BURST_MIN_TILES,
 };
 use crate::smart_tile::encode::vram_pack::{
     pack_vram_chunks, pack_vram_rows, pack_vram_tiles, PackOutput, ScannedTile, VramPackInput,
@@ -35,6 +35,11 @@ const SHARPEN_TILES_PER_FRAME: usize = 250;
 
 /// Fewer changed tiles than this are never sent as an H.264 picture.
 const H264_MIN_TILES: usize = 64;
+
+/// Whether changes of `num_changed` tiles are enough for an H.264 picture.
+fn fills_a_picture(num_changed: usize, num_tiles: usize) -> bool {
+    num_changed >= H264_MIN_TILES && num_changed * 4 >= num_tiles
+}
 
 impl SmartTilePacket {
     /// This packet appended to the picture of the same frame, if there is one.
@@ -124,13 +129,25 @@ struct VramPlan {
 }
 
 impl SmartTileEncoder {
-    /// Encode a GPU-resident `GpuTextureFrame` (`Dmabuf` window) directly in VRAM without copying
-    /// full window framebuffers to CPU memory. Falls back to `read_to_cpu_bgra` only if GPU
-    /// compute is disabled (`FORCE_DISABLE_GPU`) or VRAM allocation fails.
+    /// [`Self::encode_gpu_texture_with_damage`] for a frame that may differ anywhere.
     pub fn encode_gpu_texture(
         &mut self,
         frame: &vram::GpuTextureFrame,
         quality: u8,
+    ) -> Result<SmartTilePacket> {
+        self.encode_gpu_texture_with_damage(frame, quality, None)
+    }
+
+    /// Encode a GPU-resident `GpuTextureFrame` (`Dmabuf` window) directly in VRAM without copying
+    /// full window framebuffers to CPU memory. Falls back to `read_to_cpu_bgra` only if GPU
+    /// compute is disabled (`FORCE_DISABLE_GPU`) or VRAM allocation fails.
+    ///
+    /// `damage` is as for [`Self::encode_with_damage`]. After an error it must be `None`.
+    pub fn encode_gpu_texture_with_damage(
+        &mut self,
+        frame: &vram::GpuTextureFrame,
+        quality: u8,
+        damage: Option<&[(u32, u32, u32, u32)]>,
     ) -> Result<SmartTilePacket> {
         let size = (frame.width, frame.height);
         if size.0 == 0 || size.1 == 0 {
@@ -142,13 +159,14 @@ impl SmartTileEncoder {
         let now = self.now();
         let had_source = self.vram_resident;
         let start = self.start_vram_frame(now, frame, quality);
-        let Some(scan) = self.scan_frame(now, frame, start, had_source) else {
+        let to_scan = self.tiles_to_scan(damage.filter(|_| had_source && !start.is_keyframe));
+        let Some(scan) = self.scan_frame(now, frame, start, had_source, &to_scan) else {
             return self.encode_read_back(frame, quality);
         };
         let t_scanned = Instant::now();
         let is_fast = self.note_speed(now, start, scan.frame_mv);
         let mut changed = self.find_changed_vram_tiles(now, start, &scan);
-        let could_scroll = !start.is_keyframe && changed.len() >= 12;
+        let could_scroll = !start.is_keyframe && changed.len() >= vram::SCROLL_MIN_TILES;
         let frame_mv = scan.frame_mv.filter(|_| could_scroll);
         self.note_scroll(could_scroll, frame_mv.is_some());
 
@@ -282,13 +300,26 @@ impl SmartTileEncoder {
         start
     }
 
-    /// Compare the frame with the one before on the GPU. Returns `None` if that failed.
+    /// The tiles that may have changed, and those that the client does not have exactly: the rest
+    /// of the frame is as the scan before left it, so scanning it would find nothing.
+    fn tiles_to_scan(&self, damage: Option<&[(u32, u32, u32, u32)]>) -> Vec<u32> {
+        let cols = self.width.div_ceil(TILE_SIZE) as usize;
+        let rows = self.height.div_ceil(TILE_SIZE) as usize;
+        let damaged = damage.map(|d| damaged_tile_mask(d, self.width, self.height, cols, rows));
+        let is_scanned =
+            |&t: &usize| damaged.as_ref().is_none_or(|d| d[t]) || self.tiles[t].is_lossy();
+        let tiles = (0..self.tiles.len()).filter(is_scanned);
+        tiles.map(|t| t as u32).collect()
+    }
+
+    /// Compare the tiles `to_scan` with the frame before on the GPU. Returns `None` if that failed.
     fn scan_frame(
         &mut self,
         now: Instant,
         frame: &vram::GpuTextureFrame,
         start: FrameStart,
         has_source: bool,
+        to_scan: &[u32],
     ) -> Option<Scan> {
         // The scan reads the reference for the fast path, but it may still lack H.264 pictures.
         let allow_fast_ui = !start.is_keyframe
@@ -298,17 +329,18 @@ impl SmartTileEncoder {
         let all = start.is_keyframe && !start.preserve_overlap;
         let vram_state = self.vram_state.as_mut()?;
         vram_state.strict_scroll = self.pictures.enabled;
+        let may_be_picture = !start.is_keyframe && fills_a_picture(to_scan.len(), self.tiles.len());
         vram_state.expect_picture = self
             .pictures
             .last
-            .filter(|t| !start.is_keyframe && now.duration_since(*t) < MOTION_WINDOW)
+            .filter(|t| may_be_picture && now.duration_since(*t) < MOTION_WINDOW)
             .map(|_| self.pictures.in_fast_scroll);
         if !self.pictures.tiles.is_empty() {
             vram_state.mark_reference_stale();
         }
         let t_start = Instant::now();
         let (words, frame_mv, pixels) =
-            vram_state.ingest_and_scan(frame, all, !start.is_keyframe, allow_fast_ui)?;
+            vram_state.ingest_and_scan(frame, to_scan, all, !start.is_keyframe, allow_fast_ui)?;
         let scan = Scan {
             words: words.to_vec(),
             frame_mv,
@@ -419,8 +451,7 @@ impl SmartTileEncoder {
             && !start.is_keyframe
             && !self.resizing
             && (!scrolls || is_fast)
-            && num_opaque >= H264_MIN_TILES
-            && num_opaque * 4 >= self.tiles.len()
+            && fills_a_picture(num_opaque, self.tiles.len())
     }
 
     /// Send `changed` as an H.264 picture, and leave in it what does not fit into one.

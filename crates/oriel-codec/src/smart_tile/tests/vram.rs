@@ -1504,3 +1504,191 @@ fn a_scrolled_photo_is_coded_once() {
         assert!(once * 3 < again * 2, "{once} bytes instead of {again}");
     }
 }
+
+/// Any change of a window, with the rectangles an app would name, looks the same to the client
+/// whether the encoder scans only those or everything: the packets are the same bytes. Some frames
+/// are skipped, and the next one then has their damage too.
+#[test]
+fn vram_scan_of_the_damage_finds_all_that_a_full_scan_does() {
+    type Rects = Vec<(u32, u32, u32, u32)>;
+
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping damage scan test: no wgpu adapter available");
+        return;
+    };
+    let texture = |bgra: &[u8], (w, h): (u32, u32)| {
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("damaged_tex"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        engine.queue().write_texture(
+            texture.as_image_copy(),
+            bgra,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+            hold: Some(Arc::new(()) as _),
+        }
+    };
+    let run = |seed: u64, h264: bool| {
+        let mut state = seed;
+        let mut rng = move |below: u32| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005) + 1_442_695_040_888_963_407;
+            (state >> 33) as u32 % below
+        };
+        let mut size = (1100u32, 830u32);
+        let mut page = vec![250u8; (size.0 * size.1 * 4) as usize];
+        let [mut by_damage, mut by_scan] = [(); 2].map(|()| {
+            let mut enc = SmartTileEncoder::new();
+            enc.set_h264(h264);
+            enc.test_clock = Some(Instant::now());
+            enc
+        });
+        by_scan.test_clock = by_damage.test_clock;
+        let mut dec = SmartTileDecoder::new();
+        let mut skipped: Rects = Vec::new();
+        let (mut num_small, mut num_scrolls) = (0, 0);
+        // What goes on, and for how many frames more.
+        let (mut scene, mut rest) = (0, 0);
+        let mut caret = (0, 0);
+        for step in 0..160 {
+            if rest == 0 {
+                (scene, rest) = (rng(8), 1 + rng(9));
+                caret = (rng(size.0 - 40), rng(size.1 - 40));
+            }
+            rest -= 1;
+            let (w, h) = size;
+            let row = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+            let mut damage: Rects = Vec::new();
+            match scene {
+                // Typing, or a caret that blinks.
+                0..=2 => {
+                    let (x, y) = (caret.0.min(w - 12), caret.1);
+                    let ink = [0, 120, 250][rng(3) as usize];
+                    for y in y..y + 16 {
+                        page[row(x, y)..row(x + 2 + y % 7, y)].fill(ink);
+                    }
+                    caret.0 = x + 9 * u32::from(scene > 0);
+                    damage.push((x, y, 12, 16));
+                }
+                // Several places at once, some with alpha, some with more damage than change.
+                3 => {
+                    for _ in 0..1 + rng(4) {
+                        let (rw, rh) = (1 + rng(300), 1 + rng(200));
+                        let (x, y) = (rng(w - rw), rng(h - rh));
+                        let (value, noise) = (rng(256) as u8, 1 + rng(60));
+                        for py in y..y + rh / 2 {
+                            for px in page[row(x, py)..row(x + rw, py)].as_chunks_mut::<4>().0 {
+                                *px = [value; 4];
+                                px[1] = value.saturating_sub(rng(noise) as u8);
+                            }
+                        }
+                        damage.push((x, y, rw, rh));
+                    }
+                }
+                // Text scrolls in a part of the window.
+                4 | 5 => {
+                    let (y0, by) = (64 + rng(2), 12);
+                    for y in y0..h - by {
+                        page.copy_within(row(100, y + by)..row(w - 50, y + by), row(100, y));
+                    }
+                    for y in h - by..h {
+                        for x in (100..w - 50).step_by(4) {
+                            let ink = [20, 250][(rng(3) / 2) as usize];
+                            page[row(x, y)..row(x + 2, y)].fill(ink);
+                        }
+                    }
+                    damage.push((100, y0, w - 150, h - y0));
+                }
+                // Another page.
+                6 => {
+                    rest = 0;
+                    let cell = 3 + rng(20);
+                    for (i, px) in page.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (x, y) = (i as u32 % w, i as u32 / w);
+                        let v = (x / cell).wrapping_mul(7919) ^ (y / cell).wrapping_mul(104_729);
+                        *px = [v as u8, (v >> 3) as u8, (x / 5) as u8, 255];
+                    }
+                    damage.push((0, 0, i32::MAX as u32, i32::MAX as u32));
+                }
+                // Nothing at all, or another size.
+                _ => {
+                    if rest == 0 && rng(2) == 0 {
+                        size = (900 + rng(300), 700 + rng(200));
+                        page = vec![rng(256) as u8; (size.0 * size.1 * 4) as usize];
+                        skipped.clear();
+                    }
+                }
+            }
+            if rng(5) == 0 {
+                skipped.append(&mut damage);
+                continue;
+            }
+            damage.append(&mut skipped);
+
+            let pause = [16, 16, 16, 60, 400][rng(5) as usize];
+            by_damage.advance_test_clock(Duration::from_millis(pause));
+            by_scan.test_clock = by_damage.test_clock;
+            let frame = texture(&page, size);
+            let quality = [90, 90, 60, 25][rng(4) as usize];
+            let pkt = by_damage
+                .encode_gpu_texture_with_damage(&frame, quality, Some(&damage))
+                .unwrap();
+            let full = by_scan.encode_gpu_texture(&frame, quality).unwrap();
+            let case = format!("seed {seed}, h264 {h264}, step {step}, scene {scene}");
+            assert!(pkt.payload == full.payload, "other packet: {case}");
+            num_small += u32::from(!pkt.is_keyframe && pkt.dirty_tiles < 12);
+            num_scrolls += u32::from(pkt.had_copy_rect);
+            let mut shown = dec.decode(size.0, size.1, &pkt.payload).unwrap().to_vec();
+            if rng(4) != 0 {
+                continue;
+            }
+            let max_tiles = [3, 4096][rng(2) as usize];
+            for _ in 0..[2, 4096][rng(2) as usize] {
+                let pkt = by_damage.encode_lossless_refresh(max_tiles, 1 << 20);
+                let full = by_scan.encode_lossless_refresh(max_tiles, 1 << 20);
+                let payload = pkt.map(|p| p.payload);
+                assert!(
+                    payload == full.map(|p| p.payload),
+                    "other refresh after {case}"
+                );
+                let Some(payload) = payload else {
+                    assert!(shown == page, "not exact after {case}");
+                    break;
+                };
+                shown = dec.decode(size.0, size.1, &payload).unwrap().to_vec();
+            }
+        }
+        assert!(num_small > 25, "only {num_small} small changes");
+        assert!(num_scrolls > 3, "only {num_scrolls} scrolls");
+    };
+    for seed in 1..=2 {
+        run(seed, false);
+        run(seed, true);
+    }
+}
