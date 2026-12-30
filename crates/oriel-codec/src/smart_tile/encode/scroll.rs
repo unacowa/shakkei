@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
+use crate::smart_tile::encode::tile::DirtyTile;
 use crate::smart_tile::pixels::CopyRectOp;
 
 /// The move that most lines made, with their number. Of several the shortest, as lines that repeat
@@ -76,6 +77,15 @@ fn hash_col_strip(
         y += step;
     }
     (h, uniform)
+}
+
+/// Whether tiles changed in three rows on end. To look for a scroll takes long, and what changes
+/// in fewer rows is rather a line of text that is being typed, together with a status bar.
+pub(crate) fn is_taller_than_text(changed: &[DirtyTile]) -> bool {
+    let has_row = |ty: usize| changed.binary_search_by_key(&ty, |t| t.1).is_ok();
+    changed
+        .iter()
+        .any(|&(_, ty, ..)| has_row(ty + 1) && has_row(ty + 2))
 }
 
 /// Detect a dominant vertical or horizontal scroll sub-rectangle between `prev` and `cur`, given

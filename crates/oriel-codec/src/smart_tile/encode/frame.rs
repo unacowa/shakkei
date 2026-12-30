@@ -59,7 +59,7 @@ pub(super) fn tile_at((width, height): (u32, u32), tx: usize, ty: usize) -> Dirt
 }
 
 /// All tiles of a frame, row by row.
-pub(super) fn all_tiles(size: (u32, u32)) -> impl Iterator<Item = DirtyTile> {
+pub(in crate::smart_tile) fn all_tiles(size: (u32, u32)) -> impl Iterator<Item = DirtyTile> {
     let cols = size.0.div_ceil(TILE_SIZE) as usize;
     let rows = size.1.div_ceil(TILE_SIZE) as usize;
     (0..rows).flat_map(move |ty| (0..cols).map(move |tx| tile_at(size, tx, ty)))

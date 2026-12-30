@@ -18,7 +18,7 @@ use crate::smart_tile::vram;
 pub(super) mod choose;
 mod cpu_frame;
 mod dct;
-mod frame;
+pub(super) mod frame;
 #[cfg(feature = "gpu-encoder")]
 pub(super) mod gpu_batch;
 #[cfg(feature = "gpu-encoder")]

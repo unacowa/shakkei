@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use crate::smart_tile::compression::decompress_lz4_bounded;
 use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::encode::frame::all_tiles;
 use crate::smart_tile::encode::refresh::{
     RefreshStage, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES,
 };
-use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
+use crate::smart_tile::encode::scroll::{detect_scroll_in_changed_columns, is_taller_than_text};
 use crate::smart_tile::encode::track::damaged_tile_mask;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::track::TileFidelity;
@@ -74,6 +75,22 @@ fn encode_with_damage_compares_only_damaged_tiles() {
     // No damage: nothing is encoded.
     let pkt = enc.encode_with_damage(w, h, &frame, 90, Some(&[]));
     assert_eq!(pkt.dirty_tiles, 0);
+}
+
+#[test]
+fn a_scroll_is_looked_for_in_three_rows_on_end() {
+    let may_scroll = |rows: &[usize]| {
+        let changed: Vec<_> = all_tiles((3840, 2160))
+            .filter(|&(tx, ty, ..)| tx < 9 && rows.contains(&ty))
+            .collect();
+        is_taller_than_text(&changed)
+    };
+    // A highlighted line of text with a status bar, wherever they meet the tiles.
+    assert!(!may_scroll(&[1, 2, 32, 33]));
+    assert!(!may_scroll(&[0, 33]));
+    assert!(!may_scroll(&[]));
+    assert!(may_scroll(&[1, 2, 3]));
+    assert!(may_scroll(&[0, 5, 31, 32, 33]));
 }
 
 /// Two parts of the window moved, by as many lines each.

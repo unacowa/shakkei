@@ -12,7 +12,7 @@ use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
 use crate::smart_tile::encode::lossless::write_lossless_refinement_tile;
 use crate::smart_tile::encode::motion::tile_equals;
 use crate::smart_tile::encode::refresh::SETTLED_REFINE_MAX_RAW_BYTES;
-use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
+use crate::smart_tile::encode::scroll::{detect_scroll_in_changed_columns, is_taller_than_text};
 use crate::smart_tile::encode::tile::{encode_tiles, DirtyTile, TileBand, TileOutput, TilePolicy};
 use crate::smart_tile::encode::track::{
     damaged_tile_mask, remap_tiles_preserve_overlap, TileFidelity, TileTrack,
@@ -314,7 +314,8 @@ impl SmartTileEncoder {
         start: FrameStart,
         changed: &[DirtyTile],
     ) -> Option<(i16, i16)> {
-        let could_scroll = !start.is_keyframe && changed.len() >= 12;
+        let could_scroll =
+            !start.is_keyframe && changed.len() >= 12 && is_taller_than_text(changed);
         // After some frames without a scroll, as in a video, look for one only now and then.
         let looks = could_scroll && !(3..10).contains(&self.no_scroll_streak);
         let frame_mv = looks
