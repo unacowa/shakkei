@@ -10,7 +10,7 @@ made for desktop work (browsers, editors, terminals, CAD), not for games.
 - Apps keep running when you disconnect, close the laptop or change networks, and their windows
   come back when you connect again.
 - Small changes and scrolling go as exact tiles (SmartTile), large changes as H.264.
-- Clipboard, drag and drop, notifications, sound, microphone and input methods work across the two.
+- Clipboard, drag and drop, notifications, sound, microphone, cameras and input methods work across the two.
 - One server per Unix user, which acts as that user's graphical session.
 
 ## Status
@@ -152,6 +152,11 @@ stream_limit_mbs = 0     # MB/s for windows (0: no limit)
 transfer_limit_mbs = 0   # MB/s for copied and dragged files, each way (0: no limit)
 camera = false           # let remote apps use the cameras of this computer
 ```
+
+With `camera`, each camera of the client appears in the session under its own name, as a PipeWire
+camera. It is open only while an app there uses it. Browsers look for PipeWire cameras when told
+to: Chrome with `--enable-features=WebRtcPipeWireCamera`, Firefox with
+`media.webrtc.camera.allow-pipewire` in `about:config`.
 
 ### Security model
 
