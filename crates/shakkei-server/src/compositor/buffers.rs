@@ -14,10 +14,12 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Rectangle, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, with_states, CompositorClientState, CompositorHandler, CompositorState,
+    add_pre_commit_hook, get_role, with_states, BufferAssignment, CompositorClientState,
+    CompositorHandler, CompositorState, SurfaceAttributes,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
+use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::xwayland::XWaylandClientData;
@@ -80,17 +82,14 @@ impl CompositorHandler for AppState {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.popups.commit(surface);
+        self.forget_removed_cursor(surface);
 
         let state = with_states(surface, |states| {
             let (buffer, damage, scale, transform) = {
-                let mut attrs = states
-                    .cached_state
-                    .get::<smithay::wayland::compositor::SurfaceAttributes>();
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
                 let buffer = match current.buffer.take() {
-                    Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(buf)) => {
-                        Some(buf)
-                    }
+                    Some(BufferAssignment::NewBuffer(buf)) => Some(buf),
                     _ => None,
                 };
                 // Drained on every commit: smithay appends each commit's damage to the
@@ -284,6 +283,19 @@ impl AppState {
             .get_mut(id)
             .map(|state| std::mem::replace(&mut state.pending, FrameDamage::empty()))
             .unwrap_or(FrameDamage::Full)
+    }
+
+    /// If `surface` is a cursor and this commit takes its picture away, forget the picture.
+    /// Windows and popups are unmapped where they lose theirs.
+    fn forget_removed_cursor(&mut self, surface: &WlSurface) {
+        let removed = get_role(surface) == Some(CURSOR_IMAGE_ROLE)
+            && with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                matches!(attrs.current().buffer, Some(BufferAssignment::Removed))
+            });
+        if removed {
+            self.forget_surface_buffer(&surface.id());
+        }
     }
 
     /// Drop the stored frame of the surface `id` and everything derived from it.

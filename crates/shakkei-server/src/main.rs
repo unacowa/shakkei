@@ -27,6 +27,8 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 /// How long the server's end waits for the compositor to let go of the GPU and the apps.
 const COMPOSITOR_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the server's end waits for the clients to hear of it.
+const GOODBYE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// TTL for single-use tokens minted via `attach` / control socket.
 const ATTACH_TOKEN_TTL: Duration = Duration::from_secs(60);
@@ -528,7 +530,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     let mut compositor_runs = true;
     let server_res = tokio::select! {
         res = quic::run_server(
-            endpoint,
+            endpoint.clone(),
             server_creds,
             comp_handle,
             event_rx,
@@ -578,6 +580,10 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         let _ = std::fs::remove_file(&control_sock);
     }
     drop(session_guard);
+    // Last, so that a client that asks for the server again finds that it has ended. Without
+    // this it would wait for a lost link to come back.
+    endpoint.close(0u32.into(), b"server ended");
+    let _ = tokio::time::timeout(GOODBYE_TIMEOUT, endpoint.wait_idle()).await;
 
     server_res
 }

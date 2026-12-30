@@ -73,8 +73,8 @@ impl AppState {
                     self.emit_cursor_bitmap(of, surface);
                     return;
                 }
-                // Until it has a picture.
-                (true, "default")
+                // Without a picture it shows nothing, which is how GTK hides the cursor.
+                (false, "")
             }
         };
         if let Some(cursor) = self.cursor_mut(of) {
@@ -92,6 +92,16 @@ impl AppState {
     /// Tell clients what `surface`, the cursor of `of`, shows, if that changed.
     fn emit_cursor_bitmap(&mut self, of: CursorOf, surface: &WlSurface) {
         let Some(&(width, height, ref pixels)) = self.buffers.frames.get(&surface.id()) else {
+            // The app took the picture away.
+            let had_picture = self
+                .cursor_mut(of)
+                .is_some_and(|cursor| cursor.last_bitmap.take().is_some());
+            if had_picture {
+                self.send_cursor_shape(of, false, "");
+                if of == CursorOf::Pointer {
+                    self.emit_emulated_tablet_cursor_update(false, "");
+                }
+            }
             return;
         };
         if width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM {

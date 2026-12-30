@@ -14,7 +14,10 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::drm::control::Device as _;
-use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Display, Resource as _};
+use smithay::wayland::compositor::give_role;
+use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
 use tokio::sync::mpsc;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
@@ -594,6 +597,43 @@ fn a_client_that_connects_later_is_told_the_cursor() {
     let [CompositorEvent::CursorUpdate { visible: false, .. }] = &snapshot[..] else {
         panic!("expected the last cursor alone, got {snapshot:?}");
     };
+}
+
+/// GTK hides the cursor this way.
+#[test]
+fn a_cursor_without_a_picture_is_hidden() {
+    let mut session = Session::new();
+    let mut app = session.app();
+    let qh = app.queue.handle();
+    let (_window, window_id) = session.window(&mut app);
+    let cursor = app.seen.compositor.as_ref().unwrap();
+    let cursor = cursor.create_surface(&qh, ());
+    session.exchange(&mut app);
+    let window = &session.state.windows[&window_id].window;
+    let client = window.toplevel().unwrap().wl_surface().client().unwrap();
+    let ours: WlSurface = client
+        .object_from_protocol_id(&session.display.handle(), cursor.id().protocol_id())
+        .unwrap();
+    give_role(&ours, CURSOR_IMAGE_ROLE).unwrap();
+    session.told();
+
+    let hidden = |told: &[CompositorEvent]| {
+        matches!(told, [CompositorEvent::CursorUpdate { visible: false, .. }])
+    };
+    let shown = |told: &[CompositorEvent]| matches!(told, [CompositorEvent::CursorBitmap { .. }]);
+    let image = CursorImageStatus::Surface(ours);
+    session.state.set_cursor(CursorOf::Pointer, image.clone());
+    assert!(hidden(&session.told()));
+    app.draw(&cursor, 16);
+    session.exchange(&mut app);
+    assert!(shown(&session.told()));
+
+    cursor.attach(None, 0, 0);
+    cursor.commit();
+    session.exchange(&mut app);
+    assert!(hidden(&session.told()));
+    session.state.set_cursor(CursorOf::Pointer, image);
+    assert!(hidden(&session.told()));
 }
 
 /// Whoever still reads an app's buffer keeps it from the app, but never all it has.
