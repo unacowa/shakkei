@@ -123,6 +123,7 @@
               pkgs.libxkbcommon
               pkgs.pipewire
               pkgs.wayland
+              pkgs.x264
             ];
           };
 

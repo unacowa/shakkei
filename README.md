@@ -175,5 +175,5 @@ camera = false           # let remote apps use the cameras of this computer
 ## License
 
 MIT or Apache-2.0, at your option, as Oriel declares: see [LICENSE-MIT](LICENSE-MIT) and
-[LICENSE-APACHE](LICENSE-APACHE). The server links [x264](https://www.videolan.org/developers/x264.html),
+[LICENSE-APACHE](LICENSE-APACHE). Both sides link [x264](https://www.videolan.org/developers/x264.html),
 which is under the GPL, so binaries that include it must be distributed under the GPL's terms.

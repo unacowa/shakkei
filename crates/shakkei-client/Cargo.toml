@@ -21,7 +21,7 @@ opus.workspace = true
 pipewire.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
-shakkei-codec.workspace = true
+shakkei-codec = { workspace = true, features = ["h264-encoder"] }
 shakkei-desktop.workspace = true
 shakkei-proto.workspace = true
 rustls.workspace = true

@@ -260,7 +260,7 @@ struct RawDecoder {
 }
 
 unsafe extern "C" {
-    fn shakkei_h264_dec_open(threads: c_int) -> *mut RawDecoder;
+    fn shakkei_h264_dec_open(threads: c_int, jpeg: c_int) -> *mut RawDecoder;
     fn shakkei_h264_dec_close(dec: *mut RawDecoder);
     fn shakkei_h264_dec_decode(
         dec: *mut RawDecoder,
@@ -281,7 +281,7 @@ unsafe impl Send for Decoder {}
 impl Decoder {
     pub(crate) fn new() -> Result<Self> {
         // SAFETY: plain call; the result is checked.
-        let dec = unsafe { shakkei_h264_dec_open(threads()) };
+        let dec = unsafe { shakkei_h264_dec_open(threads(), 0) };
         if dec.is_null() {
             bail!("libavcodec has no usable H.264 decoder");
         }
