@@ -150,6 +150,7 @@ max_scale = 0            # draw at most at 1, 1.5 or 2 times the size (0: as the
 max_quality = 90         # highest picture quality while something moves, 22 to 95
 stream_limit_mbs = 0     # MB/s for windows (0: no limit)
 transfer_limit_mbs = 0   # MB/s for copied and dragged files, each way (0: no limit)
+camera = false           # let remote apps use the cameras of this computer
 ```
 
 ### Security model

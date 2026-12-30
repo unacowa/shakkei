@@ -175,6 +175,8 @@ pub struct Client {
     pub stream_limit_mbs: u32,
     /// The most file transfers may take each way, in MB/s (0: no limit).
     pub transfer_limit_mbs: u32,
+    /// Let apps of the session use the cameras of this computer.
+    pub camera: bool,
 }
 
 impl Client {
@@ -223,6 +225,7 @@ impl Config {
             max_quality: 90,
             stream_limit_mbs: 0,
             transfer_limit_mbs: 0,
+            camera: false,
         },
     };
 }
@@ -541,6 +544,7 @@ fn parse(
         max_quality: s.number("max_quality", d.max_quality, 22..=95),
         stream_limit_mbs: s.number("stream_limit_mbs", d.stream_limit_mbs, 0..=10_000),
         transfer_limit_mbs: s.number("transfer_limit_mbs", d.transfer_limit_mbs, 0..=10_000),
+        camera: s.switch("camera", d.camera, None),
     };
     drop(s);
 
@@ -633,6 +637,7 @@ mod tests {
             max_quality = 80
             stream_limit_mbs = 5
             transfer_limit_mbs = 2
+            camera = true
             "#,
             &[],
         );
@@ -664,6 +669,7 @@ mod tests {
                     max_quality: 80,
                     stream_limit_mbs: 5,
                     transfer_limit_mbs: 2,
+                    camera: true,
                 },
             }
         );
