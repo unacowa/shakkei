@@ -355,6 +355,9 @@ fn ui_event(msg: ControlMessage) -> Option<ClientUiEvent> {
             });
             ClientUiEvent::CursorChanged { window_id, cursor }
         }
+        ControlMessage::PointerConstraint { constraint, warp } => {
+            ClientUiEvent::PointerConstraint { constraint, warp }
+        }
         ControlMessage::TabletToolCursorUpdate {
             tool_id,
             visible,

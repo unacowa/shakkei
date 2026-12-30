@@ -22,6 +22,7 @@ mod input;
 mod keep;
 #[cfg(test)]
 mod on_screen;
+mod pointer_constraint;
 mod remote;
 mod run;
 mod scale;
@@ -39,6 +40,7 @@ pub(crate) struct ClientApp {
     wl: wayland::Wayland,
     input: input::Input,
     cursor: cursor::Cursor,
+    constraints: pointer_constraint::Constraints,
     tablets: tablet::Tablets,
     clipboard: clipboard::Clipboard,
     drags: drag::Drags,
@@ -64,6 +66,7 @@ pub(crate) struct ClientApp {
 
 impl Drop for ClientApp {
     fn drop(&mut self) {
+        self.constraints.clear();
         self.popups.clear();
         self.windows.clear();
         self.surface_to_remote.clear();

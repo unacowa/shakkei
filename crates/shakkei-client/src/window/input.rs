@@ -198,6 +198,7 @@ impl SeatHandler for ClientApp {
                 ThemeSpec::System,
             ) {
                 self.cursor.themed_pointer = Some(tp);
+                self.hold_pointer();
             }
         }
     }
@@ -216,6 +217,7 @@ impl SeatHandler for ClientApp {
             self.input.text_input.remove_seat();
         }
         if capability == Capability::Pointer {
+            self.lose_pointer();
             self.cursor.themed_pointer = None;
         }
     }
@@ -410,7 +412,7 @@ impl PointerHandler for ClientApp {
                     self.input.last_button_serial = serial;
                     self.input.last_input_serial = serial;
                     self.input.focused_window_id = window_id;
-                    if button == BTN_LEFT {
+                    if button == BTN_LEFT && !self.constraints.is_active() {
                         if let (Some(seat), Some(win)) =
                             (&self.input.seat, self.windows.get(&window_id))
                         {

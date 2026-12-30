@@ -143,6 +143,9 @@ impl ClientApp {
             ClientUiEvent::CursorChanged { window_id, cursor } => {
                 self.cursor_changed(window_id, cursor);
             }
+            ClientUiEvent::PointerConstraint { constraint, warp } => {
+                self.constrain_pointer(constraint, warp);
+            }
             ClientUiEvent::TabletToolCursorChanged { tool_id, cursor } => {
                 self.tablet_tool_cursor_changed(tool_id, cursor);
             }
@@ -351,6 +354,7 @@ impl ClientApp {
 
     fn window_closed(&mut self, window_id: WindowId) {
         self.idle_inhibit.window_closed(window_id);
+        self.constraints.window_closed(window_id);
         if let Some(win) = self.windows.remove(&window_id) {
             self.surface_to_remote
                 .remove(&win.window.wl_surface().id().protocol_id());

@@ -22,6 +22,7 @@ use super::drag::Drags;
 use super::icons::Icons;
 use super::input::Input;
 use super::keep::Keep;
+use super::pointer_constraint::Constraints;
 use super::scale::Scale;
 use super::stats_overlay::Stats;
 use super::tablet::Tablets;
@@ -65,6 +66,7 @@ pub fn run_event_loop(
     let mut app = ClientApp {
         input: Input::bind(&globals, &qh, settings.share_activity),
         cursor: Cursor::new(&wl.shm)?,
+        constraints: Constraints::bind(&globals, &qh),
         tablets: Tablets::bind(&globals, &qh),
         clipboard: Clipboard::bind(&globals, &qh),
         drags: Drags::default(),

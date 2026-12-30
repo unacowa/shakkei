@@ -165,6 +165,8 @@ impl ClientApp {
         self.latest_frames.clear();
         // The server lets go of all keys and buttons.
         self.input.pressed_buttons.clear();
+        // The user gets the pointer back. The server asks again if the app still wants it.
+        self.constraints.clear();
         self.stats.shortcut.leave();
         self.end_incoming_drag(IncomingDragEvent::Leave);
         self.drags.finishing.clear();

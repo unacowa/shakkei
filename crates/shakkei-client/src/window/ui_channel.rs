@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use shakkei_proto::pointer::PointerConstraint;
 use shakkei_proto::selection::ReceivedClipboard;
 use shakkei_proto::text_input::TextField;
 use shakkei_proto::{ControlMessage, WindowId};
@@ -99,6 +100,11 @@ pub enum ClientUiEvent {
     CursorChanged {
         window_id: WindowId,
         cursor: ActiveCursor,
+    },
+    /// See [`ControlMessage::PointerConstraint`].
+    PointerConstraint {
+        constraint: Option<PointerConstraint>,
+        warp: Option<(f64, f64)>,
     },
     TabletToolCursorChanged {
         tool_id: u32,
