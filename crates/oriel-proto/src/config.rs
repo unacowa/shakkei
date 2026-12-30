@@ -108,8 +108,7 @@ pub struct Client {
     pub share_activity: bool,
     /// How long a frame may be held back to show frames at an even pace, in milliseconds.
     pub max_smoothing_ms: u32,
-    /// Hand frames to the compositor in GPU buffers. Off until seen to be right on Intel, where
-    /// an earlier way to do so showed torn frames.
+    /// Hand frames to the compositor in GPU buffers.
     pub gpu_buffers: bool,
     /// Show the latency statistics from the start.
     pub show_statistics: bool,
@@ -144,7 +143,7 @@ impl Config {
         client: Client {
             share_activity: true,
             max_smoothing_ms: 24,
-            gpu_buffers: false,
+            gpu_buffers: true,
             show_statistics: false,
             mark_windows: true,
         },
@@ -513,7 +512,7 @@ mod tests {
             (22, 84, 120)
         );
         assert_eq!((p.max_frames_in_flight, c.client.max_smoothing_ms), (8, 24));
-        assert!(!c.client.gpu_buffers && c.client.share_activity && !c.client.show_statistics);
+        assert!(c.client.gpu_buffers && c.client.share_activity && !c.client.show_statistics);
     }
 
     #[test]
@@ -535,7 +534,7 @@ mod tests {
             [client]
             share_activity = false
             max_smoothing_ms = 0
-            gpu_buffers = true
+            gpu_buffers = false
             show_statistics = true
             mark_windows = false
             "#,
@@ -561,7 +560,7 @@ mod tests {
                 client: Client {
                     share_activity: false,
                     max_smoothing_ms: 0,
-                    gpu_buffers: true,
+                    gpu_buffers: false,
                     show_statistics: true,
                     mark_windows: false,
                 },
