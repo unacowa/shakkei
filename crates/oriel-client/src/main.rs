@@ -57,7 +57,7 @@ struct Cli {
     #[arg(long)]
     max_scale: Option<String>,
 
-    /// Permit `oriel-client trace` to attach, which is refused otherwise.
+    /// Permit `oriel-client trace` to stream the log, which is refused otherwise. `trace --save` needs no permission.
     #[arg(long)]
     allow_trace: bool,
 

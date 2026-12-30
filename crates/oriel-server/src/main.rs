@@ -60,7 +60,7 @@ struct Cli {
     #[arg(long)]
     no_xwayland: bool,
 
-    /// Permit `oriel-server trace` to attach, which is refused otherwise.
+    /// Permit `oriel-server trace` to stream the log, which is refused otherwise. `trace --save` needs no permission.
     #[arg(long)]
     allow_trace: bool,
 

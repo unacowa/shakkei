@@ -379,15 +379,8 @@ fn serve_client(
     let _ = writer.set_read_timeout(None);
     let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
 
-    if !is_allowed() {
-        let _ = writeln!(
-            writer,
-            "error: live tracing is disabled (start with --allow-trace)"
-        );
-        let _ = writer.flush();
-        return Ok(());
-    }
-
+    // Always recording is only of use if the record can be had afterwards. Unlike the stream it
+    // holds nothing but times, sizes and numbers, so it needs no permission.
     if req.flight {
         // The length first, so that a cut-off record is not taken for a whole one.
         let record = crate::flight::take().unwrap_or_default();
@@ -395,6 +388,15 @@ fn serve_client(
         writer.write_all(&(record.len() as u64).to_le_bytes())?;
         writer.write_all(&record)?;
         writer.flush()?;
+        return Ok(());
+    }
+
+    if !is_allowed() {
+        let _ = writeln!(
+            writer,
+            "error: live tracing is disabled (start with --allow-trace)"
+        );
+        let _ = writer.flush();
         return Ok(());
     }
 
@@ -767,6 +769,11 @@ mod tests {
                 "got: {line}"
             );
         }
+
+        // The flight record is given all the same.
+        let record = dir.join("record");
+        save_flight_record(&sock, &record).unwrap();
+        assert!(record.exists());
 
         // Allowed: streams normally.
         set_allowed(true);
