@@ -286,7 +286,7 @@ impl LinkRate {
             bytes = bytes.saturating_add(a.bytes);
             spread_ns = spread_ns.saturating_add(a.spread_ns);
         }
-        (bytes >= ENOUGH_BYTES && spread_ns > 0).then(|| bytes as f64 * 1e9 / spread_ns as f64)
+        (bytes >= ENOUGH_BYTES && spread_ns > 0).then_some(bytes as f64 * 1e9 / spread_ns as f64)
     }
 
     /// Whether sending takes so long that smaller frames are worth a few more milliseconds of

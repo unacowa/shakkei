@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libclang-dev libwayland-dev libxkbcommon-dev libgtk-4-dev libpipewire-0.3-dev libspa-0.2-dev libopus-dev libavcodec-dev libavutil-dev libx264-dev \
-            pipewire wireplumber pipewire-pulse
+            pipewire wireplumber pipewire-pulse xwayland libegl1 dbus libglib2.0-bin python3-gi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -24,7 +24,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The client and the protocol crate also build on their own, without the GPU encoder.
       - run: cargo clippy -p shakkei-client -p shakkei-proto --all-targets --no-default-features -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
 
   # Native aarch64: runs the NEON codec kernels against their scalar references. The
   # server's tests need WirePlumber 0.5, which this runner's Ubuntu 24.04 lacks.
