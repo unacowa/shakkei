@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod flight;
 pub mod heap;
 pub mod live_trace;
+pub mod pointer;
 pub mod rate_limit;
 pub mod selection;
 pub mod text_input;
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 54;
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,6 +819,17 @@ pub enum ControlMessage {
     Contrast { contrast: u32 },
     /// Client -> Server: the local pointer left a remote window (mirrors `wl_pointer::leave`).
     PointerLeave { window_id: WindowId },
+    /// Server -> Client: lock or confine the pointer whenever it is in this window, or no longer
+    /// anywhere. An app that lets go of the lock may say where in the window its own cursor was
+    /// meanwhile (`warp`).
+    PointerConstraint {
+        constraint: Option<pointer::PointerConstraint>,
+        warp: Option<(f64, f64)>,
+    },
+    /// Client -> Server: constraint `id` took effect, or ended for now.
+    PointerConstrained { id: u32, active: bool },
+    /// Client -> Server: the pointing device moved. Sent only while a constraint is in effect.
+    RelativeMotion(pointer::RelativeMotion),
     /// Client -> Server: a graphics tablet device was added (`zwp_tablet_v2`).
     /// `usb_id` is `(vid, pid)`.
     TabletAdded {
@@ -1852,6 +1864,30 @@ mod tests {
                 usb_id: Some((0x056a, 0x0357)),
                 path: Some("/dev/input/event12".into()),
             },
+            ControlMessage::PointerConstraint {
+                constraint: Some(pointer::PointerConstraint {
+                    id: 3,
+                    window_id: 7,
+                    kind: pointer::ConstraintKind::Confine,
+                    region: Some(vec![
+                        (true, FrameRect::full(640, 480)),
+                        (false, FrameRect::NONE),
+                    ]),
+                }),
+                warp: None,
+            },
+            ControlMessage::PointerConstraint {
+                constraint: None,
+                warp: Some((12.5, 300.0)),
+            },
+            ControlMessage::PointerConstrained {
+                id: 3,
+                active: true,
+            },
+            ControlMessage::RelativeMotion(pointer::RelativeMotion {
+                delta: (-3.5, 0.25),
+                unaccelerated: (-2.0, 0.125),
+            }),
             ControlMessage::TabletRemoved { tablet_id: 1 },
             ControlMessage::TabletToolAdded {
                 tool_id: 2,
