@@ -316,7 +316,6 @@ mod encoder {
 
 #[cfg(all(test, feature = "h264-encoder"))]
 #[expect(
-    clippy::unwrap_used,
     clippy::cast_possible_truncation,
     reason = "small numbers chosen by the tests"
 )]

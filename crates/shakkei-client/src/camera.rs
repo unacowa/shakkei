@@ -197,24 +197,21 @@ fn run_watch(
     let registry = Rc::new(core.get_registry_rc().context("PipeWire registry")?);
     let found: Rc<RefCell<HashMap<u32, Found>>> = Rc::default();
 
-    // A camera's formats arrive one by one. They are complete once the server has answered a
-    // request sent after them.
-    let settling = Rc::new(Cell::new(false));
+    // Cameras and their formats arrive one by one. They are complete once PipeWire has answered
+    // the last request, which is sent after each. A list with some missing would take them from
+    // the apps that use them.
+    let last_request = Rc::new(Cell::new(None));
     let settle = {
-        let (core, settling) = (core.clone(), Rc::clone(&settling));
-        move || {
-            if !settling.replace(true) {
-                let _ = core.sync(0);
-            }
-        }
+        let (core, last_request) = (core.clone(), Rc::clone(&last_request));
+        move || last_request.set(core.sync(0).ok().map(|seq| seq.seq()))
     };
     let quit = mainloop.clone();
     let _core_listener = {
         let found = Rc::clone(&found);
         let last = RefCell::new(None);
         core.add_listener_local()
-            .done(move |id, _| {
-                if id != pw::core::PW_ID_CORE || !settling.replace(false) {
+            .done(move |id, seq| {
+                if id != pw::core::PW_ID_CORE || last_request.get() != Some(seq.seq()) {
                     return;
                 }
                 let mut cameras: Vec<LocalCamera> = found
@@ -262,7 +259,7 @@ fn run_watch(
             let Ok(node) = bind.bind::<pw::node::Node, _>(global) else {
                 return;
             };
-            let (offers, settle, id) = (Rc::clone(&found), settle.clone(), global.id);
+            let (offers, settle_param, id) = (Rc::clone(&found), settle.clone(), global.id);
             let listener = node
                 .add_listener_local()
                 .param(move |_, param, index, _, pod| {
@@ -281,10 +278,11 @@ fn run_watch(
                     if let Some(Ok((_, Value::Object(object)))) = value {
                         camera.offers.extend(read_format(&object));
                     }
-                    settle();
+                    settle_param();
                 })
                 .register();
             node.subscribe_params(&[ParamType::EnumFormat]);
+            settle();
             let name = props.get(*pw::keys::NODE_DESCRIPTION).unwrap_or(node_name);
             found.borrow_mut().insert(
                 global.id,

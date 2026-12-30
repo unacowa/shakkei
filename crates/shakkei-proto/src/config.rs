@@ -833,7 +833,10 @@ mod tests {
         for path in std::env::split_paths(&files) {
             let loaded = load_from(Some(path), |_| None);
             assert!(loaded.found && loaded.problems.is_empty(), "{loaded:?}");
-            assert_eq!(loaded.config, Config::DEFAULT);
+            let mut config = loaded.config;
+            // Off unless the owner of the computer says otherwise, as the launcher's do.
+            config.client.camera = Config::DEFAULT.client.camera;
+            assert_eq!(config, Config::DEFAULT);
         }
     }
 }

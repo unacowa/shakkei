@@ -1,9 +1,11 @@
 //! A camera's way through the real client and server: from a test pattern in a `PipeWire` of the
 //! test's own to an app that takes the session's camera there. No real camera is touched.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 use calloop::channel;
 use pipewire as pw;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use pw::spa::param::video::VideoFormat;
+use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::param::ParamType;
 use pw::spa::pod::{object, property, Object, Pod, Property, Value};
 use pw::spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
@@ -24,8 +26,8 @@ use shakkei_server::quic::{
 };
 use tokio::sync::mpsc;
 
-const WIDTH: u32 = 320;
-const HEIGHT: u32 = 240;
+const LARGE: (u32, u32) = (320, 240);
+const SMALL: (u32, u32) = (160, 120);
 
 /// No hardware, D-Bus or saved state.
 const WIREPLUMBER_CONF: &str = r#"wireplumber.profiles = {
@@ -105,20 +107,25 @@ struct TestStream {
     quit: pw::channel::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
     streaming: Arc<AtomicBool>,
+    /// How often it began to stream.
+    starts: Arc<AtomicUsize>,
 }
 
 impl TestStream {
-    /// `process` gets the memory of each buffer and says how much of it is used. A source is
-    /// driven at 30 pictures per second.
+    /// `process` gets the memory of each buffer and the size of its picture, and says how much of
+    /// it is used. A source is driven at 30 pictures per second.
     fn start(
         direction: Direction,
         format: VideoFormat,
+        sizes: &'static [(u32, u32)],
         properties: impl FnOnce() -> PropertiesBox + Send + 'static,
-        mut process: impl FnMut(&mut [u8]) -> usize + Send + 'static,
+        mut process: impl FnMut(&mut [u8], (u32, u32)) -> usize + Send + 'static,
     ) -> Self {
         let (quit, quit_rx) = pw::channel::channel();
         let streaming = Arc::new(AtomicBool::new(false));
         let is_streaming = Arc::clone(&streaming);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&starts);
         let source = direction == Direction::Output;
         let thread = std::thread::spawn(move || {
             pw::init();
@@ -128,20 +135,32 @@ impl TestStream {
             let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
             let core = context.connect_rc(None).unwrap();
             let stream = StreamRc::new(core, "test", properties()).unwrap();
+            let negotiated = Rc::new(Cell::new((0, 0)));
+            let size = Rc::clone(&negotiated);
             let _listener = stream
                 .add_local_listener::<()>()
                 .state_changed(move |_, (), _, state| {
-                    is_streaming.store(state == StreamState::Streaming, Ordering::Relaxed);
+                    let streaming = state == StreamState::Streaming;
+                    if streaming && !is_streaming.swap(streaming, Ordering::Relaxed) {
+                        started.fetch_add(1, Ordering::Relaxed);
+                    }
+                    is_streaming.store(streaming, Ordering::Relaxed);
                 })
                 .param_changed(move |stream, (), id, param| {
-                    if source && id == ParamType::Format.as_raw() && param.is_some() {
-                        let size = (WIDTH * HEIGHT * 2) as i32;
+                    let Some(param) = param.filter(|_| id == ParamType::Format.as_raw()) else {
+                        return;
+                    };
+                    let mut info = VideoInfoRaw::new();
+                    info.parse(param).unwrap();
+                    let (width, height) = (info.size().width, info.size().height);
+                    negotiated.set((width, height));
+                    if source {
                         let buffers = serialize(Object {
                             type_: SpaTypes::ObjectParamBuffers.as_raw(),
                             id: ParamType::Buffers.as_raw(),
                             properties: vec![Property::new(
                                 pw::spa::sys::SPA_PARAM_BUFFERS_size,
-                                Value::Int(size),
+                                Value::Int((width * height * 2) as i32),
                             )],
                         });
                         let buffers = Pod::from_bytes(&buffers).unwrap();
@@ -153,45 +172,45 @@ impl TestStream {
                         return;
                     };
                     let data = &mut buffer.datas_mut()[0];
-                    let used = process(data.data().unwrap());
+                    let used = process(data.data().unwrap(), size.get());
                     if source {
                         let chunk = data.chunk_mut();
                         *chunk.offset_mut() = 0;
-                        *chunk.stride_mut() = WIDTH as i32 * 2;
+                        *chunk.stride_mut() = size.get().0 as i32 * 2;
                         *chunk.size_mut() = used as u32;
                     }
                 })
                 .register()
                 .unwrap();
-            let format = object!(
-                SpaTypes::ObjectParamFormat,
-                ParamType::EnumFormat,
-                property!(FormatProperties::MediaType, Id, MediaType::Video),
-                property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-                property!(FormatProperties::VideoFormat, Id, format),
-                property!(
-                    FormatProperties::VideoSize,
-                    Rectangle,
-                    Rectangle {
-                        width: WIDTH,
-                        height: HEIGHT
-                    }
-                ),
-                property!(
-                    FormatProperties::VideoFramerate,
-                    Fraction,
-                    Fraction { num: 30, denom: 1 }
-                ),
-            );
-            let format = serialize(format);
+            let formats = sizes.iter().map(|&(width, height)| {
+                serialize(object!(
+                    SpaTypes::ObjectParamFormat,
+                    ParamType::EnumFormat,
+                    property!(FormatProperties::MediaType, Id, MediaType::Video),
+                    property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+                    property!(FormatProperties::VideoFormat, Id, format),
+                    property!(
+                        FormatProperties::VideoSize,
+                        Rectangle,
+                        Rectangle { width, height }
+                    ),
+                    property!(
+                        FormatProperties::VideoFramerate,
+                        Fraction,
+                        Fraction { num: 30, denom: 1 }
+                    ),
+                ))
+            });
+            let formats: Vec<_> = formats.collect();
             let flags = if source {
                 StreamFlags::DRIVER
             } else {
                 StreamFlags::AUTOCONNECT
             };
-            let format = &mut [Pod::from_bytes(&format).unwrap()];
+            let formats = formats.iter().map(|f| Pod::from_bytes(f).unwrap());
+            let formats = &mut formats.collect::<Vec<_>>();
             stream
-                .connect(direction, None, flags | StreamFlags::MAP_BUFFERS, format)
+                .connect(direction, None, flags | StreamFlags::MAP_BUFFERS, formats)
                 .unwrap();
             let driven = stream.clone();
             let timer = mainloop.loop_().add_timer(move |_| {
@@ -210,6 +229,7 @@ impl TestStream {
             quit,
             thread: Some(thread),
             streaming,
+            starts,
         }
     }
 
@@ -230,6 +250,7 @@ fn camera(name: &'static str, format: VideoFormat) -> TestStream {
     TestStream::start(
         Direction::Output,
         format,
+        &[LARGE, SMALL],
         move || {
             properties! {
                 *pw::keys::MEDIA_CLASS => "Video/Source",
@@ -238,10 +259,10 @@ fn camera(name: &'static str, format: VideoFormat) -> TestStream {
                 *pw::keys::NODE_DESCRIPTION => name,
             }
         },
-        |memory| {
-            let len = (WIDTH * HEIGHT * 2) as usize;
+        |memory, (width, height)| {
+            let len = (width * height * 2) as usize;
             for (i, px) in memory[..len].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *px = if i % (WIDTH as usize / 2) < WIDTH as usize / 4 {
+                *px = if i % (width as usize / 2) < width as usize / 4 {
                     [200, 90, 200, 160]
                 } else {
                     [50, 170, 50, 100]
@@ -252,30 +273,75 @@ fn camera(name: &'static str, format: VideoFormat) -> TestStream {
     )
 }
 
-/// An app that takes the session's first camera, and what it saw.
-fn app() -> (TestStream, Arc<AtomicUsize>, Arc<Mutex<Vec<u8>>>) {
-    let (count, last) = (Arc::new(AtomicUsize::new(0)), Arc::default());
-    let (counted, seen) = (Arc::clone(&count), Arc::<Mutex<Vec<u8>>>::clone(&last));
-    let stream = TestStream::start(
-        Direction::Input,
-        VideoFormat::I420,
-        || {
-            properties! {
-                *pw::keys::MEDIA_TYPE => "Video",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "Camera",
-                "target.object" => "shakkei-camera-0",
-                "node.dont-fallback" => "true",
-                "node.linger" => "true",
+/// An app that takes pictures of one size from the session's first camera.
+struct App {
+    stream: TestStream,
+    count: Arc<AtomicUsize>,
+    last: Arc<Mutex<Vec<u8>>>,
+}
+
+impl App {
+    fn start(sizes: &'static [(u32, u32)]) -> Self {
+        let (count, last) = (
+            Arc::<AtomicUsize>::default(),
+            Arc::<Mutex<Vec<u8>>>::default(),
+        );
+        let (counted, seen) = (Arc::clone(&count), Arc::clone(&last));
+        let stream = TestStream::start(
+            Direction::Input,
+            VideoFormat::I420,
+            sizes,
+            || {
+                properties! {
+                    *pw::keys::MEDIA_TYPE => "Video",
+                    *pw::keys::MEDIA_CATEGORY => "Capture",
+                    *pw::keys::MEDIA_ROLE => "Camera",
+                    "target.object" => "shakkei-camera-0",
+                    "node.dont-fallback" => "true",
+                    "node.linger" => "true",
+                }
+            },
+            move |memory, (width, height)| {
+                *seen.lock().unwrap() = memory[..(width * height * 3 / 2) as usize].to_vec();
+                counted.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+        );
+        Self {
+            stream,
+            count,
+            last,
+        }
+    }
+
+    fn wait_for_pictures(&self) {
+        let enough = self.count.load(Ordering::Relaxed) + 10;
+        wait("pictures", || self.count.load(Ordering::Relaxed) >= enough);
+    }
+
+    /// Whether the last picture is that of [`camera`].
+    fn check_picture(&self, (width, height): (u32, u32)) {
+        let picture = self.last.lock().unwrap();
+        let (width, height) = (width as usize, height as usize);
+        assert_eq!(picture.len(), width * height * 3 / 2);
+        let at = |x: usize, y: usize| {
+            let chroma = y / 2 * width / 2 + x / 2;
+            [
+                picture[y * width + x],
+                picture[width * height + chroma],
+                picture[width * height * 5 / 4 + chroma],
+            ]
+        };
+        for (x, expected) in [(20, [200, 90, 160]), (width - 20, [50, 170, 100])] {
+            for y in [4, height / 2, height - 4] {
+                let got = at(x, y);
+                assert!(
+                    got.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 4),
+                    "{got:?} at {x},{y}, not {expected:?}"
+                );
             }
-        },
-        move |memory| {
-            *seen.lock().unwrap() = memory[..(WIDTH * HEIGHT * 3 / 2) as usize].to_vec();
-            counted.fetch_add(1, Ordering::Relaxed);
-            0
-        },
-    );
-    (stream, count, last)
+        }
+    }
 }
 
 struct Server {
@@ -359,41 +425,26 @@ async fn an_app_of_the_session_sees_the_camera_of_the_client() {
     let source = camera("b-camera", VideoFormat::YUY2);
     let server = start_server();
     let client = server.connect("first");
-    let (app, count, last) = app();
-    wait("pictures", || count.load(Ordering::Relaxed) >= 10);
+    let app = App::start(&[LARGE]);
+    app.wait_for_pictures();
+    app.check_picture(LARGE);
     assert!(source.is_streaming());
     assert!(!grey.is_streaming());
-    {
-        let picture = last.lock().unwrap();
-        let (width, height) = (WIDTH as usize, HEIGHT as usize);
-        let at = |x: usize, y: usize| {
-            let chroma = y / 2 * width / 2 + x / 2;
-            [
-                picture[y * width + x],
-                picture[width * height + chroma],
-                picture[width * height * 5 / 4 + chroma],
-            ]
-        };
-        for (x, expected) in [(20, [200, 90, 160]), (width - 20, [50, 170, 100])] {
-            for y in [4, height / 2, height - 4] {
-                let got = at(x, y);
-                assert!(
-                    got.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 4),
-                    "{got:?} at {x},{y}, not {expected:?}"
-                );
-            }
-        }
-    }
 
     // The client goes, and its camera closes. When it is back, the app sees it again.
     drop(client);
     wait("closed camera", || !source.is_streaming());
-    assert!(app.is_streaming());
-    let before = count.load(Ordering::Relaxed);
+    assert!(app.stream.is_streaming());
     let client = server.connect("second");
-    wait("pictures after coming back", || {
-        count.load(Ordering::Relaxed) >= before + 10
-    });
+    app.wait_for_pictures();
+    let starts = app.stream.starts.load(Ordering::Relaxed);
+    assert_eq!(starts, 1, "the app lost its camera");
+
+    // The next app takes another size.
+    drop(app);
+    let app = App::start(&[SMALL]);
+    app.wait_for_pictures();
+    app.check_picture(SMALL);
 
     // No app uses it any more.
     drop(app);

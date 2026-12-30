@@ -131,7 +131,6 @@ pub async fn read_camera_picture<R: AsyncRead + Unpin>(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
 
