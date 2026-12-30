@@ -35,7 +35,7 @@ pub mod vram;
 
 pub use compression::decompress_lz4_bounded;
 pub use dct::{dct_8x8, idct_8x8};
-pub use decode::SmartTileDecoder;
+pub use decode::{Moved, SmartTileDecoder};
 #[cfg(feature = "gpu-encoder")]
 pub use encode::picture::PendingPicture;
 pub use encode::refresh::{RefreshStage, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES};

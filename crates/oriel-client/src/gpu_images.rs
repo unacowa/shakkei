@@ -425,6 +425,14 @@ const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::Ioctl = 0x4008_6203;
 /// An area of a picture: x, y, width and height.
 pub(crate) type Area = (u32, u32, u32, u32);
 
+/// Areas of another picture to repeat elsewhere.
+pub(crate) struct Moves<'a> {
+    pub(crate) from: &'a Image,
+    /// How far they go, right and down.
+    pub(crate) by: (i32, i32),
+    pub(crate) to: Vec<Area>,
+}
+
 /// Copies pixels between the CPU and the [`Image`]s of one window.
 pub(crate) struct Uploader {
     gpu: Arc<Gpu>,
@@ -530,16 +538,35 @@ impl Uploader {
             .context("the GPU does not finish")
     }
 
-    /// Let the GPU copy `areas` of the staging memory to `image`, all of it the first time.
-    pub(crate) fn draw(&mut self, image: &mut Image, areas: &[Area]) -> Result<()> {
+    /// Let the GPU draw `moves` and then copy `areas` of the staging memory to `image`, all of
+    /// it the first time.
+    pub(crate) fn draw(
+        &mut self,
+        image: &mut Image,
+        moves: Option<Moves<'_>>,
+        areas: &[Area],
+    ) -> Result<()> {
         let regions = areas
             .iter()
             .map(|&a| self.region(a))
             .collect::<Result<Vec<_>>>()?;
-        self.submit(image, |device, commands, image| {
-            let (from, layout) = (self.staging, vk::ImageLayout::GENERAL);
-            // SAFETY: `submit` prepared the image, and `region` checked the areas.
-            unsafe { device.cmd_copy_buffer_to_image(commands, from, image, layout, &regions) };
+        let mut copies = Vec::new();
+        for &area in moves.iter().flat_map(|m| &m.to) {
+            copies.push(self.moved_region(area, moves.as_ref().map_or((0, 0), |m| m.by))?);
+        }
+        let source = moves.map(|m| m.from).filter(|_| !copies.is_empty());
+        self.submit(image, source, |device, commands, image| {
+            let layout = vk::ImageLayout::GENERAL;
+            if let Some(source) = source {
+                let from = source.image;
+                // SAFETY: `submit` prepared both images, and `moved_region` checked the areas.
+                unsafe { device.cmd_copy_image(commands, from, layout, image, layout, &copies) };
+            }
+            if !regions.is_empty() {
+                let from = self.staging;
+                // SAFETY: as above, with `region`. The areas are others than those of `copies`.
+                unsafe { device.cmd_copy_buffer_to_image(commands, from, image, layout, &regions) };
+            }
         })?;
         image.is_new = false;
         Ok(())
@@ -548,7 +575,7 @@ impl Uploader {
     /// The pixels of `image`. Waits for the GPU.
     pub(crate) fn read(&mut self, image: &mut Image) -> Result<&[u8]> {
         let whole = [self.region((0, 0, self.size.0, self.size.1))?];
-        self.submit(image, |device, commands, image| {
+        self.submit(image, None, |device, commands, image| {
             let (to, layout) = (self.staging, vk::ImageLayout::GENERAL);
             // SAFETY: as in `draw`.
             unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &whole) };
@@ -595,11 +622,28 @@ impl Uploader {
         })
     }
 
-    /// Run the commands that `record` adds, with `image` taken over from the compositor and
-    /// given back afterwards.
+    /// An area to copy from where it was before it moved `by` that much.
+    fn moved_region(&self, area: Area, by: (i32, i32)) -> Result<vk::ImageCopy> {
+        let to = self.region(area)?;
+        let before = |at: i32, by: i32| at.checked_sub(by).and_then(|at| u32::try_from(at).ok());
+        let from = before(to.image_offset.x, by.0)
+            .zip(before(to.image_offset.y, by.1))
+            .context("moved from outside the picture")?;
+        Ok(vk::ImageCopy {
+            src_subresource: COLOR_LAYER,
+            src_offset: self.region((from.0, from.1, area.2, area.3))?.image_offset,
+            dst_subresource: COLOR_LAYER,
+            dst_offset: to.image_offset,
+            extent: to.image_extent,
+        })
+    }
+
+    /// Run the commands that `record` adds, with `image` and what is only read, `source`, taken
+    /// over from the compositor and given back afterwards.
     fn submit(
         &self,
         image: &Image,
+        source: Option<&Image>,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Image),
     ) -> Result<()> {
         let device = &self.gpu.device;
@@ -608,29 +652,13 @@ impl Uploader {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the commands of last time are done, as `wait` found.
         unsafe { device.begin_command_buffer(self.commands, &info) }?;
-        let copies = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
-        let ours = vk::ImageMemoryBarrier::default()
-            .image(image.image)
-            .subresource_range(COLOR)
-            .new_layout(vk::ImageLayout::GENERAL);
-        let take = if image.is_new {
-            ours.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        } else {
-            ours.old_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .dst_queue_family_index(self.gpu.queue_family)
+        for image in source.into_iter().chain([image]) {
+            self.hand_over(image, true);
         }
-        .dst_access_mask(copies);
-        let give = ours
-            .old_layout(vk::ImageLayout::GENERAL)
-            .src_queue_family_index(self.gpu.queue_family)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-            .src_access_mask(copies);
-        let copy = vk::PipelineStageFlags::TRANSFER;
-        self.barrier(copy, copy, take);
         record(device, self.commands, image.image);
-        self.barrier(copy, vk::PipelineStageFlags::BOTTOM_OF_PIPE, give);
+        for image in source.into_iter().chain([image]) {
+            self.hand_over(image, false);
+        }
         // SAFETY: they are being recorded.
         unsafe { device.end_command_buffer(self.commands) }?;
 
@@ -647,7 +675,7 @@ impl Uploader {
         let (commands, readable, drawn) = ([self.commands], [self.readable], [self.drawn]);
         let info = vk::SubmitInfo::default()
             .wait_semaphores(&readable)
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::TRANSFER])
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
             .command_buffers(&commands)
             .signal_semaphores(&drawn);
         // SAFETY: the fence is not in use, as `wait` found.
@@ -677,24 +705,37 @@ impl Uploader {
         Ok(())
     }
 
-    fn barrier(
-        &self,
-        from: vk::PipelineStageFlags,
-        to: vk::PipelineStageFlags,
-        barrier: vk::ImageMemoryBarrier<'_>,
-    ) {
+    /// Take `image` over from the compositor, or give it back.
+    fn hand_over(&self, image: &Image, take: bool) {
+        let (ours, theirs) = (self.gpu.queue_family, vk::QUEUE_FAMILY_FOREIGN_EXT);
+        let copies = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(image.image)
+            .subresource_range(COLOR)
+            .new_layout(vk::ImageLayout::GENERAL);
+        let barrier = match (take, image.is_new) {
+            (true, true) => barrier
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_access_mask(copies),
+            (true, false) => barrier
+                .old_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(theirs)
+                .dst_queue_family_index(ours)
+                .dst_access_mask(copies),
+            (false, _) => barrier
+                .old_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(ours)
+                .dst_queue_family_index(theirs)
+                .src_access_mask(copies),
+        };
+        // So that each follows on the one before.
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
         let none = vk::DependencyFlags::empty();
+        let commands = self.commands;
         // SAFETY: the commands are being recorded, and the image is from this device.
         unsafe {
-            (self.gpu.device).cmd_pipeline_barrier(
-                self.commands,
-                from,
-                to,
-                none,
-                &[],
-                &[],
-                &[barrier],
-            );
+            (self.gpu.device).cmd_pipeline_barrier(commands, all, all, none, &[], &[], &[barrier]);
         };
     }
 }

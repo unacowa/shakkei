@@ -60,10 +60,10 @@ fn draw_surface(
     }
     let started = Instant::now();
     let format = wl_shm::Format::Argb8888;
-    let damage: &[DamageRect] = if buffers.forget_tint() {
-        &[]
+    let (damage, moved): (&[DamageRect], _) = if buffers.forget_tint() {
+        (&[], None)
     } else {
-        &frame.damage
+        (&frame.damage, frame.moved.as_ref())
     };
     if !buffers.attach(
         surface,
@@ -74,6 +74,7 @@ fn draw_surface(
         format,
         &frame.bgra,
         damage,
+        moved,
     ) {
         return;
     }

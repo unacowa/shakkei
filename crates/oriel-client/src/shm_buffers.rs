@@ -16,11 +16,11 @@
 )]
 
 use crate::gpu_buffers::{hold, is_held, GpuBuffers, Import, ImportState};
-use crate::gpu_images::{Area, Image, Uploader};
+use crate::gpu_images::{Area, Image, Moves, Uploader};
 use crate::link::{tinted, Look};
 use crate::window::ClientApp;
 use anyhow::{anyhow, Result};
-use oriel_codec::smart_tile::copy_frame;
+use oriel_codec::smart_tile::{copy_frame, Moved};
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface,
 };
@@ -77,12 +77,36 @@ impl Stale {
         }
     }
 
+    /// Unmark the tiles that `moved`, and return where they are now, as few areas.
+    fn take_moved(&mut self, moved: &Moved) -> Vec<Area> {
+        let mut taken = self.clone();
+        if taken.tiles.len() != moved.tiles.len() {
+            return Vec::new();
+        }
+        for ((taken, marked), &moved) in taken
+            .tiles
+            .iter_mut()
+            .zip(&mut self.tiles)
+            .zip(&moved.tiles)
+        {
+            *taken &= moved;
+            *marked &= !*taken;
+        }
+        taken.runs()
+    }
+
     /// The marked tiles, as few areas.
     fn areas(&self) -> Vec<Area> {
         let int = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         if self.is_mostly_marked() {
             return vec![(0, 0, int(self.width), int(self.height))];
         }
+        self.runs()
+    }
+
+    /// The marked tiles, as areas of one row each.
+    fn runs(&self) -> Vec<Area> {
+        let int = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let mut areas = Vec::new();
         for (ty, tiles) in self.tiles.chunks(self.width.div_ceil(TILE)).enumerate() {
             let (y0, y1) = (ty * TILE, ((ty + 1) * TILE).min(self.height));
@@ -169,20 +193,31 @@ impl Drop for GpuBuffer {
 
 impl GpuFrames {
     /// Draw `frame` to the released buffer that misses the fewest tiles: the newest one. `None`
-    /// if the compositor holds them all.
-    fn draw(&mut self, frame: &[u8]) -> Result<Option<&WlBuffer>> {
+    /// if the compositor holds them all. What `moved` since the last frame, the GPU moves.
+    fn draw(&mut self, frame: &[u8], moved: Option<&Moved>) -> Result<Option<&WlBuffer>> {
         let Some(i) = self.buffers.iter().rposition(|b| !is_held(&b.buffer)) else {
             return Ok(None);
         };
         // On an error it stays, for the uploader to outlive what the GPU may be doing with it.
         self.buffers[i..].rotate_left(1);
-        let Some(next) = self.buffers.last_mut() else {
+        let Some((next, others)) = self.buffers.split_last_mut() else {
             return Ok(None);
         };
+        // Not the last frame if that one was the only buffer left.
+        let last = others.last().filter(|_| i < others.len());
+        let moves = moved.zip(last).map(|(moved, last)| Moves {
+            from: &last.image,
+            by: moved.by,
+            to: next.stale.take_moved(moved),
+        });
+        // Else a copy of the whole frame draws them too.
+        let moves = moves.filter(|m| !m.to.is_empty() && !next.stale.is_mostly_marked());
         let areas = next.stale.areas();
         if !areas.is_empty() {
             next.stale.refresh(self.uploader.staging()?, frame);
-            self.uploader.draw(&mut next.image, &areas)?;
+        }
+        if !areas.is_empty() || moves.is_some() {
+            self.uploader.draw(&mut next.image, moves, &areas)?;
         }
         hold(&next.buffer);
         Ok(Some(&next.buffer))
@@ -196,6 +231,15 @@ impl SurfaceBuffers {
         self.mark_gpu(&[]);
     }
 
+    /// Whether the newest buffer on the GPU is older than the last frame.
+    fn is_behind(&self) -> bool {
+        let OnGpu::Ready(frames) = &self.gpu else {
+            return true;
+        };
+        let newest = frames.buffers.last();
+        newest.is_none_or(|b| b.stale.tiles.contains(&true))
+    }
+
     fn mark_gpu(&mut self, damage: &[(i32, i32, i32, i32)]) {
         if let OnGpu::Importing(frames, _) | OnGpu::Ready(frames) = &mut self.gpu {
             for buffer in &mut frames.buffers {
@@ -205,7 +249,8 @@ impl SurfaceBuffers {
     }
 
     /// Attach a buffer holding `bgra` to `surface`. It differs from the frame of the last call
-    /// only within `damage` (empty: anywhere). `false` if no buffer could be allocated.
+    /// only within `damage` (empty: anywhere), of which `moved` was elsewhere in that frame.
+    /// `false` if no buffer could be allocated.
     pub(crate) fn attach(
         &mut self,
         surface: &WlSurface,
@@ -216,6 +261,7 @@ impl SurfaceBuffers {
         format: wl_shm::Format,
         bgra: &[u8],
         damage: &[(i32, i32, i32, i32)],
+        moved: Option<&Moved>,
     ) -> bool {
         if self.size != (width, height) {
             *self = Self {
@@ -228,10 +274,12 @@ impl SurfaceBuffers {
         for (_, stale) in &mut self.buffers {
             stale.mark(damage);
         }
+        // The newest buffer has the last frame, unless one was not drawn or drawn elsewhere.
+        let moved = moved.filter(|_| self.on_gpu && !self.is_behind());
         self.mark_gpu(damage);
         let needed = width as usize * height as usize * 4;
         let drawn = match (self.prepare(gpu.as_deref_mut(), qh), &mut self.gpu) {
-            (Ok(()), OnGpu::Ready(frames)) => frames.draw(&bgra[..needed]),
+            (Ok(()), OnGpu::Ready(frames)) => frames.draw(&bgra[..needed], moved),
             (prepared, _) => prepared.map(|()| None),
         };
         match drawn {
@@ -278,7 +326,7 @@ impl SurfaceBuffers {
         let changed = look.map(|look| tinted(&frame, look));
         let bgra = changed.as_ref().unwrap_or(&frame);
         let format = wl_shm::Format::Argb8888;
-        let attached = self.attach(surface, shm, None, qh, self.size, format, bgra, &[]);
+        let attached = self.attach(surface, shm, None, qh, self.size, format, bgra, &[], None);
         self.untinted = look.map(|_| frame);
         attached
     }
