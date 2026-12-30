@@ -240,4 +240,6 @@ pub(super) struct TileDone {
     pub(super) at: TileAt,
     pub(super) video_scale: u8,
     pub(super) mvs: Option<super::dct::TileMvs>,
+    /// It is as it was before, elsewhere: moved with the frame.
+    pub(super) moved: bool,
 }

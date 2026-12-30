@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use oriel_codec::smart_tile::packet_codec;
+use oriel_codec::smart_tile::{packet_codec, Moved};
 use oriel_proto::{
     config, read_video_frame_timed, ControlMessage, FrameRect, VideoCodec, VideoFrameHeader,
     WindowId,
@@ -56,6 +56,8 @@ pub(crate) struct Frame {
     pub(crate) bgra: Arc<Vec<u8>>,
     /// What changed since the frame before. Empty: anything.
     pub(crate) damage: Vec<DamageRect>,
+    /// What of that only moved since the frame before, if known.
+    pub(crate) moved: Option<Moved>,
 }
 
 impl Frame {
@@ -66,6 +68,7 @@ impl Frame {
             shape,
             bgra: decoded.bgra,
             damage: decoded.damage,
+            moved: decoded.moved,
         }
     }
 
@@ -83,12 +86,14 @@ impl Frame {
             },
             bgra: Arc::new(vec![0; (width * height * 4) as usize]),
             damage: Vec::new(),
+            moved: None,
         }
     }
 
     /// Take the place of `older`, the frame before, which is not shown: what changed in it has
     /// to be drawn with this one.
     fn replace(&mut self, older: &Self) {
+        self.moved = None;
         if (self.width, self.height) != (older.width, older.height)
             || self.damage.is_empty()
             || older.damage.is_empty()
@@ -514,6 +519,7 @@ mod tests {
             },
             bgra: Arc::new(vec![first_byte; (size * size * 4) as usize]),
             damage: damage.to_vec(),
+            moved: None,
         }
     }
 

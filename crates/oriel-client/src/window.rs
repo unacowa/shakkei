@@ -20,6 +20,8 @@ mod frames;
 mod icons;
 mod input;
 mod keep;
+#[cfg(test)]
+mod on_screen;
 mod remote;
 mod run;
 mod scale;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use oriel_codec::smart_tile::{
-    decompress_lz4_bounded, validate_frame_dims, xor_decode_row, SmartTileDecoder,
+    decompress_lz4_bounded, validate_frame_dims, xor_decode_row, Moved, SmartTileDecoder,
 };
 use oriel_proto::VideoCodec;
 
@@ -16,6 +16,8 @@ pub struct DecodedFrame {
     /// Damaged physical pixel rectangles `(x, y, w, h)` for partial compositor damage.
     /// Empty means full-frame damage.
     pub damage: Vec<(i32, i32, i32, i32)>,
+    /// What of that only moved, if known.
+    pub moved: Option<Moved>,
 }
 
 /// Codec-polymorphic per-window video decoder.
@@ -55,6 +57,7 @@ impl WindowVideoDecoder {
                     height,
                     bgra,
                     damage,
+                    moved: dec.moved().cloned(),
                 })
             }
         }
@@ -108,6 +111,7 @@ impl VideoDecoder {
             height,
             bgra: Arc::new(self.prev_bgra.clone()),
             damage: Vec::new(),
+            moved: None,
         })
     }
 }

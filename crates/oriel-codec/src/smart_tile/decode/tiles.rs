@@ -77,6 +77,7 @@ impl SmartTileDecoder {
                 mode.video_scale()
             },
             mvs: None,
+            moved: mode.base == MODE_MV_SKIP && !mode.cache_hit,
         };
         let bgra = Arc::make_mut(&mut self.bgra).as_mut_slice();
         let prev = self.old.prev();

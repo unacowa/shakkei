@@ -39,6 +39,15 @@ pub(super) mod spectral;
 mod tile;
 mod tiles;
 
+/// Tiles of a picture that are in the one before it too, elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// How far they went, right and down.
+    pub by: (i32, i32),
+    /// For each tile of the picture, row by row, whether it is one of them.
+    pub tiles: Vec<bool>,
+}
+
 /// What one packet changed so far.
 #[derive(Default)]
 struct Changes {
@@ -48,6 +57,7 @@ struct Changes {
     /// The tiles' own motion vectors; empty without a previous frame to move from.
     mvs: Vec<TileMvs>,
     any_mvs: bool,
+    moved: Option<Moved>,
 }
 
 impl Changes {
@@ -73,6 +83,8 @@ pub struct SmartTileDecoder {
     /// Quality level of the most recent non-SCC video DCT tile, preserved across lossless refresh
     /// packets so cross-tile deblocking strength does not abruptly pop during refinement.
     last_video_quality: u8,
+    /// See [`Self::moved`].
+    moved: Option<Moved>,
     /// The filters of the picture shown last, if it had any.
     shown_with: Option<Filters>,
     /// The frame before, for the packets that build on it, and framebuffers for later ones.
@@ -107,6 +119,11 @@ impl SmartTileDecoder {
         self.display_bgra_ring = Default::default();
     }
 
+    /// What only moved between the last two pictures returned. A display can move it by itself.
+    pub fn moved(&self) -> Option<&Moved> {
+        self.moved.as_ref()
+    }
+
     /// Decode a `SmartTile` packet into the persistent BGRA framebuffer, returning a shared
     /// `Arc<Vec<u8>>` (later packets are decoded into another one while it is in use)
     /// and the list of damaged physical pixel rectangles `(x, y, w, h)` for partial compositor damage.
@@ -116,6 +133,7 @@ impl SmartTileDecoder {
         height: u32,
         payload: &[u8],
     ) -> Result<(Arc<Vec<u8>>, Vec<Rect>)> {
+        self.moved = None;
         let decoded = self.decode_packet(width, height, payload);
         if decoded.is_err() {
             // Some tiles may have been written already.
@@ -142,6 +160,7 @@ impl SmartTileDecoder {
             }
             if !rest.is_empty() {
                 damage.extend(self.decode_with_damage(width, height, rest)?.1);
+                self.moved = None;
             }
             self.show_with(None, &mut damage);
             return Ok((Arc::clone(&self.bgra), damage));
@@ -169,6 +188,15 @@ impl SmartTileDecoder {
             None
         };
         self.old.changed(cols, &changes.damage);
+        // More than one area is rare, and may have moved in steps.
+        if header.num_copy_rects == 0 && !changes.whole_frame() {
+            changes.moved = frame_mv.map(|(dx, dy)| Moved {
+                by: (dx.into(), dy.into()),
+                tiles: vec![false; max_tiles],
+            });
+        } else if header.num_copy_rects > 1 || frame_mv.is_some() {
+            changes.moved = None;
+        }
         if header.has_prev() {
             if pending.tiles.is_empty() {
                 self.old
@@ -218,6 +246,10 @@ impl SmartTileDecoder {
         }
 
         let filters = self.filters(quality, changes.any_mvs);
+        // The filters work on a copy, and differently at each place.
+        if !filters.any() && self.shown_with.is_none() {
+            self.moved = changes.moved.take();
+        }
         let slot = filters.any().then(|| self.unused_display_slot());
         let shown = slot
             .and_then(|i| Arc::get_mut(&mut self.display_bgra_ring[i]))
@@ -352,6 +384,25 @@ impl SmartTileDecoder {
             changes
                 .damage
                 .push((rect.0.into(), rect.1.into(), rect.2.into(), rect.3.into()));
+            let mut tiles = vec![false; self.tile_video_scale.len()];
+            // Those that are inside it as a whole.
+            let end = |at: usize, all: u32| {
+                if at == all as usize {
+                    at.div_ceil(tile)
+                } else {
+                    at / tile
+                }
+            };
+            for ty in y.div_ceil(tile)..end(y + op.h as usize, self.height) {
+                for tx in x.div_ceil(tile)..end(x + op.w as usize, self.width) {
+                    tiles[ty * cols + tx] = true;
+                }
+            }
+            let by = |to: u16, from: u16| i32::from(to) - i32::from(from);
+            changes.moved = Some(Moved {
+                by: (by(op.dst_x, op.src_x), by(op.dst_y, op.src_y)),
+                tiles,
+            });
         }
     }
 
@@ -381,6 +432,9 @@ impl SmartTileDecoder {
         let old_scale = std::mem::replace(&mut self.tile_video_scale[tidx], video_scale);
         if video_scale > 0 {
             self.last_video_quality = packet.quality;
+        }
+        if let Some(moved) = &mut changes.moved {
+            moved.tiles[tidx] = tile.moved;
         }
         if changes.whole_frame() {
             changes.decoded[tidx] = true;

@@ -5,6 +5,7 @@
 pub mod audio;
 mod desktop_settings;
 mod gpu_buffers;
+mod gpu_images;
 pub mod hosts;
 pub mod icon;
 mod idle_inhibit;

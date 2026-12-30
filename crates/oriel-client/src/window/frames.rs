@@ -60,10 +60,10 @@ fn draw_surface(
     }
     let started = Instant::now();
     let format = wl_shm::Format::Argb8888;
-    let damage: &[DamageRect] = if buffers.forget_tint() {
-        &[]
+    let (damage, moved): (&[DamageRect], _) = if buffers.forget_tint() {
+        (&[], None)
     } else {
-        &frame.damage
+        (&frame.damage, frame.moved.as_ref())
     };
     if !buffers.attach(
         surface,
@@ -74,6 +74,7 @@ fn draw_surface(
         format,
         &frame.bgra,
         damage,
+        moved,
     ) {
         return;
     }
@@ -257,6 +258,7 @@ impl Dispatch2<WpPresentationFeedback, ClientApp> for PresentedFrame {
                 let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
                 let at = secs * 1_000_000_000 + u64::from(tv_nsec);
                 let took = Duration::from_nanos(at.saturating_sub(self.drawn_ns));
+                debug!(took_us = took.as_micros() as u64, "frame on screen");
                 stats::presented(self.window_id, Some(took));
             }
             wp_presentation_feedback::Event::Discarded => stats::presented(self.window_id, None),

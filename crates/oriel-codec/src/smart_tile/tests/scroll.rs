@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::smart_tile::compression::decompress_lz4_bounded;
-use crate::smart_tile::decode::SmartTileDecoder;
+use crate::smart_tile::decode::{Moved, SmartTileDecoder};
 use crate::smart_tile::encode::frame::all_tiles;
 use crate::smart_tile::encode::refresh::{
     RefreshStage, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES,
@@ -900,4 +900,52 @@ fn text_leaves_no_specks_where_the_page_is_plain_after_a_jump_on_vram() {
         enc.advance_test_clock(Duration::from_millis(16));
         enc.encode_gpu_texture(&frame, 90).unwrap().payload.to_vec()
     });
+}
+
+/// Moving the tiles that a packet moved, in the picture before, gives the picture after it.
+#[test]
+fn what_moved_is_in_the_picture_before() {
+    let (w, h) = (1000usize, 700usize);
+    // Text-like strokes below a bar and beside another, in a window with odd edges.
+    let screen = |top: usize| {
+        let mut px = vec![255u8; w * h * 4];
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let y = if y < 50 || x < 90 { y } else { y + top };
+            let n = (y * 40_503 + x / 2 * 9_176).wrapping_mul(2_654_435_761);
+            if y % 20 > 5 && (n >> 20) % 7 < 2 {
+                p[..3].fill((n >> 24) as u8 & 63);
+            }
+        }
+        px
+    };
+    let mut enc = SmartTileEncoder::new();
+    enc.enable_test_clock();
+    let mut dec = SmartTileDecoder::new();
+    let mut before = Vec::new();
+    let mut moved_tiles = 0;
+    let mut top = 0;
+    for step in [0, 3, 40, 64, 1, 130, 40, 0, 7, 7, 7] {
+        top += step;
+        enc.advance_test_clock(Duration::from_millis(16));
+        let pkt = enc.encode(w as u32, h as u32, &screen(top), 90);
+        let after = dec.decode(w as u32, h as u32, &pkt.payload).unwrap();
+        if let Some(Moved { by, tiles }) = dec.moved() {
+            for tile in (0..tiles.len()).filter(|&t| tiles[t]) {
+                moved_tiles += 1;
+                let (x, y) = (tile % w.div_ceil(64) * 64, tile / w.div_ceil(64) * 64);
+                let len = (w - x).min(64) * 4;
+                for row in y..(y + 64).min(h) {
+                    let at = (row * w + x) * 4;
+                    let from = (row as i32 - by.1) as usize * w + (x as i32 - by.0) as usize;
+                    assert!(
+                        after[at..at + len] == before[from * 4..from * 4 + len],
+                        "top {top}, tile {tile}"
+                    );
+                }
+            }
+        }
+        before = after;
+    }
+    assert!(moved_tiles > 500, "only {moved_tiles} tiles moved");
 }

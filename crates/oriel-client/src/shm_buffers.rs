@@ -1,5 +1,5 @@
 //! The buffers of one surface, reused so that a new frame costs only its changed pixels. They
-//! are `wl_shm` buffers until ones the host compositor's GPU reads in place are ready.
+//! are `wl_shm` buffers until ones in the memory of the host compositor's GPU are ready.
 
 #![warn(
     unsafe_op_in_unsafe_fn,
@@ -15,10 +15,12 @@
     clippy::unwrap_used
 )]
 
-use crate::gpu_buffers::{hold, is_held, GpuBuffers, Import, ImportState, Memory};
+use crate::gpu_buffers::{hold, is_held, GpuBuffers, Import, ImportState};
+use crate::gpu_images::{Area, Image, Moves, Uploader};
 use crate::link::{tinted, Look};
 use crate::window::ClientApp;
-use oriel_codec::smart_tile::{copy_frame, copy_rows};
+use anyhow::{anyhow, Result};
+use oriel_codec::smart_tile::{copy_frame, Moved};
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface,
 };
@@ -28,6 +30,7 @@ use smithay_client_toolkit::shm::{
     Shm,
 };
 use std::sync::{mpsc, Arc};
+use tracing::debug;
 
 const TILE: usize = 64;
 /// One on screen, one the host compositor may still be reading, and one to draw to.
@@ -74,32 +77,72 @@ impl Stale {
         }
     }
 
-    /// Copy the marked tiles of `frame` to `canvas`, whose rows are `pitch` bytes apart, and
-    /// unmark them.
-    fn refresh(&mut self, canvas: &mut [u8], pitch: usize, frame: &[u8]) {
-        // One large copy runs at about twice the speed of many short ones.
-        if self.tiles.iter().filter(|&&t| t).count() * 2 >= self.tiles.len() {
-            copy_rows(canvas, pitch, frame, self.width * 4);
-            self.tiles.fill(false);
-            return;
+    /// Unmark the tiles that `moved`, and return where they are now, as few areas.
+    fn take_moved(&mut self, moved: &Moved) -> Vec<Area> {
+        let mut taken = self.clone();
+        if taken.tiles.len() != moved.tiles.len() {
+            return Vec::new();
         }
-        let cols = self.width.div_ceil(TILE);
-        let stride = self.width * 4;
-        for (ty, tiles) in self.tiles.chunks_mut(cols).enumerate() {
-            for y in ty * TILE..((ty + 1) * TILE).min(self.height) {
-                let mut tx = 0;
-                while tx < cols {
-                    let run = tiles[tx..].iter().take_while(|&&t| t).count();
-                    if run > 0 {
-                        let (from, to) = (tx * TILE * 4, ((tx + run) * TILE * 4).min(stride));
-                        canvas[y * pitch + from..y * pitch + to]
-                            .copy_from_slice(&frame[y * stride + from..y * stride + to]);
-                    }
-                    tx += run + 1;
+        for ((taken, marked), &moved) in taken
+            .tiles
+            .iter_mut()
+            .zip(&mut self.tiles)
+            .zip(&moved.tiles)
+        {
+            *taken &= moved;
+            *marked &= !*taken;
+        }
+        taken.runs()
+    }
+
+    /// The marked tiles, as few areas.
+    fn areas(&self) -> Vec<Area> {
+        let int = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        if self.is_mostly_marked() {
+            return vec![(0, 0, int(self.width), int(self.height))];
+        }
+        self.runs()
+    }
+
+    /// The marked tiles, as areas of one row each.
+    fn runs(&self) -> Vec<Area> {
+        let int = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let mut areas = Vec::new();
+        for (ty, tiles) in self.tiles.chunks(self.width.div_ceil(TILE)).enumerate() {
+            let (y0, y1) = (ty * TILE, ((ty + 1) * TILE).min(self.height));
+            let mut tx = 0;
+            for run in tiles.chunk_by(|a, b| a == b) {
+                let (x0, x1) = (tx * TILE, ((tx + run.len()) * TILE).min(self.width));
+                if run[0] {
+                    areas.push((int(x0), int(y0), int(x1 - x0), int(y1 - y0)));
+                }
+                tx += run.len();
+            }
+        }
+        areas
+    }
+
+    /// Whether to copy the whole frame: that runs at about twice the speed of many short copies.
+    fn is_mostly_marked(&self) -> bool {
+        self.tiles.iter().filter(|&&t| t).count() * 2 >= self.tiles.len()
+    }
+
+    /// Copy the marked tiles of `frame` to `canvas`, and unmark them.
+    fn refresh(&mut self, canvas: &mut [u8], frame: &[u8]) {
+        if self.is_mostly_marked() {
+            // On one core: several are no faster, and take ten times the CPU time.
+            canvas.copy_from_slice(frame);
+        } else {
+            let stride = self.width * 4;
+            for (x, y, width, height) in self.areas() {
+                let (x, len) = (x as usize * 4, width as usize * 4);
+                for row in y as usize..(y + height) as usize {
+                    let at = row * stride + x;
+                    canvas[at..at + len].copy_from_slice(&frame[at..at + len]);
                 }
             }
-            tiles.fill(false);
         }
+        self.tiles.fill(false);
     }
 }
 
@@ -112,19 +155,33 @@ pub(crate) struct SurfaceBuffers {
     buffers: Vec<(Buffer, Stale)>,
     /// The memory of `buffers`. A pool never shrinks, so it goes when they are not needed.
     pool: Option<SlotPool>,
-    /// Oldest first.
-    gpu: Vec<GpuBuffer>,
-    /// The next one of `gpu`.
-    preparing: Option<Preparing>,
-    /// The last frame is in the newest of `gpu`, rather than of `buffers`.
+    gpu: OnGpu,
+    /// The last frame is in the newest buffer of `gpu`, rather than of `buffers`.
     on_gpu: bool,
     /// The last frame as it came, while it is shown in another look.
     untinted: Option<Vec<u8>>,
 }
 
+/// The way to buffers on the GPU. Only this window's frames drive it, so each step waits for one.
+#[derive(Default)]
+enum OnGpu {
+    #[default]
+    Unused,
+    Making(mpsc::Receiver<Result<(Uploader, Vec<Image>)>>),
+    Importing(GpuFrames, Vec<(Image, Arc<Import>)>),
+    Ready(GpuFrames),
+}
+
+struct GpuFrames {
+    /// Goes first: that waits until the GPU has finished with the images.
+    uploader: Uploader,
+    /// Oldest first.
+    buffers: Vec<GpuBuffer>,
+}
+
 struct GpuBuffer {
     buffer: WlBuffer,
-    memory: Memory,
+    image: Image,
     stale: Stale,
 }
 
@@ -134,32 +191,77 @@ impl Drop for GpuBuffer {
     }
 }
 
-enum Preparing {
-    Memory(mpsc::Receiver<std::io::Result<Memory>>),
-    Import(Memory, Arc<Import>),
+impl GpuFrames {
+    /// Draw `frame` to the released buffer that misses the fewest tiles: the newest one. `None`
+    /// if the compositor holds them all. What `moved` since the last frame, the GPU moves.
+    fn draw(&mut self, frame: &[u8], moved: Option<&Moved>) -> Result<Option<&WlBuffer>> {
+        let Some(i) = self.buffers.iter().rposition(|b| !is_held(&b.buffer)) else {
+            return Ok(None);
+        };
+        // On an error it stays, for the uploader to outlive what the GPU may be doing with it.
+        self.buffers[i..].rotate_left(1);
+        let Some((next, others)) = self.buffers.split_last_mut() else {
+            return Ok(None);
+        };
+        // Not the last frame if that one was the only buffer left.
+        let last = others.last().filter(|_| i < others.len());
+        let moves = moved.zip(last).map(|(moved, last)| Moves {
+            from: &last.image,
+            by: moved.by,
+            to: next.stale.take_moved(moved),
+        });
+        // Else a copy of the whole frame draws them too.
+        let moves = moves.filter(|m| !m.to.is_empty() && !next.stale.is_mostly_marked());
+        let areas = next.stale.areas();
+        if !areas.is_empty() {
+            next.stale.refresh(self.uploader.staging()?, frame);
+        }
+        if !areas.is_empty() || moves.is_some() {
+            self.uploader.draw(&mut next.image, moves, &areas)?;
+        }
+        hold(&next.buffer);
+        Ok(Some(&next.buffer))
+    }
 }
 
 impl SurfaceBuffers {
     /// Forget what the buffers hold, after a frame was not drawn.
     pub(crate) fn clear(&mut self) {
         self.buffers.clear();
-        for gpu in &mut self.gpu {
-            gpu.stale.mark(&[]);
+        self.mark_gpu(&[]);
+    }
+
+    /// Whether the newest buffer on the GPU is older than the last frame.
+    fn is_behind(&self) -> bool {
+        let OnGpu::Ready(frames) = &self.gpu else {
+            return true;
+        };
+        let newest = frames.buffers.last();
+        newest.is_none_or(|b| b.stale.tiles.contains(&true))
+    }
+
+    fn mark_gpu(&mut self, damage: &[(i32, i32, i32, i32)]) {
+        if let OnGpu::Importing(frames, _) | OnGpu::Ready(frames) = &mut self.gpu {
+            for buffer in &mut frames.buffers {
+                buffer.stale.mark(damage);
+            }
         }
     }
 
     /// Attach a buffer holding `bgra` to `surface`. It differs from the frame of the last call
-    /// only within `damage` (empty: anywhere). `false` if no buffer could be allocated.
+    /// only within `damage` (empty: anywhere), of which `moved` was elsewhere in that frame.
+    /// `false` if no buffer could be allocated.
     pub(crate) fn attach(
         &mut self,
         surface: &WlSurface,
         shm: &Shm,
-        gpu: Option<&mut GpuBuffers>,
+        mut gpu: Option<&mut GpuBuffers>,
         qh: &QueueHandle<ClientApp>,
         (width, height): (u32, u32),
         format: wl_shm::Format,
         bgra: &[u8],
         damage: &[(i32, i32, i32, i32)],
+        moved: Option<&Moved>,
     ) -> bool {
         if self.size != (width, height) {
             *self = Self {
@@ -172,28 +274,29 @@ impl SurfaceBuffers {
         for (_, stale) in &mut self.buffers {
             stale.mark(damage);
         }
-        for gpu in &mut self.gpu {
-            gpu.stale.mark(damage);
-        }
+        // The newest buffer has the last frame, unless one was not drawn or drawn elsewhere.
+        let moved = moved.filter(|_| self.on_gpu && !self.is_behind());
+        self.mark_gpu(damage);
         let needed = width as usize * height as usize * 4;
-        if let Some(gpu) = gpu.filter(|g| g.suits(width, height)) {
-            self.prepare(gpu, qh);
-        }
-        // The newest released buffer misses the fewest tiles.
-        if let Some(i) = self.gpu.iter().rposition(|g| !is_held(&g.buffer)) {
-            let mut gpu = self.gpu.remove(i);
-            let (stale, pitch) = (&mut gpu.stale, gpu.memory.pitch());
-            gpu.memory
-                .write(|canvas| stale.refresh(canvas, pitch, &bgra[..needed]));
-            hold(&gpu.buffer);
-            surface.attach(Some(&gpu.buffer), 0, 0);
-            self.gpu.push(gpu);
-            self.on_gpu = true;
-            if self.gpu.len() == MAX_BUFFERS {
+        let drawn = match (self.prepare(gpu.as_deref_mut(), qh), &mut self.gpu) {
+            (Ok(()), OnGpu::Ready(frames)) => frames.draw(&bgra[..needed], moved),
+            (prepared, _) => prepared.map(|()| None),
+        };
+        match drawn {
+            Ok(Some(buffer)) => {
+                surface.attach(Some(buffer), 0, 0);
+                self.on_gpu = true;
                 self.buffers.clear();
                 self.pool = None;
+                return true;
             }
-            return true;
+            Ok(None) => {}
+            Err(err) => {
+                self.gpu = OnGpu::Unused;
+                if let Some(gpu) = gpu {
+                    gpu.give_up(&err);
+                }
+            }
         }
         self.on_gpu = false;
         match self.draw_shm(shm, (width, height), format, bgra) {
@@ -223,7 +326,7 @@ impl SurfaceBuffers {
         let changed = look.map(|look| tinted(&frame, look));
         let bgra = changed.as_ref().unwrap_or(&frame);
         let format = wl_shm::Format::Argb8888;
-        let attached = self.attach(surface, shm, None, qh, self.size, format, bgra, &[]);
+        let attached = self.attach(surface, shm, None, qh, self.size, format, bgra, &[], None);
         self.untinted = look.map(|_| frame);
         attached
     }
@@ -242,15 +345,11 @@ impl SurfaceBuffers {
     fn last_frame(&mut self) -> Option<Vec<u8>> {
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
         if self.on_gpu {
-            let memory = &mut self.gpu.last_mut()?.memory;
-            let pitch = memory.pitch();
-            let mut frame = Vec::with_capacity(width * height * 4);
-            memory.read(|canvas| {
-                for row in canvas.chunks(pitch).take(height) {
-                    frame.extend_from_slice(&row[..width * 4]);
-                }
-            });
-            return Some(frame);
+            let OnGpu::Ready(frames) = &mut self.gpu else {
+                return None;
+            };
+            let image = &mut frames.buffers.last_mut()?.image;
+            return frames.uploader.read(image).ok().map(<[u8]>::to_vec);
         }
         let slot = self.buffers.last()?.0.slot();
         // The compositor only reads it, too.
@@ -258,50 +357,81 @@ impl SurfaceBuffers {
         canvas.get(..width * height * 4).map(<[u8]>::to_vec)
     }
 
-    /// Take the next step towards another GPU buffer. Only this window's frames drive it, so
-    /// each step waits for one.
-    fn prepare(&mut self, gpu: &mut GpuBuffers, qh: &QueueHandle<ClientApp>) {
-        let (width, height) = self.size;
-        self.preparing = match self.preparing.take() {
-            None if self.drawn >= SETTLED_FRAMES && self.gpu.len() < MAX_BUFFERS => {
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || tx.send(Memory::new(width, height)));
-                Some(Preparing::Memory(rx))
+    /// Take the next step towards buffers on the GPU.
+    fn prepare(&mut self, gpu: Option<&mut GpuBuffers>, qh: &QueueHandle<ClientApp>) -> Result<()> {
+        let size @ (width, height) = self.size;
+        let Some((gpu, (shared, offer))) = gpu.and_then(|g| {
+            let found = g.for_size(width, height)?;
+            Some((g, found))
+        }) else {
+            if !matches!(self.gpu, OnGpu::Ready(_)) {
+                self.gpu = OnGpu::Unused;
             }
-            None => None,
-            Some(Preparing::Memory(rx)) => match rx.try_recv() {
-                Ok(Ok(memory)) => {
-                    let import = gpu.import(&memory, qh);
-                    Some(Preparing::Import(memory, import))
-                }
-                Err(mpsc::TryRecvError::Empty) => Some(Preparing::Memory(rx)),
-                Ok(Err(err)) => {
-                    gpu.give_up(&err.to_string());
-                    None
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    gpu.give_up("the thread allocating memory died");
-                    None
-                }
-            },
-            Some(Preparing::Import(memory, import)) => match import.take() {
-                ImportState::Waiting => Some(Preparing::Import(memory, import)),
-                ImportState::Refused => {
-                    gpu.give_up("the compositor refused a buffer");
-                    None
-                }
-                ImportState::Done(buffer) => {
-                    let mut stale = Stale::none(width as usize, height as usize);
-                    stale.mark(&[]);
-                    self.gpu.push(GpuBuffer {
-                        buffer,
-                        memory,
-                        stale,
-                    });
-                    None
-                }
-            },
+            return Ok(());
         };
+        self.gpu = match std::mem::take(&mut self.gpu) {
+            OnGpu::Unused if self.drawn >= SETTLED_FRAMES => {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let make = || {
+                        let gpu = shared.get(&offer)?;
+                        let images = (0..MAX_BUFFERS).map(|_| Image::new(&gpu, size));
+                        Ok((Uploader::new(&gpu, size)?, images.collect::<Result<_>>()?))
+                    };
+                    tx.send(make())
+                });
+                OnGpu::Making(rx)
+            }
+            OnGpu::Making(rx) => match rx.try_recv() {
+                Ok(made) => {
+                    let (uploader, images) = made?;
+                    let size = (i32::try_from(width)?, i32::try_from(height)?);
+                    let import = |image: Image| {
+                        let import = gpu.import(&image, size, qh);
+                        (image, import)
+                    };
+                    let frames = GpuFrames {
+                        uploader,
+                        buffers: Vec::new(),
+                    };
+                    OnGpu::Importing(frames, images.into_iter().map(import).collect())
+                }
+                Err(mpsc::TryRecvError::Empty) => OnGpu::Making(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(anyhow!("the thread making images died"));
+                }
+            },
+            OnGpu::Importing(mut frames, mut left) => {
+                while let Some((image, import)) = left.pop() {
+                    match import.take() {
+                        ImportState::Waiting => {
+                            left.push((image, import));
+                            break;
+                        }
+                        ImportState::Refused => {
+                            return Err(anyhow!("the compositor refused a buffer"));
+                        }
+                        ImportState::Done(buffer) => {
+                            let mut stale = Stale::none(width as usize, height as usize);
+                            stale.mark(&[]);
+                            frames.buffers.push(GpuBuffer {
+                                buffer,
+                                image,
+                                stale,
+                            });
+                        }
+                    }
+                }
+                if left.is_empty() {
+                    debug!(width, height, "frames go through the GPU");
+                    OnGpu::Ready(frames)
+                } else {
+                    OnGpu::Importing(frames, left)
+                }
+            }
+            same => same,
+        };
+        Ok(())
     }
 
     fn draw_shm(
@@ -312,7 +442,6 @@ impl SurfaceBuffers {
         bgra: &[u8],
     ) -> Option<&Buffer> {
         let needed = width as usize * height as usize * 4;
-        let pitch = width as usize * 4;
         if self.pool.is_none() {
             self.pool = Some(SlotPool::new(needed, shm).ok()?);
         }
@@ -325,14 +454,14 @@ impl SurfaceBuffers {
         let entry = match free {
             Some(i) => {
                 let (buffer, mut stale) = self.buffers.remove(i);
-                stale.refresh(&mut buffer.canvas(pool)?[..needed], pitch, &bgra[..needed]);
+                stale.refresh(&mut buffer.canvas(pool)?[..needed], &bgra[..needed]);
                 (buffer, stale)
             }
             None => {
                 let int = |n: usize| i32::try_from(n).ok();
                 let (columns, rows) = (int(width as usize)?, int(height as usize)?);
                 let (buffer, canvas) = pool
-                    .create_buffer(columns, rows, int(pitch)?, format)
+                    .create_buffer(columns, rows, int(width as usize * 4)?, format)
                     .ok()?;
                 copy_frame(&mut canvas[..needed], &bgra[..needed]);
                 (buffer, Stale::none(width as usize, height as usize))
@@ -364,11 +493,6 @@ mod tests {
             (frame.clone(), Stale::none(w, h)),
             (frame.clone(), Stale::none(w, h)),
         ];
-        // One with longer rows, as GPU buffers have.
-        let pitch = w * 4 + 224;
-        let mut padded = vec![7u8; pitch * h];
-        let mut padded_stale = Stale::none(w, h);
-        padded_stale.mark(&[]);
         for step in 0..200usize {
             let (x, y) = (step * 37 % w, step * 53 % h);
             let (rw, rh) = (
@@ -393,17 +517,14 @@ mod tests {
             for (_, stale) in &mut canvases {
                 stale.mark(&damage);
             }
-            padded_stale.mark(&damage);
             let (canvas, stale) = &mut canvases[usize::from(step % 5 < 2)];
-            stale.refresh(canvas, w * 4, &frame);
+            let areas = stale.areas();
+            let marked =
+                (0..w * h).filter(|i| stale.tiles[i / w / TILE * w.div_ceil(TILE) + i % w / TILE]);
+            let covered: u32 = areas.iter().map(|&(_, _, w, h)| w * h).sum();
+            assert!(covered as usize == marked.count() || covered as usize == w * h);
+            stale.refresh(canvas, &frame);
             assert!(*canvas == frame, "step {step}");
-            if step % 3 == 0 {
-                padded_stale.refresh(&mut padded, pitch, &frame);
-                for (y, row) in padded.chunks(pitch).enumerate() {
-                    assert!(row[..w * 4] == frame[y * w * 4..(y + 1) * w * 4], "row {y}");
-                    assert!(row[w * 4..].iter().all(|&b| b == 7), "padding of row {y}");
-                }
-            }
         }
     }
 }

@@ -147,6 +147,7 @@ pub(super) fn decode_band(
             at,
             video_scale: mode.video_scale(),
             mvs,
+            moved: mode.base == MODE_MV_SKIP,
         });
     }
     let left = packet.raw.len() - reader.pos;

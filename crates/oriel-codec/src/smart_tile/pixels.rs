@@ -101,27 +101,6 @@ pub fn copy_frame(dst: &mut [u8], src: &[u8]) {
     pool::par_run_scoped(jobs);
 }
 
-/// Copy an image whose rows are `src_pitch` bytes apart to one with rows `dst_pitch` apart, on
-/// all cores. `dst_pitch` must not be the smaller one; the rest of each row is left alone.
-pub fn copy_rows(dst: &mut [u8], dst_pitch: usize, src: &[u8], src_pitch: usize) {
-    if dst_pitch == src_pitch {
-        return copy_frame(&mut dst[..src.len()], src);
-    }
-    let rows = (src.len() / src_pitch).div_ceil(16).max(64);
-    let jobs = dst
-        .chunks_mut(rows * dst_pitch)
-        .zip(src.chunks(rows * src_pitch))
-        .map(|(d, s)| {
-            move || {
-                for (d, s) in d.chunks_mut(dst_pitch).zip(s.chunks(src_pitch)) {
-                    d[..s.len()].copy_from_slice(s);
-                }
-            }
-        })
-        .collect();
-    pool::par_run_scoped(jobs);
-}
-
 pub(super) fn mark_stale(stale: &mut [bool], tidx: usize) {
     if let Some(stale) = stale.get_mut(tidx) {
         *stale = true;
