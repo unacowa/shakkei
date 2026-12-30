@@ -168,9 +168,9 @@ impl WindowHandler for ClientApp {
 
         let frame = win.pending_frame.take();
         if let Some(frame) = &frame {
-            win.show(frame, &self.wl);
+            win.show(frame, &self.wl, self.gpu_buffers.as_mut());
         } else if first {
-            win.show_blank(&self.wl);
+            win.show_blank(&self.wl, self.gpu_buffers.as_mut());
         } else {
             win.obey_geometry();
             // Only a commit makes the acknowledged state the window's. A new size waits for its
@@ -224,7 +224,7 @@ impl PopupHandler for ClientApp {
         };
         rp.configured = true;
         if let Some(frame) = rp.pending_frame.take() {
-            rp.show(&frame, &self.wl);
+            rp.show(&frame, &self.wl, self.gpu_buffers.as_mut());
         }
     }
 

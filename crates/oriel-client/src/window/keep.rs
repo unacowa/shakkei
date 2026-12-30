@@ -272,7 +272,7 @@ impl ClientApp {
             return;
         };
         // The scale and size set for that picture still hold.
-        if buffers.tint(&surface, &self.wl.shm, look) {
+        if buffers.tint(&surface, &self.wl.shm, &self.wl.qh, look) {
             surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surface.commit();
         }

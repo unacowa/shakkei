@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use oriel_proto::{ControlMessage, WindowId};
 use tokio::sync::mpsc;
 
+use crate::gpu_buffers::GpuBuffers;
 use crate::idle_inhibit::IdleInhibit;
 use crate::video::Mailbox;
 
@@ -49,6 +50,8 @@ pub(crate) struct ClientApp {
     popups: HashMap<WindowId, remote::RemotePopup>,
     surface_to_remote: HashMap<u32, WindowId>,
     latest_frames: Mailbox,
+    /// Absent when the compositor has no `linux-dmabuf`, or the user wants none (`gpu_buffers`).
+    pub(crate) gpu_buffers: Option<GpuBuffers>,
     /// See [`oriel_proto::config::Client::mark_windows`].
     mark_windows: bool,
 
