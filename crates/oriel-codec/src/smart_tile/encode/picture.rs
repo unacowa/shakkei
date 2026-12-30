@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 
 use crate::h264;
 use crate::smart_tile::encode::track::TileFidelity;
+use crate::smart_tile::encode::vram_frame::fills_a_picture;
 use crate::smart_tile::encode::{EncodeFrameStats, SmartTileEncoder, SmartTilePacket};
 use crate::smart_tile::format::{h264_picture_size, H264_HALF_SIZE, H264_MAGIC, TILE_SIZE};
 use crate::smart_tile::vram;
@@ -61,6 +62,8 @@ pub(in crate::smart_tile) struct Pictures {
     pub(super) background: bool,
     /// The last picture had half the size.
     last_half: bool,
+    /// The quality of the last picture.
+    quality: u8,
     /// A fast scroll is being sent in pictures of half the size.
     pub(in crate::smart_tile) in_fast_scroll: bool,
     pub(in crate::smart_tile) half_size_min_pixels: u64,
@@ -138,6 +141,7 @@ impl SmartTileEncoder {
             *encoder = Some(h264::Encoder::new(size.0, size.1, compact, half_chroma)?);
         }
         self.pictures.last_half = half_size;
+        self.pictures.quality = quality;
         let t_opened = Instant::now();
         self.pictures
             .tiles
@@ -399,8 +403,9 @@ impl SmartTileEncoder {
         quality: u8,
     ) -> Result<SmartTilePacket> {
         self.pictures.detail_pending = false;
-        match self.encode_h264_after_preview(frame, quality) {
-            Ok(packet) => Ok(packet),
+        match self.encode_in_full_size(quality) {
+            Ok(Some(packet)) => Ok(packet),
+            Ok(None) => self.encode_gpu_texture(frame, quality),
             Err(e) => {
                 self.disable_h264(&e);
                 self.encode_gpu_texture(frame, quality)
@@ -408,18 +413,38 @@ impl SmartTileEncoder {
         }
     }
 
+    /// Sharpen at once what a fast scroll left in half the size when it stopped. Returns `None` if
+    /// it is little, or if that failed; then either `lost` is set, or it is left to be sharpened
+    /// tile by tile.
+    pub(super) fn sharpen_as_picture(&mut self) -> Option<SmartTilePacket> {
+        let pictures = &self.pictures;
+        let is_opaque = |t: &&PictureTile| **t == PictureTile::Opaque;
+        let num_opaque = pictures.tiles.iter().filter(is_opaque).count();
+        if !pictures.enabled
+            || !pictures.last_half
+            || !fills_a_picture(num_opaque, self.tiles.len())
+        {
+            return None;
+        }
+        match self.encode_in_full_size(self.pictures.quality) {
+            Ok(packet) => packet,
+            Err(e) => {
+                self.disable_h264(&e);
+                self.pictures.lost = true;
+                None
+            }
+        }
+    }
+
     /// The full picture of the frame that was just sent in half the size. It is still in VRAM.
-    fn encode_h264_after_preview(
-        &mut self,
-        frame: &vram::GpuTextureFrame,
-        quality: u8,
-    ) -> Result<SmartTilePacket> {
+    /// Returns `None` if a picture was lost.
+    fn encode_in_full_size(&mut self, quality: u8) -> Result<Option<SmartTilePacket>> {
         let kinds = self.pictures.tiles.clone();
         if kinds.contains(&PictureTile::KeepsAlpha) {
             // A picture of the full size has no such tiles. The refresh sharpens them.
             self.flush_h264_reference();
             if self.pictures.lost {
-                return self.encode_gpu_texture(frame, quality);
+                return Ok(None);
             }
         }
         let opaque = kinds
@@ -427,6 +452,7 @@ impl SmartTileEncoder {
             .enumerate()
             .filter(|&(_, kind)| kind == PictureTile::Opaque);
         self.encode_h264_picture(opaque, quality, false, false)
+            .map(Some)
     }
 
     /// Start over without H.264 after a failure: the old reconstruction may be gone.

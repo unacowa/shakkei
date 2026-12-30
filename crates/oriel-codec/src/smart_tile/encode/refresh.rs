@@ -189,6 +189,11 @@ impl SmartTileEncoder {
         let stage = self.pending_refresh_stage()?;
         #[cfg(feature = "gpu-encoder")]
         {
+            if stage == RefreshStage::FastDct {
+                if let Some(packet) = self.sharpen_as_picture() {
+                    return Some(packet);
+                }
+            }
             self.flush_h264_reference();
             if self.pictures.lost {
                 // The next frame may be long in coming: send the last one again.

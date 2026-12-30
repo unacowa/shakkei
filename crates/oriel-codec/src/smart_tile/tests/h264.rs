@@ -443,6 +443,111 @@ fn a_picture_inside_a_picture_is_refused() {
     assert!(dec.decode(SIZE, SIZE, &picture.repeat(20_000)).is_err());
 }
 
+/// Fine detail everywhere, which half the size cannot show.
+fn detailed_page((w, h): (u32, u32), offset: u32) -> Vec<u8> {
+    let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y + offset)));
+    pixels
+        .flat_map(|(x, y)| {
+            let n = ((x / 2).wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263))
+                .wrapping_mul(1_274_126_177);
+            let v = (y / 16 % 128) as u8 + (n >> 25) as u8;
+            [v, v ^ 8, v / 2, 255]
+        })
+        .collect()
+}
+
+fn uploaded(
+    engine: &Arc<gpu::SmartTileGpuEngine>,
+    (w, h): (u32, u32),
+    bgra: &[u8],
+) -> vram::GpuTextureFrame {
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("scroll_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    engine.queue().write_texture(
+        texture.as_image_copy(),
+        bgra,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        size,
+    );
+    vram::GpuTextureFrame {
+        engine: Arc::clone(engine),
+        view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        texture,
+        crop_x: 0,
+        crop_y: 0,
+        width: w,
+        height: h,
+        rb_swizzle: false,
+        memory: vram::FrameMemory::Private,
+        hold: Some(Arc::new(())),
+    }
+}
+
+/// A fast scroll that stops: its last frame was blurred, and all of it must get sharp at once, not
+/// a few tiles at a time.
+#[test]
+fn what_a_fast_scroll_blurred_gets_sharp_at_once_when_it_stops() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping H.264 test: no wgpu adapter available");
+        return;
+    };
+    let (w, h) = (1920u32, 1280u32);
+    // Also with an edge that has to keep its alpha.
+    for alpha in [255, 128] {
+        let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
+        enc.set_h264(true);
+        enc.set_half_size(Some(250.0), None);
+        enc.pictures.half_size_min_pixels = 0;
+        let mut dec = SmartTileDecoder::new();
+        let error = |shown: &[u8], src: &[u8]| {
+            let off = shown.iter().zip(src).map(|(a, b)| a.abs_diff(*b) as u64);
+            off.sum::<u64>() as f64 / f64::from(w * h * 3)
+        };
+        let (mut src, mut errors) = (Vec::new(), Vec::new());
+        for step in 0..8 {
+            src = detailed_page((w, h), step * 300);
+            for px in src[..(w * 4 * 8) as usize].as_chunks_mut::<4>().0 {
+                *px = [px[0] / 2, px[1] / 2, px[2] / 2, alpha];
+            }
+            enc.advance_test_clock(Duration::from_millis(16));
+            let frame = uploaded(&engine, (w, h), &src);
+            let pkt = enc.encode_gpu_texture(&frame, 90).unwrap();
+            errors.push(error(&dec.decode(w, h, &pkt.payload).unwrap(), &src));
+        }
+        assert!(enc.pictures.in_fast_scroll);
+        enc.advance_test_clock(Duration::from_millis(40));
+        let pkt = enc.encode_lossless_refresh(384, 48 * 1024).unwrap();
+        errors.push(error(&dec.decode(w, h, &pkt.payload).unwrap(), &src));
+        eprintln!("off by {errors:.1?}");
+        assert!(errors[7] > errors[3] * 2.0, "the scroll was not blurred");
+        assert!(errors[8] < errors[3] * 1.3, "still blurred");
+        enc.advance_test_clock(Duration::from_millis(400));
+        let mut shown = Vec::new();
+        while let Some(pkt) = enc.encode_lossless_refresh(4096, 8 << 20) {
+            shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+        }
+        assert!(shown == src, "not exact after a pause");
+    }
+}
+
 /// A slow scroll after a fast one: more tiles are blurred than one frame can sharpen, and all of
 /// them must get sharp while it goes on.
 #[test]
@@ -458,57 +563,8 @@ fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
     enc.set_half_size(Some(250.0), None);
     enc.pictures.half_size_min_pixels = 0;
     let mut dec = SmartTileDecoder::new();
-    // Fine detail everywhere, which half the size cannot show.
-    let screen = |offset: u32| -> Vec<u8> {
-        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y + offset)));
-        pixels
-            .flat_map(|(x, y)| {
-                let n = ((x / 2).wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263))
-                    .wrapping_mul(1_274_126_177);
-                let v = (y / 16 % 128) as u8 + (n >> 25) as u8;
-                [v, v ^ 8, v / 2, 255]
-            })
-            .collect()
-    };
-    let size = wgpu::Extent3d {
-        width: w,
-        height: h,
-        depth_or_array_layers: 1,
-    };
-    let texture = |bgra: &[u8]| {
-        let texture = engine.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("slowing_scroll_tex"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        engine.queue().write_texture(
-            texture.as_image_copy(),
-            bgra,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            size,
-        );
-        vram::GpuTextureFrame {
-            engine: Arc::clone(&engine),
-            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
-            texture,
-            crop_x: 0,
-            crop_y: 0,
-            width: w,
-            height: h,
-            rb_swizzle: false,
-            memory: vram::FrameMemory::Private,
-            hold: Some(Arc::new(())),
-        }
-    };
+    let screen = |offset| detailed_page((w, h), offset);
+    let texture = |bgra: &[u8]| uploaded(&engine, (w, h), bgra);
     let mut offset = 0;
     // How far off the picture is after each step, and the part that is replaced in one of them.
     let (mut errors, mut errors_in_part) = (Vec::new(), Vec::new());

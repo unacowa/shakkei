@@ -37,7 +37,7 @@ const SHARPEN_TILES_PER_FRAME: usize = 250;
 const H264_MIN_TILES: usize = 64;
 
 /// Whether changes of `num_changed` tiles are enough for an H.264 picture.
-fn fills_a_picture(num_changed: usize, num_tiles: usize) -> bool {
+pub(super) fn fills_a_picture(num_changed: usize, num_tiles: usize) -> bool {
     num_changed >= H264_MIN_TILES && num_changed * 4 >= num_tiles
 }
 
