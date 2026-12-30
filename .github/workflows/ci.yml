@@ -23,7 +23,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The client and the protocol crate also build on their own, without the GPU encoder.
-      - run: cargo clippy -p oriel-client -p oriel-proto --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy -p shakkei-client -p shakkei-proto --all-targets --no-default-features -- -D warnings
       - run: cargo test --workspace
 
   # Native aarch64: runs the NEON codec kernels against their scalar references. The
@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libclang-dev libwayland-dev libxkbcommon-dev libgtk-4-dev libpipewire-0.3-dev libspa-0.2-dev libopus-dev
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p oriel-proto -p oriel-client
+      - run: cargo test -p shakkei-proto -p shakkei-client
 
   # Native Nix/Lix builds for both architectures (hits cache.nixos.org directly).
   nix-build:
@@ -57,4 +57,4 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSfL https://install.lix.systems/lix | sh -s -- install --no-confirm
           echo "/nix/var/nix/profiles/default/bin" >> "$GITHUB_PATH"
       - name: Build client and server
-        run: nix build --no-link .#oriel-client .#oriel-server
+        run: nix build --no-link .#shakkei-client .#shakkei-server

@@ -1,0 +1,28 @@
+[package]
+name = "shakkei-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["gpu-encoder"]
+# The SmartTile encoder's GPU compute and zero-copy VRAM paths (wgpu, Vulkan). Only the
+# server encodes; the client builds without it.
+gpu-encoder = ["dep:ash", "dep:bytemuck", "dep:libc", "dep:pollster", "dep:tokio", "dep:wgpu"]
+
+[dependencies]
+anyhow.workspace = true
+libc = { workspace = true, optional = true }
+lz4_flex.workspace = true
+tokio = { workspace = true, optional = true }
+tracing.workspace = true
+ash = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

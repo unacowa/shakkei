@@ -1973,7 +1973,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-client"
+name = "shakkei-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1984,9 +1984,9 @@ dependencies = [
  "libc",
  "lz4_flex",
  "opus",
- "oriel-codec",
- "oriel-desktop",
- "oriel-proto",
+ "shakkei-codec",
+ "shakkei-desktop",
+ "shakkei-proto",
  "pipewire",
  "quinn",
  "rcgen",
@@ -2005,7 +2005,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-codec"
+name = "shakkei-codec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2021,13 +2021,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-desktop"
+name = "shakkei-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
  "libc",
- "oriel-proto",
+ "shakkei-proto",
  "serde",
  "tokio",
  "tracing",
@@ -2035,7 +2035,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-proto"
+name = "shakkei-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2057,7 +2057,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oriel-server"
+name = "shakkei-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2067,10 +2067,10 @@ dependencies = [
  "libc",
  "lz4_flex",
  "opus",
- "oriel-client",
- "oriel-codec",
- "oriel-desktop",
- "oriel-proto",
+ "shakkei-client",
+ "shakkei-codec",
+ "shakkei-desktop",
+ "shakkei-proto",
  "pipewire",
  "quinn",
  "rcgen",

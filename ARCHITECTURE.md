@@ -8,11 +8,11 @@ Server and client are always the same version.
 
 | Crate | Does | Must not know |
 |---|---|---|
-| `oriel-codec` | Pixels in, packets out, and back | Wayland, the network, windows, the settings file |
-| `oriel-proto` | What server and client say to each other; file transfer, settings, tracing | the codec, Smithay |
-| `oriel-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows |
-| `oriel-server` | The compositor, the session around it, and sending | the client |
-| `oriel-client` | Local windows, input, and receiving | the server, Smithay |
+| `shakkei-codec` | Pixels in, packets out, and back | Wayland, the network, windows, the settings file |
+| `shakkei-proto` | What server and client say to each other; file transfer, settings, tracing | the codec, Smithay |
+| `shakkei-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows |
+| `shakkei-server` | The compositor, the session around it, and sending | the client |
+| `shakkei-client` | Local windows, input, and receiving | the server, Smithay |
 
 "Must not know" is the reason a crate is separate: a change that breaks it is a design change.
 A part that cannot say in a line what it must not know is a module, not a crate.

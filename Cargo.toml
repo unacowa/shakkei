@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/oriel-codec",
-    "crates/oriel-proto",
-    "crates/oriel-desktop",
-    "crates/oriel-server",
-    "crates/oriel-client",
+    "crates/shakkei-codec",
+    "crates/shakkei-proto",
+    "crates/shakkei-desktop",
+    "crates/shakkei-server",
+    "crates/shakkei-client",
 ]
 
 [workspace.package]
@@ -66,6 +66,6 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
 zbus = "5"
-oriel-proto = { path = "crates/oriel-proto" }
-oriel-codec = { path = "crates/oriel-codec", default-features = false }
-oriel-desktop = { path = "crates/oriel-desktop" }
+shakkei-proto = { path = "crates/shakkei-proto" }
+shakkei-codec = { path = "crates/shakkei-codec", default-features = false }
+shakkei-desktop = { path = "crates/shakkei-desktop" }

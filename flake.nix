@@ -1,5 +1,5 @@
 {
-  description = "Oriel remote Linux GUI application streamer";
+  description = "Shakkei remote Linux GUI application streamer";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -43,7 +43,7 @@
             cargoExtraArgs
             ;
           version = "0.1.0";
-          # Only include Rust/Cargo inputs (not workflows.toml, README.md, etc.,
+          # Only include Rust/Cargo inputs (not README.md, etc.,
           # which crane's cleanCargoSource keeps because of its *.toml match).
           src = lib.fileset.toSource {
             root = ./.;
@@ -103,7 +103,7 @@
           PKG_CONFIG_ALLOW_CROSS = "1";
         };
 
-      mkOrielClient =
+      mkShakkeiClient =
         pkgs:
         let
           lib = pkgs.lib;
@@ -113,8 +113,8 @@
 
           commonArgs = mkCommonArgs {
             inherit pkgs;
-            pname = "oriel-client";
-            cargoExtraArgs = "-p oriel-client --locked";
+            pname = "shakkei-client";
+            cargoExtraArgs = "-p shakkei-client --locked";
             nativeBuildInputs = [ buildPkgs.wrapGAppsHook4 ];
             buildInputs = [
               pkgs.glib
@@ -140,8 +140,8 @@
             doCheck = !isCross;
 
             postInstall = ''
-              install -Dm644 ${./packaging/dev.knoll.Oriel.svg} \
-                $out/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg
+              install -Dm644 ${./packaging/io.github.unacowa.Shakkei.svg} \
+                $out/share/icons/hicolor/scalable/apps/io.github.unacowa.Shakkei.svg
             '';
 
             meta = with lib; {
@@ -150,13 +150,13 @@
                 mit
                 asl20
               ];
-              mainProgram = "oriel-client";
+              mainProgram = "shakkei-client";
               platforms = supportedSystems;
             };
           }
         );
 
-      mkOrielServer =
+      mkShakkeiServer =
         pkgs:
         let
           lib = pkgs.lib;
@@ -173,8 +173,8 @@
 
           commonArgs = mkCommonArgs {
             inherit pkgs;
-            pname = "oriel-server";
-            cargoExtraArgs = "-p oriel-server --locked";
+            pname = "shakkei-server";
+            cargoExtraArgs = "-p shakkei-server --locked";
             buildInputs = [
               pkgs.libxkbcommon
               pkgs.pipewire
@@ -201,33 +201,33 @@
             # run them via CI / `nix develop` rather than inside the build sandbox.
             doCheck = false;
 
-            # Give oriel-server Nix's EGL/Vulkan/Mesa drivers via RUNPATH (never
+            # Give shakkei-server Nix's EGL/Vulkan/Mesa drivers via RUNPATH (never
             # LD_LIBRARY_PATH, so child host apps keep their native libc/GPU libs).
             # On non-NixOS hosts, also point EGL/Vulkan/DRI driver discovery at Nix's
-            # Mesa and record only the vars we injected in ORIEL_WRAPPER_UNSET_ENV so
+            # Mesa and record only the vars we injected in SHAKKEI_WRAPPER_UNSET_ENV so
             # session.rs strips them before spawning Xwayland or host apps.
             postFixup = ''
-              patchelf --add-rpath "${lib.makeLibraryPath gpuLibs}" "$out/bin/oriel-server"
+              patchelf --add-rpath "${lib.makeLibraryPath gpuLibs}" "$out/bin/shakkei-server"
               icd_files="$(printf '%s\n' ${pkgs.mesa}/share/vulkan/icd.d/*.json | paste -sd: -)"
-              wrapProgram "$out/bin/oriel-server" --run "
+              wrapProgram "$out/bin/shakkei-server" --run "
                 if [ ! -d /run/opengl-driver/share/vulkan/icd.d ]; then
-                  _oriel_unset=\"\"
+                  _shakkei_unset=\"\"
                   if [ -z \"\''${__EGL_VENDOR_LIBRARY_DIRS:-}\" ]; then
                     export __EGL_VENDOR_LIBRARY_DIRS=\"${pkgs.mesa}/share/glvnd/egl_vendor.d\"
-                    _oriel_unset=\"\''${_oriel_unset}__EGL_VENDOR_LIBRARY_DIRS,\"
+                    _shakkei_unset=\"\''${_shakkei_unset}__EGL_VENDOR_LIBRARY_DIRS,\"
                   fi
                   if [ -z \"\''${VK_DRIVER_FILES:-}\" ] && [ -z \"\''${VK_ICD_FILENAMES:-}\" ]; then
                     export VK_DRIVER_FILES=\"$icd_files\"
-                    _oriel_unset=\"\''${_oriel_unset}VK_DRIVER_FILES,\"
+                    _shakkei_unset=\"\''${_shakkei_unset}VK_DRIVER_FILES,\"
                   fi
                   if [ -z \"\''${LIBGL_DRIVERS_PATH:-}\" ]; then
                     export LIBGL_DRIVERS_PATH=\"${pkgs.mesa}/lib/dri\"
-                    _oriel_unset=\"\''${_oriel_unset}LIBGL_DRIVERS_PATH,\"
+                    _shakkei_unset=\"\''${_shakkei_unset}LIBGL_DRIVERS_PATH,\"
                   fi
-                  if [ -n \"\$_oriel_unset\" ]; then
-                    export ORIEL_WRAPPER_UNSET_ENV=\"\''${ORIEL_WRAPPER_UNSET_ENV:+\$ORIEL_WRAPPER_UNSET_ENV,}\''${_oriel_unset%,}\"
+                  if [ -n \"\$_shakkei_unset\" ]; then
+                    export SHAKKEI_WRAPPER_UNSET_ENV=\"\''${SHAKKEI_WRAPPER_UNSET_ENV:+\$SHAKKEI_WRAPPER_UNSET_ENV,}\''${_shakkei_unset%,}\"
                   fi
-                  unset _oriel_unset
+                  unset _shakkei_unset
                 fi
               "
             '';
@@ -238,7 +238,7 @@
                 mit
                 asl20
               ];
-              mainProgram = "oriel-server";
+              mainProgram = "shakkei-server";
               platforms = supportedSystems;
             };
           }
@@ -249,19 +249,19 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          oriel-client = mkOrielClient pkgs;
-          oriel-server = mkOrielServer pkgs;
+          shakkei-client = mkShakkeiClient pkgs;
+          shakkei-server = mkShakkeiServer pkgs;
         in
         {
-          default = oriel-client;
+          default = shakkei-client;
           inherit
-            oriel-client
-            oriel-server
+            shakkei-client
+            shakkei-server
             ;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          oriel-client-aarch64 = mkOrielClient pkgs.pkgsCross.aarch64-multiplatform;
-          oriel-server-aarch64 = mkOrielServer pkgs.pkgsCross.aarch64-multiplatform;
+          shakkei-client-aarch64 = mkShakkeiClient pkgs.pkgsCross.aarch64-multiplatform;
+          shakkei-server-aarch64 = mkShakkeiServer pkgs.pkgsCross.aarch64-multiplatform;
         }
       );
 
@@ -269,8 +269,8 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          client = self.packages.${system}.oriel-client;
-          server = self.packages.${system}.oriel-server;
+          client = self.packages.${system}.shakkei-client;
+          server = self.packages.${system}.shakkei-server;
         in
         {
           default = pkgs.mkShell {
