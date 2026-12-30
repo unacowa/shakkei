@@ -117,6 +117,7 @@
             cargoExtraArgs = "-p shakkei-client --locked";
             nativeBuildInputs = [ buildPkgs.wrapGAppsHook4 ];
             buildInputs = [
+              pkgs.ffmpeg-headless
               pkgs.glib
               pkgs.gtk4
               pkgs.libxkbcommon
@@ -176,9 +177,11 @@
             pname = "shakkei-server";
             cargoExtraArgs = "-p shakkei-server --locked";
             buildInputs = [
+              pkgs.ffmpeg-headless
               pkgs.libxkbcommon
               pkgs.pipewire
               pkgs.wayland
+              pkgs.x264
             ];
           };
 

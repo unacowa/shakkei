@@ -17,7 +17,7 @@ made for desktop work (browsers, editors, terminals, CAD), not for games.
 
 Early, and used daily by its author on one pair of machines: a server with an AMD GPU and a
 client with an Intel GPU, both on Arch Linux with KDE Plasma (Wayland). Other combinations,
-the Nix flake after the rename, and `aarch64` are untested. The protocol changes without notice, so
+and running the Nix or `aarch64` builds, are untested. The protocol changes without notice, so
 install the same version on both sides.
 
 Known gaps: screen sharing from remote apps, touchpad pinch, syncing Caps Lock and Num Lock,
@@ -42,7 +42,30 @@ What each part must not know, and why, is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Building
 
-### Nix / Lix (recommended)
+### Cargo
+
+Install the system libraries first:
+
+- **Arch Linux:** `sudo pacman -S --needed base-devel rust clang cmake wayland libxkbcommon gtk4 pipewire opus ffmpeg x264 xorg-xwayland`
+- **Fedora / RHEL:** `sudo dnf install wayland-devel libxkbcommon-devel gtk4-devel pipewire-devel clang-devel cmake pulseaudio-utils xorg-x11-server-Xwayland mesa-libEGL`, and the headers of FFmpeg's `libavcodec` and `libavutil` and of `x264`
+- **Ubuntu / Debian:** `sudo apt install libwayland-dev libxkbcommon-dev libgtk-4-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev libavcodec-dev libavutil-dev libx264-dev cmake pulseaudio-utils xwayland libegl1`
+
+*(Pass `--no-default-features` to `shakkei-client` to build without GTK4, which reads the icons of windows and notifications and draws the statistics.)*
+
+```bash
+# Build all crates
+cargo build --workspace
+
+# Run all tests, including the loopback client/server tests in crates/shakkei-server/tests
+cargo test --workspace
+```
+
+`shakkei-codec` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
+`gpu-encoder` feature, which the server enables. Built on its own
+(`cargo build -p shakkei-client`, as the flake does), the client leaves them out; a
+workspace build shares one `shakkei-codec`, so its client includes them.
+
+### Nix / Lix
 
 [`flake.nix`](flake.nix) builds both `shakkei-client` and `shakkei-server` using `nixos-26.11`
 and `crane`, including native `x86_64-linux` / `aarch64-linux` outputs and `x86_64` → `aarch64`
@@ -83,29 +106,6 @@ OUT=$(nix path-info --offline .#shakkei-client-aarch64)
 nix copy --to 'ssh-ng://steamos@frame?remote-program=/nix/var/nix/profiles/default/bin/nix-daemon' "$OUT"
 ssh steamos@frame "/nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/shakkei --set '$OUT'"
 ```
-
-### Cargo (without Nix)
-
-If building directly with Cargo outside `nix develop`, install the system libraries first:
-
-- **Every distribution:** besides the packages below, FFmpeg's `libavcodec` and `libavutil`, and for the server `x264`, with their headers.
-- **Fedora / RHEL:** `sudo dnf install wayland-devel libxkbcommon-devel gtk4-devel pipewire-devel clang-devel cmake pulseaudio-utils xorg-x11-server-Xwayland mesa-libEGL`
-- **Ubuntu / Debian:** `sudo apt install libwayland-dev libxkbcommon-dev libgtk-4-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev cmake pulseaudio-utils xwayland libegl1`
-
-*(Pass `--no-default-features` to `shakkei-client` to build without GTK4, which reads the icons of windows and notifications and draws the statistics.)*
-
-```bash
-# Build all crates
-cargo build --workspace
-
-# Run all tests, including the loopback client/server tests in crates/shakkei-server/tests
-cargo test --workspace
-```
-
-`shakkei-codec` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
-`gpu-encoder` feature, which the server enables. Built on its own
-(`cargo build -p shakkei-client`, as the flake does), the client leaves them out; a
-workspace build shares one `shakkei-codec`, so its client includes them.
 
 ## Usage
 
