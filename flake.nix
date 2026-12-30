@@ -151,6 +151,7 @@
               license = with licenses; [
                 mit
                 asl20
+                gpl2Plus # x264
               ];
               mainProgram = "shakkei-client";
               platforms = supportedSystems;
@@ -241,6 +242,7 @@
               license = with licenses; [
                 mit
                 asl20
+                gpl2Plus # x264
               ];
               mainProgram = "shakkei-server";
               platforms = supportedSystems;
