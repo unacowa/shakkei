@@ -14,7 +14,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::Connection;
 
 use crate::gpu_buffers::GpuBuffers;
-use crate::hosts::RenderScaleCap;
+use shakkei_proto::config::RenderScaleCap;
 
 use super::clipboard::Clipboard;
 use super::cursor::Cursor;

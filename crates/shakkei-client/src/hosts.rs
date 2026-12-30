@@ -1,127 +1,16 @@
-//! Client settings, connection URIs and SSH bootstrapping.
+//! Connection URIs and SSH bootstrapping.
 
-use std::fs;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
-use shakkei_proto::{config, PortRange};
+use shakkei_proto::config::RenderScaleCap;
+use shakkei_proto::PortRange;
 
-/// Maximum render scale cap for remote HiDPI windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RenderScaleCap {
-    #[default]
-    Uncapped,
-    Scale200,
-    Scale150,
-    Scale100,
-}
-
-impl RenderScaleCap {
-    pub fn as_max_factor(self) -> Option<f64> {
-        match self {
-            Self::Uncapped => None,
-            Self::Scale200 => Some(2.0),
-            Self::Scale150 => Some(1.5),
-            Self::Scale100 => Some(1.0),
-        }
-    }
-
-    pub fn apply(self, raw_scale: f64) -> f64 {
-        let s = if raw_scale.is_finite() && raw_scale >= 1.0 {
-            raw_scale
-        } else {
-            1.0
-        };
-        match self.as_max_factor() {
-            Some(cap) => s.min(cap).max(1.0),
-            None => s.min(4.0),
-        }
-    }
-
-    pub fn parse_cli(s: &str) -> Result<Self> {
-        let norm = s.trim().to_ascii_lowercase();
-        match norm.as_str() {
-            "uncapped" | "none" | "auto" | "0" => Ok(Self::Uncapped),
-            "2" | "2.0" | "2x" | "2.0x" | "200%" => Ok(Self::Scale200),
-            "1.5" | "1.5x" | "150%" => Ok(Self::Scale150),
-            "1" | "1.0" | "1x" | "1.0x" | "100%" => Ok(Self::Scale100),
-            _ => bail!("invalid --max-scale '{s}': expected uncapped, 2.0, 1.5, or 1.0"),
-        }
-    }
-}
-
-fn default_max_video_quality() -> u8 {
-    90
-}
-
-/// Convert a bandwidth limit in decimal MB/s (`0` = unlimited) to bytes per second.
-pub fn mbs_to_bps(mbs: u32) -> u64 {
-    u64::from(mbs).saturating_mul(1_000_000)
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ClientSettings {
-    #[serde(default)]
-    pub max_scale: RenderScaleCap,
-    /// Have the server downscale frames that integer-scale apps render above a fractional
-    /// display scale (e.g. 2x for a 120% display) before streaming them.
-    #[serde(default = "default_true")]
-    pub downscale_hidpi: bool,
-    /// Upper bound for adaptive video DCT quality (`22..=95`).
-    #[serde(default = "default_max_video_quality")]
-    pub max_video_quality: u8,
-    /// Streaming bandwidth limit in decimal MB/s (`0` = unlimited).
-    #[serde(default)]
-    pub streaming_limit_mbs: u32,
-    /// Separate file-transfer bandwidth limit in decimal MB/s (`0` = unlimited).
-    #[serde(default)]
-    pub transfer_limit_mbs: u32,
-}
-
-impl Default for ClientSettings {
-    fn default() -> Self {
-        Self {
-            max_scale: RenderScaleCap::default(),
-            downscale_hidpi: true,
-            max_video_quality: default_max_video_quality(),
-            streaming_limit_mbs: 0,
-            transfer_limit_mbs: 0,
-        }
-    }
-}
-
-impl ClientSettings {
-    pub fn stream_limits(&self) -> shakkei_proto::StreamLimits {
-        shakkei_proto::StreamLimits {
-            max_video_quality: self.max_video_quality,
-            streaming_bps: mbs_to_bps(self.streaming_limit_mbs),
-            transfer_bps: mbs_to_bps(self.transfer_limit_mbs),
-        }
-        .sanitized()
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-pub fn settings_config_path() -> PathBuf {
-    config::dir().map_or_else(
-        || PathBuf::from("shakkei-settings.json"),
-        |dir| dir.join("settings.json"),
-    )
-}
-
-pub fn load_client_settings() -> ClientSettings {
-    let path = settings_config_path();
-    let Ok(data) = fs::read_to_string(path) else {
-        return ClientSettings::default();
-    };
-    serde_json::from_str(&data).unwrap_or_default()
+/// The value of `--max-scale`.
+pub fn parse_max_scale(s: &str) -> Result<RenderScaleCap> {
+    RenderScaleCap::from_name(s)
+        .with_context(|| format!("invalid --max-scale '{s}': expected uncapped, 2.0, 1.5, or 1.0"))
 }
 
 /// Extract the hostname portion of `user@host` (or `host`).
@@ -287,26 +176,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_settings_default_missing_keys() {
-        // Settings saved before `downscale_hidpi` existed turn it on.
-        let old: ClientSettings = serde_json::from_str(r#"{"max_scale":"scale150"}"#).unwrap();
-        assert_eq!(old.max_scale, RenderScaleCap::Scale150);
-        assert!(old.downscale_hidpi);
-        let empty: ClientSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty, ClientSettings::default());
-        assert!(ClientSettings::default().downscale_hidpi);
-
-        let off = ClientSettings {
-            downscale_hidpi: false,
-            ..ClientSettings::default()
-        };
-        let json = serde_json::to_string(&off).unwrap();
-        assert_eq!(serde_json::from_str::<ClientSettings>(&json).unwrap(), off);
-        assert_eq!(mbs_to_bps(0), 0);
-        assert_eq!(mbs_to_bps(25), 25_000_000);
-    }
-
-    #[test]
     fn resolve_uri_refuses_a_uri_in_the_arguments() {
         let uri = "shakkei://127.0.0.1:7443?fp=ab&token=secret";
         let err = resolve_uri(Some(uri), None).unwrap_err().to_string();
@@ -319,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn render_scale_cap_apply_and_cli_parsing() {
+    fn the_largest_scale_is_applied_and_read_from_the_arguments() {
         assert_eq!(RenderScaleCap::Uncapped.apply(1.5), 1.5);
         assert_eq!(RenderScaleCap::Uncapped.apply(3.0), 3.0);
         assert_eq!(RenderScaleCap::Uncapped.apply(0.5), 1.0);
@@ -329,22 +198,13 @@ mod tests {
         assert_eq!(RenderScaleCap::Scale100.apply(2.0), 1.0);
 
         assert_eq!(
-            RenderScaleCap::parse_cli("uncapped").unwrap(),
+            parse_max_scale("uncapped").unwrap(),
             RenderScaleCap::Uncapped
         );
-        assert_eq!(
-            RenderScaleCap::parse_cli("2.0x").unwrap(),
-            RenderScaleCap::Scale200
-        );
-        assert_eq!(
-            RenderScaleCap::parse_cli("1.5").unwrap(),
-            RenderScaleCap::Scale150
-        );
-        assert_eq!(
-            RenderScaleCap::parse_cli("100%").unwrap(),
-            RenderScaleCap::Scale100
-        );
-        assert!(RenderScaleCap::parse_cli("3.5").is_err());
+        assert_eq!(parse_max_scale("2.0x").unwrap(), RenderScaleCap::Scale200);
+        assert_eq!(parse_max_scale("1.5").unwrap(), RenderScaleCap::Scale150);
+        assert_eq!(parse_max_scale("100%").unwrap(), RenderScaleCap::Scale100);
+        assert!(parse_max_scale("3.5").is_err());
     }
 
     #[test]

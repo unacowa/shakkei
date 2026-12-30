@@ -13,7 +13,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
     self, WpFractionalScaleV1,
 };
 
-use crate::hosts::RenderScaleCap;
+use shakkei_proto::config::RenderScaleCap;
 
 use super::ClientApp;
 

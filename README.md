@@ -137,6 +137,21 @@ apps, running between connections; later `attach` calls reuse it. Its log is
   address and UDP port(s) a new daemon listens on; by default it is any free UDP port on
   all interfaces.
 
+### Settings
+
+Both sides read `~/.config/shakkei/config.toml` when they start; `shakkei-server config` and
+`shakkei-client config` show every item with its value and what is wrong with the file. The
+server reads `[presence]` and `[performance]`, the client `[client]`. Limits of the client, for
+example:
+
+```toml
+[client]
+max_scale = 0            # draw at most at 1, 1.5 or 2 times the size (0: as the display is)
+max_quality = 90         # highest picture quality while something moves, 22 to 95
+stream_limit_mbs = 0     # MB/s for windows (0: no limit)
+transfer_limit_mbs = 0   # MB/s for copied and dragged files, each way (0: no limit)
+```
+
 ### Security model
 
 - Every connection needs a single-use token that `attach` mints over SSH. Tokens expire

@@ -3,7 +3,6 @@
 //!
 //! Read once at startup. An environment variable, where an item has one, wins over the file, and
 //! the file over the default. A mistake costs only the item it is in: that one keeps its default.
-//! Limits on the stream are elsewhere (`settings.json`).
 
 #![warn(
     unsafe_op_in_unsafe_fn,
@@ -27,6 +26,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use toml::{Table, Value};
+
+use crate::StreamLimits;
 
 /// Whose activity keeps the user from counting as away in the apps of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,55 @@ impl Performance {
     }
 }
 
+/// The largest scale the client asks apps to draw at, where its display's is larger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderScaleCap {
+    #[default]
+    Uncapped,
+    Scale200,
+    Scale150,
+    Scale100,
+}
+
+impl RenderScaleCap {
+    pub fn as_max_factor(self) -> Option<f64> {
+        match self {
+            Self::Uncapped => None,
+            Self::Scale200 => Some(2.0),
+            Self::Scale150 => Some(1.5),
+            Self::Scale100 => Some(1.0),
+        }
+    }
+
+    pub fn apply(self, raw_scale: f64) -> f64 {
+        let s = if raw_scale.is_finite() && raw_scale >= 1.0 {
+            raw_scale
+        } else {
+            1.0
+        };
+        match self.as_max_factor() {
+            Some(cap) => s.min(cap).max(1.0),
+            None => s.min(4.0),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "uncapped" | "none" | "auto" | "0" => Some(Self::Uncapped),
+            "2" | "2.0" | "2x" | "2.0x" | "200%" => Some(Self::Scale200),
+            "1.5" | "1.5x" | "150%" => Some(Self::Scale150),
+            "1" | "1.0" | "1x" | "1.0x" | "100%" => Some(Self::Scale100),
+            _ => None,
+        }
+    }
+}
+
+impl Display for RenderScaleCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_max_factor().unwrap_or(0.0))
+    }
+}
+
 /// `[client]`: how the client shows windows, and what it tells the server.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Client {
@@ -115,6 +165,28 @@ pub struct Client {
     /// Set the windows apart from those of this computer: a badge on the icon, an app id of
     /// their own, and a tag that window rules can match.
     pub mark_windows: bool,
+    pub max_scale: RenderScaleCap,
+    /// Have the server scale frames down that apps draw larger than the display shows them, as
+    /// those that only know whole scales do at 120%.
+    pub downscale_hidpi: bool,
+    /// The highest picture quality on a fast network.
+    pub max_quality: u8,
+    /// The most the server may send for windows, in MB/s (0: no limit).
+    pub stream_limit_mbs: u32,
+    /// The most file transfers may take each way, in MB/s (0: no limit).
+    pub transfer_limit_mbs: u32,
+}
+
+impl Client {
+    /// What the server has to know of the limits.
+    pub fn stream_limits(&self) -> StreamLimits {
+        let bytes = |mbs: u32| u64::from(mbs) * 1_000_000;
+        StreamLimits {
+            max_video_quality: self.max_quality,
+            streaming_bps: bytes(self.stream_limit_mbs),
+            transfer_bps: bytes(self.transfer_limit_mbs),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,6 +218,11 @@ impl Config {
             gpu_buffers: true,
             show_statistics: false,
             mark_windows: true,
+            max_scale: RenderScaleCap::Uncapped,
+            downscale_hidpi: true,
+            max_quality: 90,
+            stream_limit_mbs: 0,
+            transfer_limit_mbs: 0,
         },
     };
 }
@@ -451,6 +528,19 @@ fn parse(
         ),
         show_statistics: s.switch("show_statistics", d.show_statistics, None),
         mark_windows: s.switch("mark_windows", d.mark_windows, None),
+        max_scale: s.item("max_scale", d.max_scale, None, |v| {
+            let number = v
+                .as_float()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_integer().map(|n| n.to_string()));
+            number
+                .and_then(|n| RenderScaleCap::from_name(&n))
+                .ok_or_else(|| format!("must be 1, 1.5, 2 or 0 for no limit, not {v}"))
+        }),
+        downscale_hidpi: s.switch("downscale_hidpi", d.downscale_hidpi, None),
+        max_quality: s.number("max_quality", d.max_quality, 22..=95),
+        stream_limit_mbs: s.number("stream_limit_mbs", d.stream_limit_mbs, 0..=10_000),
+        transfer_limit_mbs: s.number("transfer_limit_mbs", d.transfer_limit_mbs, 0..=10_000),
     };
     drop(s);
 
@@ -538,6 +628,11 @@ mod tests {
             gpu_buffers = false
             show_statistics = true
             mark_windows = false
+            max_scale = 1.5
+            downscale_hidpi = false
+            max_quality = 80
+            stream_limit_mbs = 5
+            transfer_limit_mbs = 2
             "#,
             &[],
         );
@@ -564,7 +659,20 @@ mod tests {
                     gpu_buffers: false,
                     show_statistics: true,
                     mark_windows: false,
+                    max_scale: RenderScaleCap::Scale150,
+                    downscale_hidpi: false,
+                    max_quality: 80,
+                    stream_limit_mbs: 5,
+                    transfer_limit_mbs: 2,
                 },
+            }
+        );
+        assert_eq!(
+            config.client.stream_limits(),
+            StreamLimits {
+                max_video_quality: 80,
+                streaming_bps: 5_000_000,
+                transfer_bps: 2_000_000,
             }
         );
         assert_eq!(config.performance.half_size_scroll(), None);
@@ -668,6 +776,32 @@ mod tests {
         let (config, _, problems) = read(file, &[("SHAKKEI_H264", "maybe")]);
         assert!(!config.performance.h264);
         assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_largest_scale_is_one_of_four() {
+        let scale = |value: &str| {
+            let (config, items, problems) = read(&format!("[client]\nmax_scale = {value}"), &[]);
+            let item = items.iter().find(|i| i.name == "client.max_scale").unwrap();
+            // What is shown can be written back.
+            assert_eq!(
+                RenderScaleCap::from_name(&item.value),
+                Some(config.client.max_scale)
+            );
+            (config.client.max_scale, problems.len())
+        };
+        assert_eq!(scale("0"), (RenderScaleCap::Uncapped, 0));
+        assert_eq!(scale("1"), (RenderScaleCap::Scale100, 0));
+        assert_eq!(scale("1.5"), (RenderScaleCap::Scale150, 0));
+        assert_eq!(scale("2.0"), (RenderScaleCap::Scale200, 0));
+        assert_eq!(scale("3"), (RenderScaleCap::Uncapped, 1));
+        assert_eq!(scale("\"2x\""), (RenderScaleCap::Uncapped, 1));
+    }
+
+    #[test]
+    fn without_a_file_the_stream_has_the_servers_own_limits() {
+        let limits = Config::DEFAULT.client.stream_limits();
+        assert_eq!(limits, StreamLimits::default());
     }
 
     #[test]

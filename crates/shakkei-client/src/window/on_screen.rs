@@ -10,11 +10,11 @@ use shakkei_codec::smart_tile::{Moved, SmartTileEncoder};
 use shakkei_proto::{FrameRect, VideoCodec, WindowId};
 use tokio::sync::mpsc;
 
-use crate::hosts::RenderScaleCap;
 use crate::link::{tinted, POOR};
 use crate::media::WindowVideoDecoder;
 use crate::stats;
 use crate::video::{DamageRect, Frame, FrameShape};
+use shakkei_proto::config::RenderScaleCap;
 
 use super::{create_ui_channel, run_event_loop, ClientUiEvent, UiSender};
 

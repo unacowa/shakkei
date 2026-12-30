@@ -10,7 +10,8 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use shakkei_proto::{config, ControlMessage};
+use shakkei_proto::config::{self, RenderScaleCap};
+use shakkei_proto::ControlMessage;
 use tokio::sync::mpsc;
 use tracing::error;
 use tracing_subscriber::layer::SubscriberExt;
@@ -18,8 +19,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 use shakkei_client::hosts::{
-    load_client_settings, parse_uri, resolve_uri, ssh_bootstrap, take_env_secret, RenderScaleCap,
-    TOKEN_ENV, URI_ENV,
+    parse_max_scale, parse_uri, resolve_uri, ssh_bootstrap, take_env_secret, TOKEN_ENV, URI_ENV,
 };
 use shakkei_client::window::ClientUiEvent;
 
@@ -199,8 +199,8 @@ fn main() -> Result<()> {
         }) => {
             audio::set_mic_target(mic);
             let scale_cap = match max_scale {
-                Some(s) => RenderScaleCap::parse_cli(&s)?,
-                None => load_client_settings().max_scale,
+                Some(s) => parse_max_scale(&s)?,
+                None => config::get().client.max_scale,
             };
             let uri = ssh_bootstrap(&target, server_bin.as_deref(), port)?;
             let (server, fingerprint, token) = parse_uri(&uri)?;
@@ -221,13 +221,9 @@ fn main() -> Result<()> {
         }
         None => {
             audio::set_mic_target(cli.mic);
-            let cli_max_scale = cli
-                .max_scale
-                .as_deref()
-                .map(RenderScaleCap::parse_cli)
-                .transpose()?;
+            let cli_max_scale = cli.max_scale.as_deref().map(parse_max_scale).transpose()?;
             let effective_scale_cap =
-                cli_max_scale.unwrap_or_else(|| load_client_settings().max_scale);
+                cli_max_scale.unwrap_or_else(|| config::get().client.max_scale);
             if let Some(uri) = resolve_uri(cli.uri.as_deref(), env_uri)? {
                 let (server, fingerprint, token) = parse_uri(&uri)?;
                 run_gui_session(
@@ -271,7 +267,7 @@ fn run_gui_session(
     let (ui_tx, ui_rx) = window::create_ui_channel();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
 
-    let settings = load_client_settings();
+    let settings = &config::get().client;
     let greeting = [
         ControlMessage::ServerDownscale {
             enabled: settings.downscale_hidpi,

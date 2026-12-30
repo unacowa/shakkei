@@ -1973,123 +1973,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shakkei-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "clap",
- "futures-util",
- "gtk4",
- "libc",
- "lz4_flex",
- "opus",
- "shakkei-codec",
- "shakkei-desktop",
- "shakkei-proto",
- "pipewire",
- "quinn",
- "rcgen",
- "rustix 1.1.6",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "smithay-client-toolkit",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wayland-client",
- "wayland-protocols",
- "zbus",
-]
-
-[[package]]
-name = "shakkei-codec"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "bytemuck",
- "cc",
- "libc",
- "lz4_flex",
- "pollster",
- "tokio",
- "tracing",
- "wgpu",
-]
-
-[[package]]
-name = "shakkei-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "libc",
- "shakkei-proto",
- "serde",
- "tokio",
- "tracing",
- "zbus",
-]
-
-[[package]]
-name = "shakkei-proto"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fuser",
- "libc",
- "perfetto-sdk",
- "postcard",
- "quinn",
- "rcgen",
- "rustix 1.1.6",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zbus",
-]
-
-[[package]]
-name = "shakkei-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "calloop",
- "clap",
- "futures-util",
- "libc",
- "lz4_flex",
- "opus",
- "shakkei-client",
- "shakkei-codec",
- "shakkei-desktop",
- "shakkei-proto",
- "pipewire",
- "quinn",
- "rcgen",
- "rustix 1.1.6",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "smithay",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wayland-client",
- "wayland-protocols",
- "x11rb 0.13.2",
- "zbus",
-]
-
-[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2823,6 +2706,122 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shakkei-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "clap",
+ "futures-util",
+ "gtk4",
+ "libc",
+ "lz4_flex",
+ "opus",
+ "pipewire",
+ "quinn",
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "sha2",
+ "shakkei-codec",
+ "shakkei-desktop",
+ "shakkei-proto",
+ "smithay-client-toolkit",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
+ "zbus",
+]
+
+[[package]]
+name = "shakkei-codec"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bytemuck",
+ "cc",
+ "libc",
+ "lz4_flex",
+ "pollster",
+ "tokio",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "shakkei-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "libc",
+ "serde",
+ "shakkei-proto",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
+name = "shakkei-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fuser",
+ "libc",
+ "perfetto-sdk",
+ "postcard",
+ "quinn",
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
+name = "shakkei-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calloop",
+ "clap",
+ "futures-util",
+ "libc",
+ "lz4_flex",
+ "opus",
+ "pipewire",
+ "quinn",
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shakkei-client",
+ "shakkei-codec",
+ "shakkei-desktop",
+ "shakkei-proto",
+ "smithay",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
+ "x11rb 0.13.2",
+ "zbus",
 ]
 
 [[package]]

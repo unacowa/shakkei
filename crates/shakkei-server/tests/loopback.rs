@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use calloop::channel::{self, Channel};
 use shakkei_client::window::{create_ui_channel, ClientUiEvent};
+use shakkei_proto::xfer::{FileOffer, OfferSlot};
+use shakkei_proto::xfer_fuse::XferMount;
 use shakkei_proto::{read_control_message, ClientRole, FrameRect, WindowId, PROTOCOL_MAGIC};
 use shakkei_server::compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
 use shakkei_server::damage::FrameDamage;
@@ -126,6 +128,10 @@ impl TestServer {
 }
 
 async fn start_server(limits: AuthLimits) -> TestServer {
+    start_server_with(limits, None).await
+}
+
+async fn start_server_with(limits: AuthLimits, xfer_mount: Option<Arc<XferMount>>) -> TestServer {
     let creds = generate_ephemeral_credentials("unused".into(), Duration::from_secs(1)).unwrap();
     let listen = ListenSpec {
         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -151,7 +157,7 @@ async fn start_server(limits: AuthLimits) -> TestServer {
         creds,
         handle,
         event_rx,
-        None,
+        xfer_mount,
         shakkei_desktop::Desktop::default(),
         limits,
     ));
@@ -236,6 +242,109 @@ async fn client_sees_the_window_and_its_frame() {
         "decoded frame never matched the source pixels (got a frame: {})",
         last.is_some()
     );
+}
+
+/// A file on the client's clipboard is read by an app on the server, which the user holds back
+/// and lets go on, at no more than the speed the user allows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_from_the_client_can_be_paused_and_slowed_down() {
+    use shakkei_proto::{ControlMessage, StreamLimits};
+    const SIZE: usize = 6_000_000;
+    const BYTES_PER_SECOND: u64 = 3_000_000;
+
+    let dir = std::env::temp_dir().join(format!("shakkei-loopback-xfer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mountpoint = dir.join("mount");
+    let mount = match XferMount::mount(&mountpoint, tokio::runtime::Handle::current()) {
+        Ok(mount) => Arc::new(mount),
+        Err(err) => {
+            eprintln!("skipping: FUSE unavailable: {err:#}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    };
+    let content: Vec<u8> = (0..SIZE).map(|i| ((i / 251) ^ i) as u8).collect();
+    let local = dir.join("report.bin");
+    std::fs::write(&local, &content).unwrap();
+
+    let server = start_server_with(AuthLimits::default(), Some(Arc::clone(&mount))).await;
+    let (ui_tx, _ui_rx) = create_ui_channel();
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let client = tokio::spawn(shakkei_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        false,
+        1.0,
+        ui_tx,
+        ctrl_rx,
+    ));
+
+    let (offer_id, roots) = shakkei_client::xfer::OWNER
+        .offer(OfferSlot::Clipboard, &[local])
+        .unwrap();
+    let pause = |paused| ControlMessage::PauseTransfer {
+        offer_id,
+        path: vec!["report.bin".into()],
+        paused,
+    };
+    let limits = StreamLimits {
+        transfer_bps: BYTES_PER_SECOND,
+        ..StreamLimits::default()
+    };
+    ctrl_tx.send(ControlMessage::StreamLimits(limits)).unwrap();
+    // Before the offer, so that it holds from the moment the file can be seen.
+    ctrl_tx.send(pause(true)).unwrap();
+    let offer = ControlMessage::ClipboardOffer {
+        offer_id,
+        mimes: vec!["text/uri-list".into()],
+        text: None,
+        files: Some(FileOffer { offer_id, roots }),
+    };
+    ctrl_tx.send(offer).unwrap();
+
+    let remote = {
+        let mountpoint = mountpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                let offers = std::fs::read_dir(&mountpoint).unwrap();
+                let mut files = offers.map(|dir| dir.unwrap().path().join("report.bin"));
+                if let Some(file) = files.find(|file| file.is_file()) {
+                    return Some(file);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None
+        })
+        .await
+        .unwrap()
+        .expect("the file never appeared on the server")
+    };
+
+    let reader = tokio::task::spawn_blocking(move || std::fs::read(remote));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!reader.is_finished(), "a paused file must not be read");
+    let resumed = Instant::now();
+    ctrl_tx.send(pause(false)).unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(30), reader)
+        .await
+        .expect("a resumed file must be read")
+        .unwrap()
+        .unwrap();
+    assert!(read == content, "the file arrived changed");
+    // Two seconds' worth, of which a little may go at once.
+    let took = resumed.elapsed();
+    assert!(
+        took > Duration::from_secs(1),
+        "faster than allowed: {took:?}"
+    );
+
+    client.abort();
+    tokio::task::spawn_blocking(move || mount.unmount())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
