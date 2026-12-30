@@ -1,5 +1,6 @@
 //! The pointer, and what the client's input is for.
 
+use shakkei_proto::pointer::ConstraintKind;
 use shakkei_proto::WindowId;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
 use smithay::desktop::PopupManager;
@@ -8,7 +9,6 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, Serial};
-use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::set_data_device_focus;
 use smithay::wayland::selection::primary_selection::set_primary_focus;
@@ -90,6 +90,7 @@ impl AppState {
                 },
             );
             pointer.frame(self);
+            self.update_pointer_constraint();
         }
     }
 
@@ -102,6 +103,12 @@ impl AppState {
         time_ms: u32,
     ) {
         self.focused_window_id = window_id;
+        let last_window = self.last_pointer_motion.map(|(window_id, ..)| window_id);
+        if last_window == Some(window_id) && self.active_constraint() == Some(ConstraintKind::Lock)
+        {
+            // Told with a button: a locked pointer does not move.
+            return;
+        }
         self.last_pointer_motion = Some((window_id, x, y));
         if self.drags.holds_pointer() {
             return;
@@ -134,6 +141,7 @@ impl AppState {
     /// Let go of everything the client held: it is gone.
     pub(super) fn release_input(&mut self, serial: Serial, time_ms: u32) {
         self.presence.client_left();
+        self.release_pointer_constraint();
         self.release_all_tablets_and_tools(serial, time_ms);
         if let Some(pointer) = self.seat.get_pointer() {
             let held: Vec<u32> = self.pressed_buttons.drain().collect();
@@ -180,6 +188,7 @@ impl AppState {
                 },
             );
             pointer.frame(self);
+            self.update_pointer_constraint();
         }
     }
 
@@ -315,11 +324,6 @@ impl SeatHandler for AppState {
 
 /// Linux evdev code of the left mouse button, which host drags are held with.
 pub(super) const BTN_LEFT: u32 = 0x110;
-
-/// Constraints are accepted but never activated, as the protocol allows: the pointer belongs to
-/// the user's own desktop. The global is offered because toolkits may use it without checking.
-/// `zwp_relative_pointer_manager_v1` is not, as relative motion is of use only with a real lock.
-impl PointerConstraintsHandler for AppState {}
 
 /// The scroll as the app would get it from the client's own compositor.
 pub(super) fn scroll_frame(

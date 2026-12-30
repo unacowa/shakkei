@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use calloop::EventLoop;
 use shakkei_proto::config::PresenceMode;
+use shakkei_proto::pointer::{ConstraintKind, PointerConstraint, RelativeMotion};
 use shakkei_proto::selection::ReceivedClipboard;
-use shakkei_proto::WindowId;
+use shakkei_proto::{FrameRect, WindowId};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -20,8 +21,8 @@ use smithay::wayland::compositor::give_role;
 use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
 use tokio::sync::mpsc;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-    wl_surface,
+    wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -30,6 +31,12 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
     wp_linux_drm_syncobj_manager_v1, wp_linux_drm_syncobj_surface_v1,
     wp_linux_drm_syncobj_timeline_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
 };
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -150,10 +157,21 @@ impl Session {
         self.state.handle_command(command);
     }
 
-    /// What a client that connects now is told, besides that no text field has the focus.
+    /// What a client that connects now is told, besides that no text field has the focus
+    /// and nothing constrains the pointer.
     fn snapshot(&self) -> Vec<CompositorEvent> {
         let mut events = self.state.snapshot_events();
-        events.retain(|event| !matches!(event, CompositorEvent::TextField { field: None, .. }));
+        events.retain(|event| {
+            let none = matches!(
+                event,
+                CompositorEvent::TextField { field: None, .. }
+                    | CompositorEvent::PointerConstraint {
+                        constraint: None,
+                        ..
+                    }
+            );
+            !none
+        });
         events
     }
 
@@ -196,10 +214,23 @@ struct Seen {
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     syncobj: Option<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
+    seat: Option<wl_seat::WlSeat>,
+    constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    relative: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    /// What was said about the pointer.
+    pointer: Vec<Said>,
     /// The size and states each `xdg_toplevel.configure` gave, the last at the end.
     configures: Vec<((i32, i32), Vec<u8>)>,
     /// The buffers given back.
     released: Vec<wl_buffer::WlBuffer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Said {
+    Active,
+    Ended,
+    Moved,
+    Relative((f64, f64), (f64, f64)),
 }
 
 struct Window {
@@ -356,9 +387,55 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Seen {
             == wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1::interface().name
         {
             seen.syncobj = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == wl_seat::WlSeat::interface().name {
+            seen.seat = Some(registry.bind(name, 5, qh, ()));
+        } else if interface == zwp_pointer_constraints_v1::ZwpPointerConstraintsV1::interface().name
+        {
+            seen.constraints = Some(registry.bind(name, 1, qh, ()));
+        } else if interface
+            == zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1::interface().name
+        {
+            seen.relative = Some(registry.bind(name, 1, qh, ()));
         }
     }
 }
+
+delegate_noop!(Seen: ignore wl_seat::WlSeat);
+delegate_noop!(Seen: ignore wl_region::WlRegion);
+delegate_noop!(Seen: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(Seen: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+
+/// Notes what the events of `$proxy` say about the pointer.
+macro_rules! pointer_events {
+    ($proxy:ty, $($event:pat => $said:expr),*) => {
+        impl Dispatch<$proxy, ()> for Seen {
+            fn event(
+                seen: &mut Self,
+                _: &$proxy,
+                event: <$proxy as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $($event => seen.pointer.push($said),)*
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+pointer_events!(wl_pointer::WlPointer, wl_pointer::Event::Motion { .. } => Said::Moved);
+pointer_events!(zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    zwp_locked_pointer_v1::Event::Locked => Said::Active,
+    zwp_locked_pointer_v1::Event::Unlocked => Said::Ended);
+pointer_events!(zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+    zwp_confined_pointer_v1::Event::Confined => Said::Active,
+    zwp_confined_pointer_v1::Event::Unconfined => Said::Ended);
+pointer_events!(zwp_relative_pointer_v1::ZwpRelativePointerV1,
+    zwp_relative_pointer_v1::Event::RelativeMotion {
+        dx, dy, dx_unaccel, dy_unaccel, ..
+    } => Said::Relative((dx, dy), (dx_unaccel, dy_unaccel)));
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for Seen {
     fn event(
@@ -792,4 +869,340 @@ fn a_subsurface_destroyed_while_it_is_drawn_does_not_stop_its_window() {
     subsurface.destroy();
     part.destroy();
     drop(session.show(&mut app, &window, &buffers[2]));
+}
+
+use zwp_pointer_constraints_v1::Lifetime;
+
+/// An app with a window that the pointer is in.
+struct Pointed {
+    session: Session,
+    app: App,
+    window: Window,
+    window_id: WindowId,
+    pointer: wl_pointer::WlPointer,
+}
+
+impl Pointed {
+    fn new() -> Self {
+        let mut session = Session::new();
+        let mut app = session.app();
+        let (window, window_id) = session.window(&mut app);
+        let qh = app.queue.handle();
+        let pointer = app.seen.seat.as_ref().unwrap().get_pointer(&qh, ());
+        let relative = app.seen.relative.as_ref().unwrap();
+        relative.get_relative_pointer(&pointer, &qh, ());
+        session.exchange(&mut app);
+        let mut pointed = Self {
+            session,
+            app,
+            window,
+            window_id,
+            pointer,
+        };
+        pointed.move_to(10.0, 10.0);
+        pointed
+    }
+
+    fn lock(&mut self, lifetime: Lifetime) -> zwp_locked_pointer_v1::ZwpLockedPointerV1 {
+        let qh = self.app.queue.handle();
+        let constraints = self.app.seen.constraints.as_ref().unwrap();
+        constraints.lock_pointer(&self.window.surface, &self.pointer, None, lifetime, &qh, ())
+    }
+
+    fn move_to(&mut self, x: f64, y: f64) {
+        let window_id = self.window_id;
+        self.command(CompositorCommand::PointerMotion { window_id, x, y });
+        self.said();
+        self.asked();
+    }
+
+    fn command(&mut self, command: CompositorCommand) {
+        self.session.command(command);
+        self.session.exchange(&mut self.app);
+    }
+
+    /// The client's compositor applies the constraint, or ends it.
+    fn answer(&mut self, id: u32, active: bool) {
+        self.command(CompositorCommand::PointerConstrained { id, active });
+    }
+
+    fn moved(&mut self, delta: (f64, f64)) {
+        let unaccelerated = (delta.0 / 2.0, delta.1 / 2.0);
+        self.command(CompositorCommand::RelativeMotion(RelativeMotion {
+            delta,
+            unaccelerated,
+        }));
+    }
+
+    /// What the app was told since the last time.
+    fn said(&mut self) -> Vec<Said> {
+        self.session.exchange(&mut self.app);
+        std::mem::take(&mut self.app.seen.pointer)
+    }
+
+    /// What the client was asked for since the last time.
+    fn asked(&mut self) -> Vec<(Option<PointerConstraint>, Option<(f64, f64)>)> {
+        self.session.exchange(&mut self.app);
+        let told = self.session.told().into_iter();
+        told.filter_map(|event| match event {
+            CompositorEvent::PointerConstraint { constraint, warp } => Some((constraint, warp)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The id of the constraint the client was asked for, which must be all it was.
+    fn asked_id(&mut self) -> u32 {
+        match &self.asked()[..] {
+            [(Some(constraint), None)] => constraint.id,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_app_hears_of_its_lock_once_the_client_has_it() {
+    let mut t = Pointed::new();
+    let lock = t.lock(Lifetime::Persistent);
+    let asked = t.asked();
+    let [(Some(constraint), None)] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    let id = constraint.id;
+    let expected = PointerConstraint {
+        id,
+        window_id: t.window_id,
+        kind: ConstraintKind::Lock,
+        region: None,
+    };
+    assert_eq!(constraint, &expected);
+    // A client whose compositor has no locks never answers.
+    t.moved((3.0, 4.0));
+    assert_eq!(t.said(), []);
+
+    t.answer(id.wrapping_sub(1), true);
+    assert_eq!(t.said(), [], "the answer to another one");
+    t.answer(id, true);
+    t.answer(id, true);
+    assert_eq!(t.said(), [Said::Active]);
+
+    t.moved((3.0, 4.0));
+    t.moved((f64::NAN, 4.0));
+    let window_id = t.window_id;
+    let (x, y) = (12.0, 12.0);
+    t.command(CompositorCommand::PointerMotion { window_id, x, y });
+    let relative = Said::Relative((3.0, 4.0), (1.5, 2.0));
+    assert_eq!(t.said(), [relative], "a locked pointer does not move");
+    let last = t.session.state.seat.get_pointer().unwrap();
+    assert_eq!(last.current_location(), (10.0, 10.0).into());
+
+    // The app drew a cursor of its own meanwhile.
+    lock.set_cursor_position_hint(20.0, 30.5);
+    t.window.surface.commit();
+    lock.destroy();
+    assert_eq!(t.asked(), [(None, Some((20.0, 30.5)))]);
+    t.moved((3.0, 4.0));
+    assert_eq!(t.said(), []);
+    t.command(CompositorCommand::PointerMotion { window_id, x, y });
+    assert_eq!(t.said(), [Said::Moved]);
+}
+
+#[test]
+fn an_app_moves_the_cursor_only_in_its_window() {
+    let mut t = Pointed::new();
+    let lock = t.lock(Lifetime::Persistent);
+    t.asked();
+    lock.set_cursor_position_hint(-1.0, 5000.0);
+    t.window.surface.commit();
+    lock.destroy();
+    assert_eq!(t.asked(), [(None, None)]);
+
+    // To move the pointer an app may lock it without waiting for the answer.
+    let lock = t.lock(Lifetime::Persistent);
+    lock.set_cursor_position_hint(1.0, 2.0);
+    t.window.surface.commit();
+    lock.destroy();
+    assert!(matches!(
+        t.asked()[..],
+        [(Some(_), None), (None, Some((1.0, 2.0)))]
+    ));
+}
+
+#[test]
+fn only_the_window_under_the_pointer_has_a_lock() {
+    let mut t = Pointed::new();
+    let mut other = t.session.app();
+    let (_other_window, other_id) = t.session.window(&mut other);
+    t.asked();
+    let _lock = t.lock(Lifetime::Persistent);
+    let first = t.asked_id();
+    t.answer(first, true);
+    assert_eq!(t.said(), [Said::Active]);
+
+    let (x, y) = (5.0, 5.0);
+    t.command(CompositorCommand::PointerMotion {
+        window_id: other_id,
+        x,
+        y,
+    });
+    assert_eq!(t.said(), [Said::Ended]);
+    assert_eq!(t.asked(), [(None, None)]);
+    t.answer(first, true);
+    assert_eq!(t.said(), [], "too late");
+
+    // Back in the window it is asked for again.
+    let window_id = t.window_id;
+    t.command(CompositorCommand::PointerMotion { window_id, x, y });
+    let second = t.asked_id();
+    assert_ne!(first, second);
+    t.answer(second, true);
+    t.said();
+    t.command(CompositorCommand::PointerLeave { window_id });
+    assert_eq!(t.said(), [Said::Ended]);
+    assert_eq!(t.asked(), [(None, None)]);
+}
+
+#[test]
+fn the_user_can_end_a_lock() {
+    for (lifetime, asked_again) in [(Lifetime::Persistent, true), (Lifetime::Oneshot, false)] {
+        let mut t = Pointed::new();
+        let _lock = t.lock(lifetime);
+        let id = t.asked_id();
+        t.answer(id, true);
+        t.answer(id, false);
+        assert_eq!(t.said(), [Said::Active, Said::Ended]);
+        // The client keeps a persistent one, which its compositor may apply again.
+        let gone = [(None, None)];
+        assert_eq!(t.asked(), if asked_again { &[][..] } else { &gone });
+        t.answer(id, true);
+        let again = [Said::Active];
+        assert_eq!(t.said(), if asked_again { &again[..] } else { &[] });
+    }
+}
+
+#[test]
+fn a_lock_ends_with_its_client_and_the_next_one_is_asked_anew() {
+    for (lifetime, asked_again) in [(Lifetime::Persistent, true), (Lifetime::Oneshot, false)] {
+        let mut t = Pointed::new();
+        let _lock = t.lock(lifetime);
+        let old = t.asked_id();
+        t.answer(old, true);
+        t.command(CompositorCommand::ReleaseInput);
+        assert_eq!(t.said(), [Said::Active, Said::Ended]);
+        t.asked();
+        let snapshot = t.session.snapshot();
+        let ids: Vec<u32> = snapshot
+            .iter()
+            .filter_map(|event| match event {
+                CompositorEvent::PointerConstraint { constraint, .. } => {
+                    constraint.as_ref().map(|constraint| constraint.id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), usize::from(asked_again));
+        assert!(!ids.contains(&old));
+        t.answer(old, true);
+        assert_eq!(t.said(), []);
+    }
+}
+
+#[test]
+fn a_lock_ends_with_its_window_or_app() {
+    // The app forgets to destroy the lock, or is killed.
+    let mut t = Pointed::new();
+    let _lock = t.lock(Lifetime::Persistent);
+    let id = t.asked_id();
+    t.answer(id, true);
+    t.window.toplevel.destroy();
+    assert_eq!(t.asked(), [(None, None)]);
+    assert_eq!(t.said(), [Said::Active, Said::Ended]);
+
+    let mut t = Pointed::new();
+    let _lock = t.lock(Lifetime::Persistent);
+    let id = t.asked_id();
+    t.answer(id, true);
+    let Pointed {
+        mut session, app, ..
+    } = t;
+    drop((app, t.window, t.pointer, _lock));
+    session
+        .display
+        .dispatch_clients(&mut session.state)
+        .unwrap();
+    let told = session.told();
+    let released = |event: &CompositorEvent| {
+        matches!(
+            event,
+            CompositorEvent::PointerConstraint {
+                constraint: None,
+                ..
+            }
+        )
+    };
+    assert!(told.iter().any(released), "{told:?}");
+}
+
+#[test]
+fn a_region_is_told_in_the_window() {
+    let mut t = Pointed::new();
+    let qh = t.app.queue.handle();
+    let compositor = t.app.seen.compositor.clone().unwrap();
+    let child = compositor.create_surface(&qh, ());
+    let subcompositor = t.app.seen.subcompositor.as_ref().unwrap();
+    let subsurface = subcompositor.get_subsurface(&child, &t.window.surface, &qh, ());
+    subsurface.set_position(8, 4);
+    t.app.draw(&child, 32);
+    t.window.surface.commit();
+    t.session.exchange(&mut t.app);
+    t.move_to(20.0, 20.0);
+
+    let rect = |x, y, width, height| FrameRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let region = compositor.create_region(&qh, ());
+    region.add(10, 10, i32::MAX, 6);
+    region.subtract(12, 12, 2, 2);
+    region.add(-50, -50, 10, 10);
+    let constraints = t.app.seen.constraints.as_ref().unwrap();
+    let lifetime = Lifetime::Persistent;
+    let confined =
+        constraints.confine_pointer(&child, &t.pointer, Some(&region), lifetime, &qh, ());
+    let asked = t.asked();
+    let [(Some(constraint), None)] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    let id = constraint.id;
+    assert_eq!(constraint.kind, ConstraintKind::Confine);
+    let expected = vec![(true, rect(18, 14, 22, 6)), (false, rect(20, 16, 2, 2))];
+    assert_eq!(constraint.region, Some(expected));
+    t.answer(id, true);
+    assert_eq!(t.said(), [Said::Active]);
+
+    // It takes effect with the surface's next commit, and the constraint stays.
+    confined.set_region(None);
+    assert_eq!(t.asked(), []);
+    child.commit();
+    t.window.surface.commit();
+    let asked = t.asked();
+    let [(Some(constraint), None)] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(constraint.id, id);
+    let whole = vec![(true, rect(8, 4, 32, 32))];
+    assert_eq!(constraint.region, Some(whole));
+    assert_eq!(t.said(), []);
+
+    // A confined pointer moves.
+    let (window_id, x, y) = (t.window_id, 21.0, 21.0);
+    t.command(CompositorCommand::PointerMotion { window_id, x, y });
+    t.moved((2.0, 0.0));
+    let relative = Said::Relative((2.0, 0.0), (1.0, 0.0));
+    assert_eq!(t.said(), [Said::Moved, relative]);
+
+    child.destroy();
+    assert_eq!(t.asked(), [(None, None)]);
 }

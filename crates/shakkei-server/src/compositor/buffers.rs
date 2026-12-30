@@ -222,6 +222,7 @@ impl CompositorHandler for AppState {
         }
 
         self.surface_contents_updated(surface);
+        self.constrained_surface_changed(surface);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -229,6 +230,7 @@ impl CompositorHandler for AppState {
         self.gpu.surface_buffers.remove(&surface.id());
         self.pending_kde_decorations.remove(&surface.id());
         self.drop_readbacks(surface);
+        self.constrained_surface_changed(surface);
     }
 }
 

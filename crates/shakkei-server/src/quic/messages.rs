@@ -116,6 +116,7 @@ pub(super) fn message_of(event: CompositorEvent) -> Option<ControlMessage> {
             hotspot_y,
             bgra,
         },
+        E::PointerConstraint { constraint, warp } => M::PointerConstraint { constraint, warp },
         E::TabletToolCursorUpdate {
             tool_id,
             visible,
@@ -209,6 +210,8 @@ pub(super) fn command_of(message: ControlMessage) -> Option<CompositorCommand> {
             pressed,
         },
         M::PointerLeave { window_id } => C::PointerLeave { window_id },
+        M::PointerConstrained { id, active } => C::PointerConstrained { id, active },
+        M::RelativeMotion(motion) => C::RelativeMotion(motion),
         M::PointerAxis {
             window_id,
             dx,

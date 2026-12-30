@@ -18,6 +18,7 @@ mod idle;
 mod input;
 mod keyboard;
 mod launches;
+mod pointer_constraint;
 mod readback;
 mod run;
 mod scale;
@@ -59,6 +60,7 @@ use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::presentation::PresentationState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control::DataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
@@ -84,6 +86,7 @@ use drag::Drags;
 use idle::Presence;
 use keyboard::KEY_REPEAT_DELAY_MS;
 use launches::Launches;
+use pointer_constraint::Constraint;
 use readback::Gpu;
 use scale::Screen;
 use selection::Selections;
@@ -133,6 +136,7 @@ struct AppState {
     /// The client's last pointer move (window, surface-local position).
     last_pointer_motion: Option<(WindowId, f64, f64)>,
     cursor: Cursor,
+    constraint: Constraint,
 
     screen: Screen,
     gpu: Gpu,
@@ -180,6 +184,7 @@ impl AppState {
         ViewporterState::new::<Self>(dh);
         PresentationState::new::<Self>(dh, libc::CLOCK_MONOTONIC as u32);
         PointerConstraintsState::new::<Self>(dh);
+        RelativePointerManagerState::new::<Self>(dh);
         OutputManagerState::new_with_xdg_output::<Self>(dh);
         dh.create_global::<Self, ZwpTextInputManagerV3, _>(1, TextInputData);
 
@@ -227,6 +232,7 @@ impl AppState {
             pressed_buttons: HashSet::new(),
             last_pointer_motion: None,
             cursor: Cursor::default(),
+            constraint: Constraint::default(),
             screen,
             gpu,
             buffers: Buffers::default(),

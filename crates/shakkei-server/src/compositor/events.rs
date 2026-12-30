@@ -5,6 +5,7 @@ use std::os::unix::io::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use shakkei_proto::pointer::PointerConstraint;
 use shakkei_proto::text_input::TextField;
 use shakkei_proto::{FrameRect, WindowId};
 
@@ -108,6 +109,11 @@ pub enum CompositorEvent {
         hotspot_y: i32,
         bgra: Vec<u8>,
     },
+    /// See [`shakkei_proto::ControlMessage::PointerConstraint`].
+    PointerConstraint {
+        constraint: Option<PointerConstraint>,
+        warp: Option<(f64, f64)>,
+    },
     TabletToolCursorUpdate {
         tool_id: u32,
         visible: bool,
@@ -198,6 +204,7 @@ impl CompositorEvent {
             | Self::WindowClosed { .. }
             | Self::CursorUpdate { .. }
             | Self::CursorBitmap { .. }
+            | Self::PointerConstraint { .. }
             | Self::TabletToolCursorUpdate { .. }
             | Self::TabletToolCursorBitmap { .. }
             | Self::ClipboardOffer { .. }
@@ -320,9 +327,11 @@ impl AppState {
         let mut events: Vec<CompositorEvent> =
             self.ledger.snapshot().into_iter().map(Into::into).collect();
         events.extend(self.cursor.sent.clone());
+        // Also that there is none: the client may have missed that it went away.
+        events.push(self.constraint.event());
         let tools = self.tablets.tools.values();
         events.extend(tools.filter_map(|tool| tool.cursor.sent.clone()));
-        // Also that there is none: the client may have missed that it went away.
+        // Also that there is none, as above.
         let (window_id, field) = match &self.text_fields.sent {
             Some((window_id, field)) => (*window_id, Some(field.clone())),
             None => (self.focused_window_id, None),

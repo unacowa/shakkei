@@ -67,6 +67,7 @@ impl AppState {
             self.release_tools_for_window(popup_id);
         }
         self.release_tools_for_window(window_id);
+        self.update_pointer_constraint();
     }
 
     /// The window `surface` belongs to, walking up subsurface parents.

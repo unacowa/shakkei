@@ -2,6 +2,7 @@
 
 use std::os::unix::io::OwnedFd;
 
+use shakkei_proto::pointer::RelativeMotion;
 use shakkei_proto::selection::ReceivedClipboard;
 use shakkei_proto::text_input::TextInputEdit;
 use shakkei_proto::{TabletToolFrame, TabletToolType, WindowId};
@@ -58,6 +59,12 @@ pub enum CompositorCommand {
     PointerLeave {
         window_id: WindowId,
     },
+    /// See [`shakkei_proto::ControlMessage::PointerConstrained`].
+    PointerConstrained {
+        id: u32,
+        active: bool,
+    },
+    RelativeMotion(RelativeMotion),
     TabletAdded {
         tablet_id: u32,
         name: String,
@@ -202,6 +209,7 @@ impl CompositorCommand {
         matches!(
             self,
             Self::PointerMotion { .. }
+                | Self::RelativeMotion(_)
                 | Self::PointerButton { .. }
                 | Self::PointerAxis { .. }
                 | Self::TabletToolFrame(_)
@@ -255,12 +263,17 @@ impl AppState {
             C::SetServerDownscale { enabled } => self.set_server_downscale(enabled),
 
             // The session's drag is over for the client, which moves its own pointer now.
-            C::PointerMotion { .. } | C::PointerButton { .. } | C::PointerAxis { .. }
+            C::PointerMotion { .. }
+            | C::RelativeMotion(_)
+            | C::PointerButton { .. }
+            | C::PointerAxis { .. }
                 if self.outgoing_drag_ending() => {}
             C::PointerMotion { window_id, x, y } => {
                 self.pointer_motion(window_id, x, y, serial, time_ms);
             }
             C::PointerLeave { window_id } => self.pointer_leave(window_id, serial, time_ms),
+            C::PointerConstrained { id, active } => self.pointer_constrained(id, active),
+            C::RelativeMotion(motion) => self.relative_motion(motion),
             C::PointerButton {
                 window_id,
                 button,
