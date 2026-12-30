@@ -3,6 +3,7 @@
 //! they are a library so integration tests can drive them.
 
 pub mod audio;
+pub mod camera;
 mod desktop_settings;
 mod gpu_buffers;
 mod gpu_images;

@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use crate::video::{self, Viewer};
 use crate::window::{ActiveCursor, ClientUiEvent, CursorImage, UiSender};
 
+use super::camera::Cameras;
 use super::connect::{closed_as_superseded, connect_and_auth, Connected, SessionTakenOver};
 use super::offers::spawn_clipboard_applier;
 use super::sound::{play_app_stream, spawn_audio_datagram_reader, AudioSinkMap, Microphone};
@@ -79,6 +80,7 @@ pub(crate) async fn run_session(
         notify_reply_tx.clone(),
         Arc::new(crate::icon::decode_icon_rgba),
     );
+    let mut cameras = Cameras::new(conn.clone(), notify_reply_tx.clone());
     let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
 
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
@@ -158,6 +160,7 @@ pub(crate) async fn run_session(
                     let _ = desktop_tx.send(msg);
                 }
                 ControlMessage::SetMicActive { active } => microphone.set_wanted(active),
+                ControlMessage::Camera(message) => cameras.handle(message),
                 msg => {
                     if let Some(event) = ui_event(msg) {
                         let _ = ui_tx.send(event);
@@ -177,6 +180,7 @@ pub(crate) async fn run_session(
     ctrl_reader_task.abort();
     writer_task.abort();
     drop(microphone);
+    drop(cameras);
     audio_dgram_task.abort();
     uni_task.abort();
     if taken_over {

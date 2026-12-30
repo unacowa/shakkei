@@ -1,5 +1,6 @@
 //! The client's end of the QUIC connection.
 
+mod camera;
 mod connect;
 mod offers;
 mod session;
