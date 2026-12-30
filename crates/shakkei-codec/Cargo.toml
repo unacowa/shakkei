@@ -6,9 +6,11 @@ license.workspace = true
 
 [features]
 default = ["gpu-encoder"]
+# x264, for the windows of the server and the cameras of the client.
+h264-encoder = []
 # The SmartTile encoder's GPU compute and zero-copy VRAM paths (wgpu, Vulkan). Only the
-# server encodes; the client builds without it.
-gpu-encoder = ["dep:ash", "dep:bytemuck", "dep:libc", "dep:pollster", "dep:tokio", "dep:wgpu"]
+# server encodes windows; the client builds without it.
+gpu-encoder = ["h264-encoder", "dep:ash", "dep:bytemuck", "dep:libc", "dep:pollster", "dep:tokio", "dep:wgpu"]
 
 [dependencies]
 anyhow.workspace = true

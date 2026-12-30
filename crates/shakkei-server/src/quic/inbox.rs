@@ -13,6 +13,7 @@ use shakkei_proto::{ControlMessage, StreamLimits};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::debug;
 
+use crate::camera::CameraLink;
 use crate::compositor::{CommandSender, CompositorCommand};
 
 use super::forward::EventForwarder;
@@ -33,6 +34,7 @@ pub(super) struct Inbox {
     /// See [`spawn_notification_reporter`].
     notification_tx: mpsc::UnboundedSender<ControlMessage>,
     desktop_link: shakkei_desktop::ClientLink,
+    camera_link: CameraLink,
 }
 
 impl Inbox {
@@ -47,6 +49,7 @@ impl Inbox {
         transfer_limiter: Arc<RateLimiter>,
         notification_tx: mpsc::UnboundedSender<ControlMessage>,
         desktop_link: shakkei_desktop::ClientLink,
+        camera_link: CameraLink,
     ) -> Self {
         Self {
             conn,
@@ -59,6 +62,7 @@ impl Inbox {
             settings: SettingsAppliers::spawn(),
             notification_tx,
             desktop_link,
+            camera_link,
         }
     }
 
@@ -181,6 +185,7 @@ impl Inbox {
                 let _ = self.notification_tx.send(message);
             }
             message @ (M::Tray(_) | M::Media(_)) => self.desktop_link.client_sent(message),
+            M::Camera(message) => self.camera_link.client_sent(message),
             // Finding them blocks, so it is done off the session's loop.
             M::ListApps => {
                 let out_tx = self.out_tx.clone();

@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shakkei_proto::{
-    read_audio_packet, read_stream_header, write_audio_packet, write_stream_header,
-    AudioPacketHeader, StreamHeader,
+    read_audio_packet, write_audio_packet, write_stream_header, AudioPacketHeader, StreamHeader,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -14,8 +13,7 @@ use tracing::warn;
 use crate::audio::{start_per_app_playback_capture, AudioMicInjector};
 
 /// Start the display client's audio bridge: each app's playback goes to the client on a
-/// stream of its own, and microphone streams from the client are injected into the
-/// session's virtual source. Returns when the session wants the microphone, and the guard
+/// stream of its own. Returns when the session wants the microphone, and the guard
 /// that keeps playback capture running.
 pub(super) fn start_audio_bridge(
     conn: &quinn::Connection,
@@ -142,29 +140,22 @@ pub(super) fn start_audio_bridge(
         }
     };
 
-    let mic_conn = conn.clone();
-    tokio::spawn(async move {
-        while let Ok(mut recv_uni) = mic_conn.accept_uni().await {
-            tokio::spawn(async move {
-                match read_stream_header(&mut recv_uni).await {
-                    Ok(StreamHeader::AudioCapture) => match AudioMicInjector::new() {
-                        Ok(injector) => {
-                            while let Ok(Some((hdr, payload))) =
-                                read_audio_packet(&mut recv_uni).await
-                            {
-                                if let Err(err) = injector.push_audio(hdr.pts_ns, &payload) {
-                                    warn!(error = %err, "server mic push error");
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) => warn!(error = %err, "server mic injector unavailable"),
-                    },
-                    Ok(other) => warn!(?other, "unexpected uni stream from client"),
-                    Err(err) => warn!(error = %err, "failed to read client uni stream header"),
-                }
-            });
-        }
-    });
     (mic_rx, guard)
+}
+
+/// Inject a microphone stream from the client into the session's virtual source.
+pub(super) async fn receive_microphone(mut stream: quinn::RecvStream) {
+    let injector = match AudioMicInjector::new() {
+        Ok(injector) => injector,
+        Err(err) => {
+            warn!(error = %err, "server mic injector unavailable");
+            return;
+        }
+    };
+    while let Ok(Some((hdr, payload))) = read_audio_packet(&mut stream).await {
+        if let Err(err) = injector.push_audio(hdr.pts_ns, &payload) {
+            warn!(error = %err, "server mic push error");
+            break;
+        }
+    }
 }

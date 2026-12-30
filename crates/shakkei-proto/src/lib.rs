@@ -1,5 +1,6 @@
 //! Shared wire protocol and stream framing for Shakkei.
 
+pub mod camera;
 pub mod config;
 pub mod desktop;
 pub mod flight;
@@ -488,6 +489,12 @@ pub enum StreamHeader {
         media_role: String,
     },
     AudioCapture,
+    /// Client -> Server: the pictures of a camera in H.264, each written with
+    /// [`camera::write_camera_picture`].
+    Camera {
+        id: u32,
+        mode: camera::CameraMode,
+    },
 }
 
 /// Identifies the role of a newly opened secondary bidirectional QUIC stream.
@@ -915,6 +922,8 @@ pub enum ControlMessage {
     Media(desktop::MediaMessage),
     /// Server -> Client: which apps ask to keep the screen on.
     IdleInhibit(desktop::IdleInhibit),
+    /// The client's cameras (see [`camera::CameraMessage`] for the direction of each).
+    Camera(camera::CameraMessage),
 }
 
 /// Availability and running state of the host's `org.freedesktop.secrets` service, as

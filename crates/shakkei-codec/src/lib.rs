@@ -4,6 +4,7 @@
 //! uses it passes those choices in. The encoder keeps the picture the decoder has, so both
 //! live here and share their arithmetic.
 
+pub mod camera;
 mod h264;
 mod pool;
 pub mod smart_tile;

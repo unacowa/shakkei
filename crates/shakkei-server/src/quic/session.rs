@@ -6,20 +6,23 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use quinn::VarInt;
 use shakkei_proto::{
-    read_control_message, write_control_message, ControlMessage, VideoCodec, CLOSE_CODE_SUPERSEDED,
+    read_control_message, read_stream_header, write_control_message, ControlMessage, StreamHeader,
+    VideoCodec, CLOSE_CODE_SUPERSEDED,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
+use crate::camera::VirtualCameras;
 use crate::compositor::{CompositorCommand, CompositorEvent};
 use crate::resync::{Resync, Step};
 
 use super::accept::Shared;
+use super::camera::receive_camera;
 use super::credentials::peer_cert_fingerprint;
 use super::display::take_over_display;
 use super::forward::EventForwarder;
 use super::inbox::{spawn_notification_reporter, Inbox};
-use super::sound::start_audio_bridge;
+use super::sound::{receive_microphone, start_audio_bridge};
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -138,6 +141,13 @@ pub(super) async fn run_display_session(
         };
         shared.desktop.attach(out_tx.clone(), Arc::new(tokens))
     };
+    let camera_link = shared.cameras.attach(out_tx.clone());
+    let uni_streams = spawn_uni_stream_acceptor(
+        conn.clone(),
+        enable_audio_bridge,
+        shared.cameras.clone(),
+        out_tx.clone(),
+    );
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
     let (limits_tx, limits_rx) = watch::channel(shakkei_proto::StreamLimits::default());
@@ -162,6 +172,7 @@ pub(super) async fn run_display_session(
         transfer_limiter,
         notification_tx,
         desktop_link,
+        camera_link,
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
@@ -225,6 +236,7 @@ pub(super) async fn run_display_session(
     // this one's input or audio bridge.
     drop(ev_rx);
     ctrl_reader_task.abort();
+    uni_streams.abort();
     fwd.shutdown();
     let _ = cmd_tx.send(CompositorCommand::ReleaseInput);
     drop(audio_bridge_guard);
@@ -240,4 +252,31 @@ pub(super) async fn run_display_session(
         return Ok(());
     }
     loop_res
+}
+
+/// Accept the client's streams, its microphone and its cameras, and serve each in a task of its
+/// own until the connection closes.
+fn spawn_uni_stream_acceptor(
+    conn: quinn::Connection,
+    enable_audio_bridge: bool,
+    cameras: VirtualCameras,
+    to_client: mpsc::UnboundedSender<ControlMessage>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(mut stream) = conn.accept_uni().await {
+            let (cameras, to_client) = (cameras.clone(), to_client.clone());
+            tokio::spawn(async move {
+                match read_stream_header(&mut stream).await {
+                    Ok(StreamHeader::AudioCapture) if enable_audio_bridge => {
+                        receive_microphone(stream).await;
+                    }
+                    Ok(StreamHeader::Camera { id, mode }) => {
+                        receive_camera(stream, id, mode, cameras, to_client).await;
+                    }
+                    Ok(other) => warn!(?other, "unexpected uni stream from client"),
+                    Err(err) => warn!(error = %err, "failed to read client uni stream header"),
+                }
+            });
+        }
+    })
 }

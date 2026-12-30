@@ -1,5 +1,5 @@
-// Low-latency H.264 (full range, BT.709): x264 to encode, libavcodec to decode.
-// One picture in, one picture out: no lookahead, no frame threads, no B-frames.
+// Low-latency H.264: x264 to encode, libavcodec to decode. One picture in, one picture out: no
+// lookahead, no frame threads, no B-frames. Windows are full range BT.709; cameras are BT.601.
 #include <libavcodec/avcodec.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -63,6 +63,40 @@ fail:
     return NULL;
 }
 
+// For a camera: 4:2:0, at an even quality below `kbps`.
+struct shakkei_h264_enc *shakkei_camera_enc_open(int width, int height, int fps, int kbps) {
+    struct shakkei_h264_enc *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    x264_param_t *p = &e->param;
+    if (x264_param_default_preset(p, "veryfast", "zerolatency") < 0) goto fail;
+    p->i_log_level = X264_LOG_ERROR;
+    p->i_width = width;
+    p->i_height = height;
+    p->i_csp = X264_CSP_I420;
+    p->i_threads = 1;
+    p->i_fps_num = fps;
+    p->i_fps_den = 1;
+    p->b_vfr_input = 0;
+    // The stream is reliable, so a picture stands on its own only when asked for.
+    p->i_keyint_max = X264_KEYINT_MAX_INFINITE;
+    p->i_scenecut_threshold = 0;
+    p->rc.i_rc_method = X264_RC_CRF;
+    p->rc.f_rf_constant = 23;
+    p->rc.i_vbv_max_bitrate = kbps;
+    p->rc.i_vbv_buffer_size = kbps / 4; // a quarter of a second
+    p->vui.b_fullrange = 0;
+    p->vui.i_colmatrix = 6;
+    p->b_repeat_headers = 1;
+    p->b_annexb = 1;
+    if (x264_param_apply_profile(p, "high") < 0) goto fail;
+    e->x264 = x264_encoder_open(p);
+    if (!e->x264) goto fail;
+    return e;
+fail:
+    free(e);
+    return NULL;
+}
+
 void shakkei_h264_enc_close(struct shakkei_h264_enc *e) {
     x264_encoder_close(e->x264);
     free(e);
@@ -107,6 +141,29 @@ int shakkei_h264_enc_encode(struct shakkei_h264_enc *e, const uint8_t *yuv, int 
     }
     return size;
 }
+
+// `yuv` is three planes without padding. As shakkei_h264_enc_encode otherwise.
+int shakkei_camera_enc_encode(struct shakkei_h264_enc *e, const uint8_t *yuv, int key,
+                              const uint8_t **out) {
+    x264_picture_t in, pic;
+    x264_picture_init(&in);
+    in.i_type = key ? X264_TYPE_IDR : X264_TYPE_AUTO;
+    in.i_pts = e->pts++;
+    in.img.i_csp = X264_CSP_I420;
+    in.img.i_plane = 3;
+    size_t luma = (size_t)e->param.i_width * e->param.i_height;
+    in.img.plane[0] = (uint8_t *)yuv;
+    in.img.plane[1] = in.img.plane[0] + luma;
+    in.img.plane[2] = in.img.plane[1] + luma / 4;
+    in.img.i_stride[0] = e->param.i_width;
+    in.img.i_stride[1] = in.img.i_stride[2] = e->param.i_width / 2;
+    x264_nal_t *nals;
+    int count;
+    int size = x264_encoder_encode(e->x264, &nals, &count, &in, &pic);
+    if (size <= 0) return -1;
+    *out = nals[0].p_payload;
+    return size;
+}
 #endif
 
 struct shakkei_h264_dec {
@@ -122,8 +179,8 @@ void shakkei_h264_dec_close(struct shakkei_h264_dec *d) {
     free(d);
 }
 
-struct shakkei_h264_dec *shakkei_h264_dec_open(int threads) {
-    const AVCodec *codec = avcodec_find_decoder_by_name("h264");
+struct shakkei_h264_dec *shakkei_h264_dec_open(int threads, int jpeg) {
+    const AVCodec *codec = avcodec_find_decoder_by_name(jpeg ? "mjpeg" : "h264");
     struct shakkei_h264_dec *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->ctx = codec ? avcodec_alloc_context3(codec) : NULL;
@@ -141,22 +198,61 @@ fail:
     return NULL;
 }
 
-// Decodes one picture of exactly `width` x `height`. Returns 0, or a negative value.
-// `out` stays valid until the next call.
-int shakkei_h264_dec_decode(struct shakkei_h264_dec *d, const uint8_t *data, int size, int width,
-                          int height, struct planes *out) {
+// Decodes one picture of exactly `width` x `height` into `d->frame`.
+static int decode(struct shakkei_h264_dec *d, const uint8_t *data, int size, int width,
+                  int height) {
     if (av_new_packet(d->pkt, size) < 0) return -1; // zeroes the padding
     memcpy(d->pkt->data, data, size);
     int ret = avcodec_send_packet(d->ctx, d->pkt);
     av_packet_unref(d->pkt);
     if (ret < 0) return -2;
     if (avcodec_receive_frame(d->ctx, d->frame) < 0) return -3;
+    if (d->frame->width != width || d->frame->height != height) return -4;
+    return 0;
+}
+
+// Decodes one picture of exactly `width` x `height`. Returns 0, or a negative value.
+// `out` stays valid until the next call.
+int shakkei_h264_dec_decode(struct shakkei_h264_dec *d, const uint8_t *data, int size, int width,
+                          int height, struct planes *out) {
+    int ret = decode(d, data, size, width, height);
+    if (ret < 0) return ret;
     AVFrame *f = d->frame;
-    if (f->width != width || f->height != height) return -4;
     out->half_chroma = f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P;
     if (!out->half_chroma && f->format != AV_PIX_FMT_YUV444P && f->format != AV_PIX_FMT_YUVJ444P)
         return -5;
     out->chroma_step = 1;
+    for (int i = 0; i < 3; i++) {
+        out->data[i] = f->data[i];
+        out->stride[i] = f->linesize[i];
+    }
+    return 0;
+}
+
+struct camera_planes {
+    const uint8_t *data[3];
+    int stride[3];
+    int half_columns; // of the chroma planes
+    int half_rows;
+    int full_range;
+};
+
+// As shakkei_h264_dec_decode, for the pictures of cameras.
+int shakkei_camera_dec_decode(struct shakkei_h264_dec *d, const uint8_t *data, int size, int width,
+                              int height, struct camera_planes *out) {
+    int ret = decode(d, data, size, width, height);
+    if (ret < 0) return ret;
+    AVFrame *f = d->frame;
+    switch (f->format) {
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P: out->half_columns = out->half_rows = 1; break;
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUVJ422P: out->half_columns = 1; out->half_rows = 0; break;
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUVJ444P: out->half_columns = out->half_rows = 0; break;
+    default: return -5;
+    }
+    out->full_range = f->color_range == AVCOL_RANGE_JPEG;
     for (int i = 0; i < 3; i++) {
         out->data[i] = f->data[i];
         out->stride[i] = f->linesize[i];

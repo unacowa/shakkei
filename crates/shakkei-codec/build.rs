@@ -1,7 +1,7 @@
-//! Builds the H.264 shim over the system's libavcodec and, for the server, libx264.
+//! Builds the H.264 shim over the system's libavcodec and, for whoever encodes, libx264.
 
 fn main() {
-    let encoder = std::env::var_os("CARGO_FEATURE_GPU_ENCODER").is_some();
+    let encoder = std::env::var_os("CARGO_FEATURE_H264_ENCODER").is_some();
     println!("cargo:rerun-if-changed=src/h264_shim.c");
     let mut build = cc::Build::new();
     build.file("src/h264_shim.c").opt_level(2);
