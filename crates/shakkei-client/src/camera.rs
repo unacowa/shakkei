@@ -513,9 +513,11 @@ fn capture_format(format: Format, mode: CameraMode) -> Object {
     object
 }
 
-/// Ask for buffers in memory that can be mapped.
+/// Ask for buffers in memory that can be mapped. The kernel's cameras lend theirs as DMA-BUFs.
 fn capture_buffers() -> Object {
-    let types = (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr);
+    let types = (1 << spa::sys::SPA_DATA_MemFd)
+        | (1 << spa::sys::SPA_DATA_DmaBuf)
+        | (1 << spa::sys::SPA_DATA_MemPtr);
     let types = ChoiceValue::Int(Choice(
         ChoiceFlags::empty(),
         ChoiceEnum::Flags {
