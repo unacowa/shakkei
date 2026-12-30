@@ -73,6 +73,7 @@ impl WindowVideoEncoder {
     ) -> Result<EncodedFrame> {
         match (self, pixels) {
             (Self::SmartTile(enc), FramePixels::Gpu(gpu_handle)) => {
+                let _measure = gpu_handle.measure_encode();
                 let frame = gpu_handle.as_texture_frame();
                 let rects = damage.clipped_rects(width, height);
                 let pkt = enc.encode_gpu_texture_with_damage(&frame, quality, rects.as_deref())?;

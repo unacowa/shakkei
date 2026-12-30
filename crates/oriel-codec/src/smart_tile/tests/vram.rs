@@ -1551,7 +1551,7 @@ fn vram_scan_of_the_damage_finds_all_that_a_full_scan_does() {
             width: w,
             height: h,
             rb_swizzle: false,
-            external_memory: false,
+            memory: vram::FrameMemory::Private,
             hold: Some(Arc::new(()) as _),
         }
     };

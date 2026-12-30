@@ -651,8 +651,24 @@ fn an_app_gets_a_buffer_back_once_nobody_reads_it() {
     drop(read_too);
     assert_eq!(released(&mut session, &mut app), [2]);
 
-    // A window that closes keeps nothing.
+    // An encoder that takes long gets a copy even if there are others.
     drop(copied);
+    for (encode_time, stays_in_place) in [(0, true), (30, false)] {
+        let FramePixels::Gpu(handle) = session.show(&mut app, &window, &buffers[1]) else {
+            panic!("expected a picture on the GPU");
+        };
+        let encode = handle.measure_encode();
+        std::thread::sleep(Duration::from_millis(encode_time));
+        drop(encode);
+        let next = session.show(&mut app, &window, &buffers[2]);
+        let FramePixels::Gpu(next) = &next else {
+            panic!("expected a picture on the GPU");
+        };
+        assert_eq!(next.app_frame().is_some(), stays_in_place);
+    }
+    released(&mut session, &mut app);
+
+    // A window that closes keeps nothing.
     drop(session.show(&mut app, &window, &buffers[3]));
     assert_eq!(released(&mut session, &mut app), [0; 0]);
     window.destroy();

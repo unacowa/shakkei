@@ -42,7 +42,7 @@ use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::drm_syncobj::supports_syncobj_eventfd;
 use tracing::{debug, info, warn};
 
-use crate::app_frames::AppFrame;
+use crate::app_frames::{AppFrame, EncodeTime};
 use crate::shm_frames::ShmSource;
 
 /// Readback textures kept for reuse; one per buffer size, so windows and subsurfaces of
@@ -238,6 +238,8 @@ enum FrameHold {
 #[derive(Clone)]
 pub struct GpuFrameHandle {
     inner: FrameHold,
+    /// Set if it is what an app committed, not something made of it.
+    encode_time: Option<EncodeTime>,
     pub crop_x: u32,
     pub crop_y: u32,
     pub width: u32,
@@ -277,6 +279,15 @@ impl GpuFrameHandle {
             FrameHold::App(frame) => Some(frame),
             FrameHold::Slot(_) => None,
         }
+    }
+
+    pub(crate) fn set_encode_time(&mut self, time: EncodeTime) {
+        self.encode_time = Some(time);
+    }
+
+    /// To be kept while the frame is encoded.
+    pub(crate) fn measure_encode(&self) -> Option<impl Drop> {
+        self.encode_time.as_ref().map(EncodeTime::measure)
     }
 
     fn dmabuf(&self) -> &Dmabuf {
@@ -582,6 +593,7 @@ impl GpuImporter {
             width: whole.size.w as u32,
             height: whole.size.h as u32,
             inner: FrameHold::App(Arc::new(AppFrame::new(dmabuf.clone(), Arc::clone(image)))),
+            encode_time: None,
         })
     }
 
@@ -766,6 +778,7 @@ impl GpuImporter {
                 slot: Some(slot),
                 pool,
             })),
+            encode_time: None,
             crop_x: 0,
             crop_y: 0,
             width: w,
@@ -957,6 +970,7 @@ impl GpuImporter {
                 slot: Some(slot),
                 pool,
             })),
+            encode_time: None,
             crop_x: 0,
             crop_y: 0,
             width,
@@ -1063,6 +1077,7 @@ impl GpuImporter {
                 slot: Some(slot),
                 pool,
             })),
+            encode_time: None,
             crop_x: 0,
             crop_y: 0,
             width,

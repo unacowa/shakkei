@@ -59,4 +59,4 @@ before the message that opens its window, and waits for it in the client's mailb
 
 An app's GPU buffer is taken in where it is: the encoder reads the app's memory, and the app gets
 the buffer back when the last reader has dropped the frame. `gpu.rs` copies it first if the encoder
-cannot read it, or if the app would have no buffer left to draw in (`app_frames.rs`).
+cannot read it, or if the app would have to wait for it (`app_frames.rs`).

@@ -3,6 +3,10 @@
 //! The app gets such a buffer back once nobody reads it any more. Until then it needs another one
 //! to draw its next frame in, so a surface has only as many of its buffers lent to us as leave
 //! it one.
+//!
+//! Some apps, such as Chromium, also draw no further until they have the buffer before the last
+//! back. An encoder that takes long would slow them down, and get older pictures for it. It gets
+//! copies, unless the app has shown that it takes more buffers when it needs them.
 #![warn(
     unsafe_op_in_unsafe_fn,
     clippy::allow_attributes,
@@ -18,8 +22,9 @@
 )]
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
 use oriel_codec::smart_tile::dmabuf::ImportedImage;
@@ -31,6 +36,9 @@ use smithay::wayland::drm_syncobj::DrmSyncPoint;
 /// Even an app that has shown fewer can be expected to have this many buffers: one that is shown,
 /// one that comes next, and one to draw in.
 const MIN_BUFFERS: usize = 3;
+
+/// An encoder that takes longer than this, one and a half frames, slows down apps that wait for it.
+const LONG_ENCODE: Duration = Duration::from_millis(25);
 
 /// An app's buffer in the state of one commit.
 pub(crate) struct AppFrame {
@@ -85,6 +93,28 @@ impl Drop for BufferUse {
     }
 }
 
+/// How long the encoder took for the last frame of a surface, in microseconds.
+#[derive(Clone, Default)]
+pub(crate) struct EncodeTime(Arc<AtomicU64>);
+
+impl EncodeTime {
+    /// Measure until what this returns is dropped.
+    pub(crate) fn measure(&self) -> impl Drop {
+        struct Measure(Arc<AtomicU64>, Instant);
+        impl Drop for Measure {
+            fn drop(&mut self) {
+                let took = self.1.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+                self.0.store(took, Ordering::Relaxed);
+            }
+        }
+        Measure(Arc::clone(&self.0), Instant::now())
+    }
+
+    fn is_long(&self) -> bool {
+        Duration::from_micros(self.0.load(Ordering::Relaxed)) > LONG_ENCODE
+    }
+}
+
 /// The buffers of one surface.
 #[derive(Default)]
 pub(crate) struct SurfaceBuffers {
@@ -92,6 +122,7 @@ pub(crate) struct SurfaceBuffers {
     known: Vec<WeakDmabuf>,
     /// Its frames that still exist, the newest last.
     lent: Vec<Weak<AppFrame>>,
+    pub(crate) encode_time: EncodeTime,
 }
 
 impl SurfaceBuffers {
@@ -111,7 +142,8 @@ impl SurfaceBuffers {
             .last()
             .is_some_and(|frame| !frame.taken.load(Ordering::Relaxed));
         let num_lent = lent.len() - usize::from(freed) + 1;
-        num_lent < self.known.len().max(MIN_BUFFERS)
+        let num_buffers = self.known.len().max(MIN_BUFFERS);
+        num_lent < num_buffers && (num_buffers > MIN_BUFFERS || !self.encode_time.is_long())
     }
 
     pub(crate) fn lend(&mut self, frame: &Arc<AppFrame>) {

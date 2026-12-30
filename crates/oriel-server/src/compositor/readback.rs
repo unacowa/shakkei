@@ -446,7 +446,7 @@ impl AppState {
             let in_place = if buffers.can_lend(&ctx.dmabuf) {
                 gpu.read_in_place(&ctx.dmabuf, ctx.crop)
             } else {
-                Err("the app would have no buffer left")
+                Err("the app would wait for the buffer")
             };
             let (known, lent) = buffers.counts();
             match in_place {
@@ -577,9 +577,13 @@ impl AppState {
     }
 
     /// Record the frame and let the held commit apply.
-    fn complete_readback(&mut self, ctx: ReadbackContext, frame: Option<ImportedFrame>) {
+    fn complete_readback(&mut self, ctx: ReadbackContext, mut frame: Option<ImportedFrame>) {
         debug!(id = ctx.id, "client buffer taken in");
         if let Some(job) = self.gpu.jobs.get_mut(&ctx.id) {
+            let buffers = self.gpu.surface_buffers.get_mut(&ctx.surface);
+            if let (Some((_, _, FramePixels::Gpu(frame))), Some(buffers)) = (&mut frame, buffers) {
+                frame.set_encode_time(buffers.encode_time.clone());
+            }
             job.frame = frame;
         }
         ctx.released.store(true, Ordering::Release);
