@@ -257,6 +257,7 @@ impl Dispatch2<WpPresentationFeedback, ClientApp> for PresentedFrame {
                 let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
                 let at = secs * 1_000_000_000 + u64::from(tv_nsec);
                 let took = Duration::from_nanos(at.saturating_sub(self.drawn_ns));
+                debug!(took_us = took.as_micros() as u64, "frame on screen");
                 stats::presented(self.window_id, Some(took));
             }
             wp_presentation_feedback::Event::Discarded => stats::presented(self.window_id, None),
