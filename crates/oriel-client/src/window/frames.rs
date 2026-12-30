@@ -16,7 +16,6 @@ use wayland_protocols::wp::{
     viewporter::client::wp_viewport::WpViewport,
 };
 
-use crate::gpu_buffers::GpuBuffers;
 use crate::shm_buffers::SurfaceBuffers;
 use crate::stats;
 use crate::video::{bounding_box, DamageRect, Frame, MAX_DAMAGE_RECTS};
@@ -48,7 +47,6 @@ pub(super) fn set_logical_size(
 
 fn draw_surface(
     wl: &Wayland,
-    gpu: Option<&mut GpuBuffers>,
     buffers: &mut SurfaceBuffers,
     surface: &wl_surface::WlSurface,
     viewport: Option<&WpViewport>,
@@ -65,16 +63,7 @@ fn draw_surface(
     } else {
         &frame.damage
     };
-    if !buffers.attach(
-        surface,
-        &wl.shm,
-        gpu,
-        &wl.qh,
-        size,
-        format,
-        &frame.bgra,
-        damage,
-    ) {
+    if !buffers.attach(surface, &wl.shm, size, format, &frame.bgra, damage) {
         return;
     }
     debug!(
@@ -100,11 +89,10 @@ fn draw_surface(
 }
 
 impl RemoteWindow {
-    pub(super) fn show(&mut self, frame: &Frame, wl: &Wayland, gpu: Option<&mut GpuBuffers>) {
+    pub(super) fn show(&mut self, frame: &Frame, wl: &Wayland) {
         self.apply_frame_rects(&wl.compositor_state, &frame.shape);
         draw_surface(
             wl,
-            gpu,
             &mut self.shm_buffers,
             self.window.wl_surface(),
             self.viewport.as_ref(),
@@ -113,11 +101,10 @@ impl RemoteWindow {
     }
 
     /// Show the window before its app has drawn anything.
-    pub(super) fn show_blank(&mut self, wl: &Wayland, gpu: Option<&mut GpuBuffers>) {
+    pub(super) fn show_blank(&mut self, wl: &Wayland) {
         let blank = Frame::blank(self.width, self.height);
         draw_surface(
             wl,
-            gpu,
             &mut self.shm_buffers,
             self.window.wl_surface(),
             self.viewport.as_ref(),
@@ -143,7 +130,7 @@ impl RemoteWindow {
 }
 
 impl RemotePopup {
-    pub(super) fn show(&mut self, frame: &Frame, wl: &Wayland, gpu: Option<&mut GpuBuffers>) {
+    pub(super) fn show(&mut self, frame: &Frame, wl: &Wayland) {
         apply_frame_rects(
             self.popup.xdg_surface(),
             self.popup.wl_surface(),
@@ -154,7 +141,6 @@ impl RemotePopup {
         );
         draw_surface(
             wl,
-            gpu,
             &mut self.shm_buffers,
             self.popup.wl_surface(),
             self.viewport.as_ref(),
@@ -193,10 +179,10 @@ impl ClientApp {
                 };
                 presentation.feedback(win.window.wl_surface(), &self.wl.qh, drawn);
             }
-            win.show(&frame, &self.wl, self.gpu_buffers.as_mut());
+            win.show(&frame, &self.wl);
         } else if let Some(popup) = self.popups.get_mut(&window_id) {
             if popup.configured {
-                popup.show(&frame, &self.wl, self.gpu_buffers.as_mut());
+                popup.show(&frame, &self.wl);
             } else {
                 popup.pending_frame = Some(frame);
             }

@@ -13,7 +13,6 @@ use tokio::sync::mpsc;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::Connection;
 
-use crate::gpu_buffers::{Formats, GpuBuffers};
 use crate::hosts::RenderScaleCap;
 
 use super::clipboard::Clipboard;
@@ -72,11 +71,6 @@ pub fn run_event_loop(
         stats: Stats::bind(&globals, &qh, &wl.compositor_state),
         scale: Scale::new(max_scale),
         mark_windows: settings.mark_windows,
-        // Version 3 lists the formats as events; later ones need a feedback object for that.
-        gpu_buffers: settings
-            .gpu_buffers
-            .then(|| globals.bind(&qh, 3..=3, Formats).ok().map(GpuBuffers::new))
-            .flatten(),
         wl,
         windows: HashMap::new(),
         popups: HashMap::new(),

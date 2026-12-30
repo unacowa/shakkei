@@ -43,9 +43,7 @@ pub use encode::{EncodeFrameStats, SmartTileEncoder, SmartTilePacket};
 pub use format::{
     packet_codec, validate_frame_dims, MAX_DECODED_FRAME_BYTES, MAX_FRAME_DIM, TILE_SIZE,
 };
-pub use pixels::{
-    apply_copy_rect, copy_frame, copy_rows, xor_decode_row, xor_encode_row, CopyRectOp,
-};
+pub use pixels::{apply_copy_rect, copy_frame, xor_decode_row, xor_encode_row, CopyRectOp};
 
 #[cfg(test)]
 thread_local! {

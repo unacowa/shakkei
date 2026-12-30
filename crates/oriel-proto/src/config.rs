@@ -108,8 +108,6 @@ pub struct Client {
     pub share_activity: bool,
     /// How long a frame may be held back to show frames at an even pace, in milliseconds.
     pub max_smoothing_ms: u32,
-    /// Hand frames to the compositor in GPU buffers.
-    pub gpu_buffers: bool,
     /// Show the latency statistics from the start.
     pub show_statistics: bool,
     /// Set the windows apart from those of this computer: a badge on the icon, an app id of
@@ -143,7 +141,6 @@ impl Config {
         client: Client {
             share_activity: true,
             max_smoothing_ms: 24,
-            gpu_buffers: true,
             show_statistics: false,
             mark_windows: true,
         },
@@ -443,12 +440,6 @@ fn parse(
     let client = Client {
         share_activity: s.switch("share_activity", d.share_activity, None),
         max_smoothing_ms: s.number("max_smoothing_ms", d.max_smoothing_ms, 0..=33),
-        // Set to anything, the variable means no.
-        gpu_buffers: s.switch(
-            "gpu_buffers",
-            d.gpu_buffers,
-            env("ORIEL_SHM_ONLY").map(|_| Ok(false)),
-        ),
         show_statistics: s.switch("show_statistics", d.show_statistics, None),
         mark_windows: s.switch("mark_windows", d.mark_windows, None),
     };
@@ -512,7 +503,7 @@ mod tests {
             (22, 84, 120)
         );
         assert_eq!((p.max_frames_in_flight, c.client.max_smoothing_ms), (8, 24));
-        assert!(c.client.gpu_buffers && c.client.share_activity && !c.client.show_statistics);
+        assert!(c.client.share_activity && !c.client.show_statistics);
     }
 
     #[test]
@@ -534,7 +525,6 @@ mod tests {
             [client]
             share_activity = false
             max_smoothing_ms = 0
-            gpu_buffers = false
             show_statistics = true
             mark_windows = false
             "#,
@@ -560,7 +550,6 @@ mod tests {
                 client: Client {
                     share_activity: false,
                     max_smoothing_ms: 0,
-                    gpu_buffers: false,
                     show_statistics: true,
                     mark_windows: false,
                 },
@@ -656,13 +645,12 @@ mod tests {
     #[test]
     fn the_environment_wins_over_the_file() {
         let file = "[performance]\nh264 = false";
-        let env = [("ORIEL_H264", "1"), ("ORIEL_SHM_ONLY", "")];
+        let env = [("ORIEL_H264", "1")];
         let (config, items, problems) = read(file, &env);
         assert_eq!(problems, []);
         assert!(config.performance.h264);
-        assert!(!config.client.gpu_buffers);
         let from_env = items.iter().filter(|i| i.source == "environment");
-        assert_eq!(from_env.count(), 2);
+        assert_eq!(from_env.count(), 1);
         // A value that says nothing leaves the file's.
         let (config, _, problems) = read(file, &[("ORIEL_H264", "maybe")]);
         assert!(!config.performance.h264);
