@@ -2,6 +2,7 @@
 
 mod accept;
 mod bus;
+mod camera;
 mod credentials;
 mod display;
 mod forward;

@@ -4,6 +4,7 @@
 
 mod app_frames;
 pub mod audio;
+pub mod camera;
 pub mod compositor;
 pub mod damage;
 pub mod downscale;

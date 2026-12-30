@@ -15,6 +15,7 @@ use shakkei_proto::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::camera::VirtualCameras;
 use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
 use crate::video::VideoSettings;
 
@@ -44,6 +45,7 @@ pub(super) struct Shared {
     /// Where files offered by the display client are presented; `None` without FUSE.
     pub(super) xfer_mount: Option<Arc<XferMount>>,
     pub(super) desktop: shakkei_desktop::Desktop,
+    pub(super) cameras: VirtualCameras,
     pub(super) video_settings: VideoSettings,
 }
 
@@ -104,6 +106,7 @@ pub async fn run_server_with_limits(
         xfer_owner: Arc::new(XferOwner::new()),
         xfer_mount,
         desktop,
+        cameras: VirtualCameras::default(),
         video_settings: VideoSettings::from(&config::get().performance),
     });
     while let Some(incoming) = endpoint.accept().await {
