@@ -288,8 +288,8 @@ pub struct PlaybackBridgeChannels {
 }
 
 /// Starts the default virtual speaker sink and watches the PipeWire registry
-/// for per-application `Stream/Output/Audio` nodes (playback) and `Stream/Input/Audio`
-/// nodes (microphone demand).
+/// for per-application `Stream/Output/Audio` nodes (playback) and links from the virtual
+/// microphone (microphone demand).
 pub fn start_per_app_playback_capture() -> Result<PlaybackBridgeChannels> {
     ensure_virtual_audio_devices()?;
 
@@ -402,6 +402,27 @@ fn try_link_app(core: &pw::core::CoreRc, app_node_id: u32, entry: &mut AppCaptur
     }
 }
 
+/// Who listens to the virtual microphone. An app that records something else, such as what a
+/// speaker plays, must not open the user's microphone.
+#[derive(Default)]
+struct MicUse {
+    mic_node: Option<u32>,
+    /// The node each link leads from.
+    links: HashMap<u32, u32>,
+    in_use: bool,
+}
+
+impl MicUse {
+    /// Whether the microphone is used now, if that changed.
+    fn update(&mut self, change: impl FnOnce(&mut Self)) -> Option<bool> {
+        change(self);
+        let in_use = self
+            .mic_node
+            .is_some_and(|mic| self.links.values().any(|&from| from == mic));
+        (std::mem::replace(&mut self.in_use, in_use) != in_use).then_some(in_use)
+    }
+}
+
 fn run_per_app_playback_loop(
     event_tx: mpsc::UnboundedSender<PlaybackStreamEvent>,
     mic_active_tx: mpsc::UnboundedSender<bool>,
@@ -437,11 +458,17 @@ fn run_per_app_playback_loop(
     let apps: Rc<RefCell<HashMap<u32, AppCaptureEntry>>> = Rc::new(RefCell::new(HashMap::new()));
     let apps_global = Rc::clone(&apps);
     let apps_remove = Rc::clone(&apps);
-    let mic_consumers: Rc<RefCell<HashSet<u32>>> = Rc::new(RefCell::new(HashSet::new()));
-    let mic_global = Rc::clone(&mic_consumers);
-    let mic_remove = Rc::clone(&mic_consumers);
-    let mic_tx_global = mic_active_tx.clone();
-    let mic_tx_remove = mic_active_tx;
+    let mic_use = Rc::new(RefCell::new(MicUse::default()));
+    let update_mic = move |change: &dyn Fn(&mut MicUse)| {
+        if let Some(active) = mic_use.borrow_mut().update(change) {
+            tracing::info!(
+                active,
+                "a remote app started or stopped listening to the microphone"
+            );
+            let _ = mic_active_tx.send(active);
+        }
+    };
+    let update_mic_removed = update_mic.clone();
     let core_global = core.clone();
     let ml_quit = mainloop.clone();
 
@@ -466,20 +493,8 @@ fn run_per_app_playback_loop(
                         }
                         return;
                     }
-                    if node_name == VIRTUAL_SINK_NAME || node_name == VIRTUAL_MIC_NAME {
-                        return;
-                    }
-                    if media_class == "Stream/Input/Audio" {
-                        let mut set = mic_global.borrow_mut();
-                        let was_empty = set.is_empty();
-                        if set.insert(obj.id) && was_empty {
-                            tracing::info!(
-                                stream_id = obj.id,
-                                app = ?props.get("application.name"),
-                                "remote app opened microphone; requesting host mic capture"
-                            );
-                            let _ = mic_tx_global.send(true);
-                        }
+                    if node_name == VIRTUAL_MIC_NAME {
+                        update_mic(&|mic| mic.mic_node = Some(obj.id));
                         return;
                     }
                     if media_class != "Stream/Output/Audio" {
@@ -691,6 +706,14 @@ fn run_per_app_playback_loop(
                         }
                     }
                 }
+                ObjectType::Link => {
+                    let from = props.get("link.output.node").and_then(|s| s.parse().ok());
+                    if let Some(from) = from {
+                        update_mic(&|mic| {
+                            mic.links.insert(obj.id, from);
+                        });
+                    }
+                }
                 _ => {}
             }
         })
@@ -698,14 +721,10 @@ fn run_per_app_playback_loop(
             if apps_remove.borrow_mut().remove(&id).is_some() {
                 tracing::info!(stream_id = id, "removed per-app PipeWire audio capture");
             }
-            let mut set = mic_remove.borrow_mut();
-            if set.remove(&id) && set.is_empty() {
-                tracing::info!(
-                    stream_id = id,
-                    "no remote apps using microphone; stopping host mic capture"
-                );
-                let _ = mic_tx_remove.send(false);
-            }
+            update_mic_removed(&|mic| {
+                mic.links.remove(&id);
+                mic.mic_node = mic.mic_node.filter(|&node| node != id);
+            });
         })
         .register();
 
@@ -842,6 +861,29 @@ mod tests {
                 let _ = child.wait();
             }
         }
+    }
+
+    #[test]
+    fn only_links_from_the_microphone_open_it() {
+        let mut mic = MicUse::default();
+        let link = |id, from| {
+            move |mic: &mut MicUse| {
+                mic.links.insert(id, from);
+            }
+        };
+        let unlink = |id| {
+            move |mic: &mut MicUse| {
+                mic.links.remove(&id);
+            }
+        };
+        assert_eq!(mic.update(|mic| mic.mic_node = Some(7)), None);
+        // What a speaker plays is recorded.
+        assert_eq!(mic.update(link(20, 5)), None);
+        assert_eq!(mic.update(link(21, 7)), Some(true));
+        assert_eq!(mic.update(link(22, 7)), None);
+        assert_eq!(mic.update(unlink(21)), None);
+        assert_eq!(mic.update(unlink(22)), Some(false));
+        assert_eq!(mic.update(unlink(20)), None);
     }
 
     #[test]
