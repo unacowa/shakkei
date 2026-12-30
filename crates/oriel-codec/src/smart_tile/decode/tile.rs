@@ -6,7 +6,7 @@ use crate::smart_tile::format::{
     MODE_DCT_HALF_INTER, MODE_DCT_HALF_INTRA, MODE_DCT_INTER, MODE_DCT_INTRA,
     MODE_DCT_QUARTER_INTER, MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA,
     MODE_FLAG_ALPHA, MODE_FLAG_LOCAL_MV, MODE_FLAG_MV, MODE_FLAG_SUBBLOCK_MASK, MODE_LOSSLESS_RAW,
-    MODE_LOSSLESS_RESIDUAL, MODE_MV_SKIP, TILE_SIZE,
+    MODE_LOSSLESS_RESIDUAL, MODE_MV_SKIP, MODE_PALETTE, MODE_SOLID, MODE_TEXT_RAMP, TILE_SIZE,
 };
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 
@@ -98,6 +98,15 @@ impl TileMode {
 
     pub(super) fn moved(self) -> bool {
         self.frame_mv || self.local_mv
+    }
+
+    /// Only a part of it is new, and the rest moved with the frame.
+    pub(super) fn is_partly_moved(self) -> bool {
+        let exact = matches!(
+            self.base,
+            MODE_LOSSLESS_RAW | MODE_SOLID | MODE_PALETTE | MODE_TEXT_RAMP
+        );
+        exact && self.frame_mv
     }
 
     pub(super) fn is_inter(self) -> bool {

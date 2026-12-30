@@ -565,7 +565,9 @@ impl SmartTileEncoder {
                 allow_single_frame_scaled: kind.full_screen_video && !kind.has_video,
                 prefer_half_res: self.scaling.half,
                 prefer_quarter_res: self.scaling.quarter,
+                // The rest comes when a tile rests, but in a scroll it moves on without it.
                 allow_spectral: kind.is_burst
+                    && frame_mv.is_none()
                     && kind.quality < 82
                     && num_changed >= SPECTRAL_BURST_MIN_TILES,
                 allow_aq: scale == 1 && !start.is_keyframe && kind.quality < 82,
@@ -737,6 +739,7 @@ impl SmartTileEncoder {
                     dirty_tiles: &frame.tiles,
                     num_changed: frame.num_changed,
                     settled_s1_end: frame.settled_s1_end,
+                    scrolls: policy.frame_mv.is_some(),
                     cmds: &plan.cmds,
                     mv_res,
                     qblocks_flat,
@@ -857,15 +860,21 @@ impl SmartTileEncoder {
         let is_scc = tile.is(vram::SCAN_FLAG_SCC) && (scrolls || !self.is_inside_video(tile, 4));
         // Small changes of flat content stay exact. Many tiles read back for the CPU would take too
         // long, and give megabytes.
-        let sharp = is_scc
-            && !policy.lossy_keyframe
-            && !self.resizing
-            && policy.quality > 28
-            && if scrolls {
-                num_changed <= 24
-            } else {
-                num_changed <= 64 && !streaming
-            };
+        let may_be_exact = !policy.lossy_keyframe && !self.resizing;
+        // It is so little that a low quality would hardly save anything.
+        let at_edge = may_be_exact
+            && is_opaque
+            && i < num_changed
+            && (is_scc || tile.is(vram::SCAN_FLAG_RUNS))
+            && policy
+                .frame_mv
+                .is_some_and(|mv| self.is_at_scroll_edge(tile, mv));
+        let is_small_change = if scrolls {
+            num_changed <= 24
+        } else {
+            num_changed <= 64 && !streaming
+        };
+        let sharp = at_edge || (may_be_exact && is_scc && is_small_change && policy.quality > 28);
         let is_strong =
             policy.is_keyframe || !frame.has_source || tile.is(vram::SCAN_FLAG_STRONG_MOTION);
         // Then even tiles that hardly changed are lossy.
@@ -899,6 +908,7 @@ impl SmartTileEncoder {
             (policy.is_keyframe, vram::CMD_FLAG_INTRA_ONLY),
             (as_scc, vram::CMD_FLAG_SCC),
             (force_fullres, vram::CMD_FLAG_FORCE_FULLRES),
+            (at_edge, vram::CMD_FLAG_PARTLY_MOVED),
         ] {
             if set {
                 flags |= flag;
@@ -969,6 +979,21 @@ impl SmartTileEncoder {
         .filter_map(|tidx| self.tiles.get(tidx?))
     }
 
+    /// Whether the tile is at an edge of what a slow scroll moves, where new content comes in: next
+    /// to tiles that only moved in the last frame that scrolled, or at the edge of the window. The
+    /// content moves on as it is sent here, so any error in it would travel along and be seen for
+    /// as long as the window scrolls.
+    fn is_at_scroll_edge(&self, tile: &ScannedTile, mv @ (dx, dy): (i16, i16)) -> bool {
+        /// Beyond, there is too much new content to send it exactly.
+        const MAX_STEP: u16 = TILE_SIZE as u16;
+        if dx.unsigned_abs().max(dy.unsigned_abs()) > MAX_STEP {
+            return false;
+        }
+        let place = (tile.x0, tile.y0, tile.tw, tile.th);
+        moved_from(mv, (self.width, self.height), place).is_none()
+            || (!self.tiles[tile.tidx].just_moved && self.tiles_next_to(tile).any(|t| t.just_moved))
+    }
+
     /// Whether the tile and at least two next to it changed in each of the last `streak` frames.
     fn is_inside_video(&self, tile: &ScannedTile, streak: u8) -> bool {
         let moving = |t: &TileTrack| t.motion_streak >= streak;
@@ -1004,17 +1029,19 @@ impl SmartTileEncoder {
         frame_mv: Option<(i16, i16)>,
         blurred: &[bool],
     ) -> bool {
-        let &ScannedTile { x0, y0, tw, th, .. } = tile;
-        let size = (self.width, self.height);
-        let Some((x, y)) = frame_mv
-            .filter(|_| !blurred.is_empty())
-            .and_then(|mv| moved_from(mv, size, (x0, y0, tw, th)))
-        else {
+        let Some((dx, dy)) = frame_mv.filter(|_| !blurred.is_empty()) else {
             return false;
         };
-        let cols = size.0.div_ceil(TILE_SIZE);
-        let columns = x / TILE_SIZE..=(x + tw - 1) / TILE_SIZE;
-        (y / TILE_SIZE..=(y + th - 1) / TILE_SIZE)
-            .any(|ty| columns.clone().any(|tx| blurred[(ty * cols + tx) as usize]))
+        // The part of a tile at the edge of the window that comes from inside counts as well.
+        let tiles_from = |start: u32, len: u32, step: i16, size: u32| {
+            let start = start as i32 - i32::from(step);
+            let end = (start + len as i32).min(size as i32);
+            let tile = TILE_SIZE as i32;
+            (start.max(0) / tile) as usize..(end + tile - 1).max(0) as usize / TILE_SIZE as usize
+        };
+        let columns = tiles_from(tile.x0, tile.tw, dx, self.width);
+        let cols = self.width.div_ceil(TILE_SIZE) as usize;
+        tiles_from(tile.y0, tile.th, dy, self.height)
+            .any(|ty| columns.clone().any(|tx| blurred[ty * cols + tx]))
     }
 }

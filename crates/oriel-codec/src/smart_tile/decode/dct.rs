@@ -16,6 +16,7 @@ use crate::smart_tile::format::{
     MODE_DCT_QUARTER_INTER, MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA,
     SUBTILE_MV_SENTINEL, TILE_SIZE,
 };
+use crate::smart_tile::pixels::copy_tile_from_prev;
 use crate::smart_tile::planes::{
     FullPlanes, FullPlanes444, Grid, HalfPlanes, Planes, QuarterPlanes,
 };
@@ -74,6 +75,48 @@ impl TileReader<'_> {
             bail!("SmartTile MV ({dx}, {dy}) out of bounds at ({x0}, {y0})");
         }
         Ok((sx as u32, sy as u32))
+    }
+
+    /// Read which part of a tile is new, and move the rest of it with the frame. Returns the place
+    /// and size of the new part.
+    pub(super) fn partly_moved_tile(
+        &mut self,
+        at: TileAt,
+        prev: &[u8],
+        bgra: &mut [u8],
+    ) -> Result<(u32, u32, u32, u32)> {
+        let Some(part) = self.packet.raw[self.pos..].first_chunk::<4>() else {
+            bail!("unexpected EOF reading the new part of a SmartTile");
+        };
+        self.pos += part.len();
+        let [x, y, w, h] = part.map(u32::from);
+        let TileAt { x0, y0, tw, th, .. } = at;
+        let (right, bottom) = (x + w, y + h);
+        if w == 0 || h == 0 || right > tw || bottom > th {
+            bail!("invalid new part of a {tw}x{th} SmartTile: {w}x{h} at ({x}, {y})");
+        }
+        let around = [
+            (0, 0, tw, y),
+            (0, bottom, tw, th - bottom),
+            (0, y, x, h),
+            (right, y, tw - right, h),
+        ];
+        for (x, y, tw, th) in around {
+            if tw == 0 || th == 0 {
+                continue;
+            }
+            let (x0, y0) = (x0 + x, y0 + y);
+            let rest = TileAt {
+                x0,
+                y0,
+                tw,
+                th,
+                ..at
+            };
+            let (sx, sy) = self.frame_mv_source(rest)?;
+            copy_tile_from_prev(prev, bgra, self.packet.size.0, sx, sy, x0, y0, tw, th);
+        }
+        Ok((x0 + x, y0 + y, w, h))
     }
 
     /// Read one motion vector for the whole tile.

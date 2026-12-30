@@ -12,6 +12,7 @@ use crate::smart_tile::encode::refresh::{
 use crate::smart_tile::encode::track::TileFidelity;
 use crate::smart_tile::encode::SmartTileEncoder;
 use crate::smart_tile::format::{FLAG_FRAME_MV, TILE_SIZE};
+use crate::smart_tile::tests::h264::uploaded;
 use crate::smart_tile::{gpu, vram, FORCE_SCALAR};
 
 #[test]
@@ -1690,5 +1691,69 @@ fn vram_scan_of_the_damage_finds_all_that_a_full_scan_does() {
     for seed in 1..=2 {
         run(seed, false);
         run(seed, true);
+    }
+}
+
+/// Lines of small grey letters on white, below a header that stays.
+fn text_page((w, h): (u32, u32), offset: u32) -> Vec<u8> {
+    const HEADER: u32 = 80;
+    let shade = |x: u32, y: u32| {
+        let (line, row) = (y / 28, y % 28);
+        let (letter, column) = (x / 10, x % 10);
+        if !(5..18).contains(&row) || column > 7 {
+            return 255;
+        }
+        let n = (letter.wrapping_mul(374_761_393) ^ line.wrapping_mul(668_265_263))
+            .wrapping_mul(1_274_126_177);
+        let stroke = (column / 2 + (row - 5) / 3 * 4) % 20;
+        let soft = if column % 2 == 0 { 0 } else { 96 };
+        if n >> (stroke + 4) & 3 == 3 {
+            32 + soft
+        } else {
+            255
+        }
+    };
+    let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+    pixels
+        .flat_map(|(x, y)| {
+            let v = if y < HEADER {
+                64 + (y / 8) as u8
+            } else {
+                shade(x, y - HEADER + offset)
+            };
+            [v, v, v, 255]
+        })
+        .collect()
+}
+
+/// On a slow link the quality is low. What a scroll brings in at the edge is then moved on as it
+/// is, frame after frame: the noise around its letters would travel with them.
+#[test]
+fn text_that_scrolls_in_brings_no_noise_along() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        return;
+    };
+    let size @ (w, h) = (1024u32, 760u32);
+    for down in [true, false] {
+        let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
+        let mut dec = SmartTileDecoder::new();
+        let (mut src, mut shown, mut bytes) = (Vec::new(), Vec::new(), Vec::new());
+        for step in 0..24 {
+            src = text_page(size, if down { step * 7 } else { 1000 - step * 7 });
+            enc.advance_test_clock(Duration::from_millis(16));
+            let frame = uploaded(&engine, size, &src);
+            let pkt = enc.encode_gpu_texture(&frame, 45).unwrap();
+            assert_eq!(pkt.had_copy_rect, step > 0, "step {step}");
+            bytes.push(pkt.payload.len());
+            shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
+        }
+        // The first step below the header is not exact: only then is it known what moves.
+        let came_in = if down { h - 23 * 7..h } else { 80..80 + 22 * 7 };
+        let rows = (came_in.start * w * 4) as usize..(came_in.end * w * 4) as usize;
+        let off = shown[rows.clone()].iter().zip(&src[rows]);
+        let worst = off.map(|(a, b)| a.abs_diff(*b)).max();
+        eprintln!("down {down}: off by up to {worst:?}, bytes {bytes:?}");
+        assert!(worst <= Some(8), "noise came along: off by {worst:?}");
     }
 }

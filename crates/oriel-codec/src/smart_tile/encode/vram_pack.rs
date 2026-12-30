@@ -20,7 +20,7 @@ use crate::smart_tile::encode::tile::{encode_tile_batch, TileBand, TileOutput, T
 use crate::smart_tile::encode::track::{TileFidelity, TileTrack, MOTION_STREAK_THRESHOLD};
 use crate::smart_tile::format::{
     is_cacheable_lossless_mode, FLAG_PREV_REF, MODE_FLAG_CACHE_HIT, MODE_FLAG_LOCAL_MV,
-    MODE_MV_SKIP, TILE_SIZE,
+    MODE_FLAG_MV, MODE_MV_SKIP, TILE_SIZE,
 };
 use crate::smart_tile::{rans, vram};
 
@@ -79,6 +79,7 @@ pub(super) struct VramPackInput<'a> {
     pub(super) dirty_tiles: &'a [ScannedTile],
     pub(super) num_changed: usize,
     pub(super) settled_s1_end: usize,
+    pub(super) scrolls: bool,
     pub(super) cmds: &'a [vram::VramTileCmd],
     pub(super) mv_res: &'a [u32],
     pub(super) qblocks_flat: &'a [i32],
@@ -98,6 +99,19 @@ impl<'a> VramPackInput<'a> {
     fn read_back(&self, i: usize) -> (&'a [u8], &'a [u8]) {
         let base = self.cmds[i].extract_idx as usize * 2 * TILE_BYTES;
         self.extract_bytes[base..base + 2 * TILE_BYTES].split_at(TILE_BYTES)
+    }
+
+    /// Tiles read back for the CPU use the tile cache if they are sent as a whole.
+    fn may_use_tile_cache(&self, i: usize) -> bool {
+        let (tile, cmd, mv) = (&self.dirty_tiles[i], &self.cmds[i], self.mv_res[i]);
+        if cmd.extract_idx == u32::MAX || mv & vram::MV_RESULT_SKIP != 0 {
+            false
+        } else if cmd.flags & vram::CMD_FLAG_PARTLY_MOVED != 0 {
+            let [_, _, w, h] = vram::new_part(mv);
+            (w, h) == (tile.tw, tile.th)
+        } else {
+            cmd.flags & vram::CMD_FLAG_WANTS_LOSSY == 0 || self.partly_dirty(tile).is_none()
+        }
     }
 
     /// What a tile is that only moved with the frame, exactly or nearly.
@@ -305,16 +319,9 @@ pub(super) fn pack_vram_rows(
         *slots[i].lock().unwrap() = Some(packed);
     };
     let pack_row = &pack_row;
-    // Tiles read back for the CPU use the tile cache unless they are partly dirty. The decoder
-    // repeats its order, so the rows with such tiles are one job.
-    let (cached, free): (Vec<_>, Vec<_>) = (0..rows.len()).partition(|&i| {
-        rows[i].0.clone().any(|t| {
-            let c = &input.cmds[t];
-            c.extract_idx != u32::MAX
-                && !((c.flags & vram::CMD_FLAG_WANTS_LOSSY) != 0
-                    && input.partly_dirty(&input.dirty_tiles[t]).is_some())
-        })
-    });
+    // The decoder repeats the order of the tile cache, so the rows that may use it are one job.
+    let (cached, free): (Vec<_>, Vec<_>) =
+        (0..rows.len()).partition(|&i| rows[i].0.clone().any(|t| input.may_use_tile_cache(t)));
     let cache_in_order = &mut *tile_cache;
     let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::with_capacity(1 + free.len());
     if !cached.is_empty() {
@@ -405,7 +412,11 @@ impl TilePacker<'_> {
     ) -> Option<EncoderSpectralTile> {
         let (tile, cmd) = (&self.input.dirty_tiles[i], &self.input.cmds[i]);
         let out = &mut self.out.tiles;
-        if self.input.mv_res[i] & vram::MV_RESULT_SKIP != 0 {
+        let just_moved = self.input.mv_res[i] & vram::MV_RESULT_SKIP != 0;
+        if self.input.scrolls && i < self.input.num_changed {
+            track.just_moved = just_moved;
+        }
+        if just_moved {
             self.moved_tile(i, track);
         } else if cmd.batch_idx != u32::MAX {
             out.begin_tile(tile.tx, tile.ty);
@@ -415,6 +426,8 @@ impl TilePacker<'_> {
             track.fidelity = written.fidelity;
             track.last_mv_hpel = written.local_mv.unwrap_or_default();
             return written.spectral;
+        } else if (cmd.flags & vram::CMD_FLAG_PARTLY_MOVED) != 0 {
+            self.partly_moved_tile(i, track);
         } else if (cmd.flags & vram::CMD_FLAG_WANTS_LOSSY) != 0 {
             self.lossy_tile(i, track);
         } else if (cmd.flags & vram::CMD_FLAG_SOLID) != 0 {
@@ -545,6 +558,48 @@ impl TilePacker<'_> {
             out.used_lossy = true;
         }
         self.scatter(tile, &shown);
+    }
+
+    /// Send exactly what the frame lacks of a tile once it has moved.
+    fn partly_moved_tile(&mut self, i: usize, track: &mut TileTrack) {
+        let tile = &self.input.dirty_tiles[i];
+        let part = vram::new_part(self.input.mv_res[i]);
+        let [x, y, w, h] = part;
+        if (w, h) == (tile.tw, tile.th) {
+            return self.lossless_tile(i, track);
+        }
+        let (cur, _) = self.input.read_back(i);
+        let mut new = [0u8; TILE_BYTES];
+        let (left, row_bytes) = (x as usize * 4, w as usize * 4);
+        let rows = cur.as_chunks::<256>().0[y as usize..][..h as usize].iter();
+        for (to, from) in new.as_chunks_mut::<256>().0.iter_mut().zip(rows) {
+            to[..row_bytes].copy_from_slice(&from[left..][..row_bytes]);
+        }
+        let out = &mut self.out.tiles;
+        out.begin_tile(tile.tx, tile.ty);
+        let mode_pos = out.bytes.len();
+        // `force_raw`: there is no reference for this part.
+        let cache = &mut out.row_cache;
+        let shown =
+            write_lossless_tile_extracted(&new, &new, w, h, true, true, cache, &mut out.bytes);
+        out.bytes[mode_pos] |= MODE_FLAG_MV;
+        let part = part.map(|v| v as u8);
+        out.bytes.splice(mode_pos + 1..mode_pos + 1, part);
+        track.fidelity = self.input.moved_fidelity(i);
+        track.last_mv_hpel = (0, 0);
+        if let Some((_, shown)) = shown {
+            if !track.is_lossy() {
+                track.fidelity = TileFidelity::TextRamp;
+            }
+            self.out.scatter_rects.push(vram::TileRect {
+                x0: tile.x0 + x,
+                y0: tile.y0 + y,
+                tw: w,
+                th: h,
+            });
+            self.out.scatter_pixels.extend_from_slice(&shown);
+        }
+        self.out.tiles.used_lossy |= track.is_lossy();
     }
 
     /// A lossy tile that the GPU could not do: one with alpha, or one at the border of a video, of

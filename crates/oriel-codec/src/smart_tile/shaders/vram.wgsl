@@ -274,10 +274,12 @@ fn ingest_and_scan_vram(
         let solid = select(4u, 0u, atomicLoad(&wg_scan_non_solid) != 0u);
         let src_changed = select(0u, 8u, atomicLoad(&wg_scan_src_changed) != 0u);
         var scc = 0u;
+        var runs = 0u;
         if (solid == 0u) {
             let horiz_eq = atomicLoad(&wg_scan_horiz_eq);
             let sharp_step = atomicLoad(&wg_scan_sharp_step);
             let pairs = select(0u, (tw - 1u) * th, tw > 1u);
+            runs = select(0u, 64u, horiz_eq * 5u >= pairs * 2u); // SCAN_FLAG_RUNS
             let has_bimodal = pairs > 0u
                 && horiz_eq * 100u >= pairs * 68u
                 && sharp_step >= 1u
@@ -307,7 +309,7 @@ fn ingest_and_scan_vram(
         let slot_enc = select(0u, (slot + 1u) << 8u, slot < 8u);
         let strong_motion = select(0u, 32u, atomicLoad(&wg_scan_strong_px) >= 16u);
         let sb_dirty = atomicLoad(&wg_scan_sb_dirty) & 0xFFFFu;
-        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | strong_motion | slot_enc | (sb_dirty << 16u);
+        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | runs | strong_motion | slot_enc | (sb_dirty << 16u);
         ingest_scan_out.tiles[tidx * 2u + 1u] = solid_ref;
     }
     workgroupBarrier();
@@ -764,6 +766,8 @@ var<workgroup> wg_col_sums: array<vec2<i32>, 512>;
 // The least and greatest green of the same pixels: now, and in the moved reference.
 var<workgroup> wg_col_ranges: array<vec4<u32>, 512>;
 var<workgroup> wg_is_skip: u32;
+// The part of a tile that the moved frame lacks: left, top, right and bottom.
+var<workgroup> wg_new_part: array<atomic<u32>, 4>;
 
 fn sample_hpel_sad_lane(
     sx_h: u32,
@@ -1044,6 +1048,74 @@ fn prepare_vram_tile_mvs(
         return;
     }
 
+    // Of a tile at the edge where a scroll brings in new content, only that content is sent.
+    let is_partly_moved = (cmd.flags & 1024u) != 0u && prep_params.has_frame_mv != 0u;
+    if (is_partly_moved) {
+        if (lane == 0u) {
+            atomicStore(&wg_new_part[0], 64u);
+            atomicStore(&wg_new_part[1], 64u);
+            atomicStore(&wg_new_part[2], 0u);
+            atomicStore(&wg_new_part[3], 0u);
+        }
+        workgroupBarrier();
+        let sx = i32(cmd.x0 + lane) - prep_params.frame_dx;
+        let has_column = lane < cmd.tw && sx >= 0 && sx < i32(fb_w);
+        var top = 64u;
+        var bottom = 0u;
+        for (var py = 0u; lane < cmd.tw && py < cmd.th; py = py + 1u) {
+            let sy = i32(cmd.y0 + py) - prep_params.frame_dy;
+            var is_known = false;
+            if (has_column && sy >= 0 && sy < i32(fb_h)) {
+                let cp = prep_cur_bgra[(cmd.y0 + py) * fb_w + cmd.x0 + lane];
+                is_known = cp == prep_prev_ref_bgra[u32(sy) * fb_w + u32(sx)];
+                if (!is_known && check_source) {
+                    let c = textureLoad(
+                        prep_prev_tex,
+                        vec2<i32>(
+                            i32(prep_params.prev_crop_x) + sx,
+                            i32(prep_params.prev_crop_y) + sy,
+                        ),
+                        0,
+                    );
+                    is_known = pack_bgra(c, prep_params.prev_pixel_flags) == cp;
+                    if (is_known) {
+                        atomicOr(&wg_mv_diff, 8u);
+                    }
+                }
+            }
+            if (!is_known) {
+                top = min(top, py);
+                bottom = py + 1u;
+            }
+        }
+        if (top < bottom) {
+            atomicMin(&wg_new_part[0], lane);
+            atomicMin(&wg_new_part[1], top);
+            atomicMax(&wg_new_part[2], lane + 1u);
+            atomicMax(&wg_new_part[3], bottom);
+        }
+        workgroupBarrier();
+        // At least one pixel.
+        let x0 = min(atomicLoad(&wg_new_part[0]), cmd.tw - 1u);
+        let y0 = min(atomicLoad(&wg_new_part[1]), cmd.th - 1u);
+        let x1 = max(atomicLoad(&wg_new_part[2]), x0 + 1u);
+        let y1 = max(atomicLoad(&wg_new_part[3]), y0 + 1u);
+        for (var py = 0u; lane < cmd.tw && py < cmd.th; py = py + 1u) {
+            let d_idx = (cmd.y0 + py) * fb_w + cmd.x0 + lane;
+            if (lane >= x0 && lane < x1 && py >= y0 && py < y1) {
+                prep_ref_bgra[d_idx] = prep_cur_bgra[d_idx];
+            } else {
+                let sy = u32(i32(cmd.y0 + py) - prep_params.frame_dy);
+                prep_ref_bgra[d_idx] = prep_prev_ref_bgra[sy * fb_w + u32(sx)];
+            }
+        }
+        if (lane == 0u) {
+            let near = select(0u, 0x40000000u, (atomicLoad(&wg_mv_diff) & 8u) != 0u);
+            prep_mv_results[cmd_idx] =
+                near | x0 | (y0 << 6u) | ((x1 - x0 - 1u) << 12u) | ((y1 - y0 - 1u) << 18u);
+        }
+    }
+
     var pred_x_h = cmd.x0 * 2u;
     var pred_y_h = cmd.y0 * 2u;
     var pred_from_prev = select(0u, 1u, swapped);
@@ -1251,7 +1323,7 @@ fn prepare_vram_tile_mvs(
         }
     }
 
-    if (lane == 0u) {
+    if (lane == 0u && !is_partly_moved) {
         prep_mv_results[cmd_idx] = mv_res;
         if (is_gpu_lossy) {
             let scc_dct_bit = select(0u, 2u, is_scc && prep_params.scale <= 2u);
@@ -1282,14 +1354,17 @@ fn prepare_vram_tile_mvs(
                 let fb_idx = (cmd.y0 + py) * fb_w + (cmd.x0 + px);
                 let cp = prep_cur_bgra[fb_idx];
                 var rp = 0u;
-                if (swapped) {
+                // What the client shows there now.
+                if (swapped || is_partly_moved) {
                     rp = prep_prev_ref_bgra[fb_idx];
                 } else {
                     rp = prep_ref_bgra[fb_idx];
                 }
                 prep_extract_out[out_base + i] = cp;
                 prep_extract_out[out_base + 4096u + i] = rp;
-                if (!wants_lossy) {
+                if (is_partly_moved) {
+                    // The reference is complete.
+                } else if (!wants_lossy) {
                     prep_ref_bgra[fb_idx] = cp;
                 } else if (swapped) {
                     prep_ref_bgra[fb_idx] = rp;

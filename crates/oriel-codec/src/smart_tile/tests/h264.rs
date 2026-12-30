@@ -7,7 +7,7 @@ use crate::h264;
 use crate::smart_tile::decode::SmartTileDecoder;
 use crate::smart_tile::encode::picture::PendingPicture;
 use crate::smart_tile::encode::SmartTileEncoder;
-use crate::smart_tile::format::H264_MAGIC;
+use crate::smart_tile::format::{H264_MAGIC, TILE_SIZE};
 use crate::smart_tile::{gpu, vram};
 
 #[test]
@@ -456,7 +456,7 @@ fn detailed_page((w, h): (u32, u32), offset: u32) -> Vec<u8> {
         .collect()
 }
 
-fn uploaded(
+pub(super) fn uploaded(
     engine: &Arc<gpu::SmartTileGpuEngine>,
     (w, h): (u32, u32),
     bgra: &[u8],
@@ -607,4 +607,64 @@ fn what_a_fast_scroll_blurred_gets_sharp_during_a_slow_one() {
         shown = dec.decode(w, h, &pkt.payload).unwrap().to_vec();
     }
     assert!(shown == src, "not exact after a pause");
+}
+
+/// A slow scroll after a fast one: what comes in at the bottom shares tiles with what the fast one
+/// left blurred. It must arrive whole, and the blur must not move on with it.
+#[test]
+fn a_slow_scroll_takes_no_blur_along_from_the_edge() {
+    let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+        eprintln!("Skipping H.264 test: no wgpu adapter available");
+        return;
+    };
+    let size @ (w, h) = (1920u32, 1264u32);
+    // Letters on black, some lines with few colours and some with many.
+    let code = |offset: u32| -> Vec<u8> {
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y + offset)));
+        let color = |(x, y): (u32, u32)| {
+            let (line, row, letter, column) = (y / 21, y % 21, x / 9, x % 9);
+            let n = letter.wrapping_mul(7919) ^ line.wrapping_mul(104_729);
+            let is_ink = (60..700).contains(&x) && (4..16).contains(&row) && column < 7;
+            if !is_ink || n >> ((column / 2 + row / 3 * 4) % 23) & 1 == 0 {
+                [30, 30, 30, 255]
+            } else if line.is_multiple_of(2) {
+                [200, (n % 3 * 80) as u8, 220, 255]
+            } else {
+                [(x * 3) as u8, (y * 11) as u8, (n * 40) as u8, 255]
+            }
+        };
+        pixels.flat_map(color).collect()
+    };
+    for step in [7, 40] {
+        let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
+        enc.set_h264(true);
+        enc.set_half_size(Some(250.0), None);
+        enc.pictures.half_size_min_pixels = 0;
+        let mut dec = SmartTileDecoder::new();
+        let mut offset = 0;
+        for i in 0..24 {
+            offset += match i {
+                0 => 0,
+                1..8 => 300,
+                _ => step,
+            };
+            let src = code(offset);
+            enc.advance_test_clock(Duration::from_millis(16));
+            let frame = uploaded(&engine, size, &src);
+            let pkt = enc.encode_gpu_texture(&frame, 90).unwrap();
+            let shown = dec.decode(w, h, &pkt.payload).unwrap();
+            if i < 8 || enc.pictures.in_fast_scroll {
+                assert!(i < 12, "still a fast scroll in frame {i}");
+                continue;
+            }
+            let reference = enc.vram_state.as_ref().unwrap().download_ref_bgra();
+            assert!(reference.unwrap() == shown, "client drifted at frame {i}");
+            // The last row of tiles.
+            let rows = (h / TILE_SIZE * TILE_SIZE * w * 4) as usize..;
+            let off = shown[rows.clone()].iter().zip(&src[rows]);
+            let worst = off.map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(8), "step {step}, frame {i}: off by {worst:?}");
+        }
+    }
 }

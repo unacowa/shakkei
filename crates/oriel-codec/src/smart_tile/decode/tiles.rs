@@ -106,6 +106,11 @@ impl SmartTileDecoder {
             }
         }
 
+        let (x0, y0, tw, th) = if mode.is_partly_moved() {
+            reader.partly_moved_tile(at, prev, bgra)?
+        } else {
+            (x0, y0, tw, th)
+        };
         let pos = &mut reader.pos;
         let alpha = mode.has_alpha;
         let scratch = &mut self.dct_scratch;
@@ -128,7 +133,9 @@ impl SmartTileDecoder {
                 done.mvs = reader.dct_tile(mode, at, prev, bgra, sc)?;
             }
             // The other modes need no other frame.
-            _ if mode.moved() => bail!("unknown SmartTile mode: {}", mode.bits),
+            _ if mode.moved() && !mode.is_partly_moved() => {
+                bail!("unknown SmartTile mode: {}", mode.bits)
+            }
             MODE_DCT_INTRA | MODE_DCT_SCC_INTRA if spectral => {
                 let is_scc = mode.base == MODE_DCT_SCC_INTRA;
                 let sc = scratch.get_or_insert_default();
@@ -208,7 +215,7 @@ impl SmartTileDecoder {
             }
             _ => bail!("unknown SmartTile mode: {}", mode.bits),
         }
-        if at.is_full() && is_cacheable_lossless_mode(mode.bits) {
+        if at.is_full() && !mode.moved() && is_cacheable_lossless_mode(mode.bits) {
             self.tile_cache.insert_fb(bgra, width, x0, y0, false);
         }
         Ok(done)

@@ -16,8 +16,8 @@ use crate::smart_tile::format::MODE_MV_SKIP;
 use crate::smart_tile::format::{
     FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_PREV_REF, MAX_FRAME_DIM, MODE_DCT_INTER, MODE_DCT_INTRA,
     MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTRA, MODE_FLAG_ALPHA, MODE_FLAG_LOCAL_MV, MODE_FLAG_MV,
-    MODE_FLAG_SPECTRAL_BASE, MODE_FLAG_SPECTRAL_HF, MODE_INTRABC, MODE_PALETTE, MODE_SOLID,
-    MODE_TEXT_RAMP, PACKET_VERSION, PLANE_MODE_DENSE,
+    MODE_FLAG_SPECTRAL_BASE, MODE_FLAG_SPECTRAL_HF, MODE_INTRABC, MODE_LOSSLESS_RAW,
+    MODE_LOSSLESS_XOR, MODE_PALETTE, MODE_SOLID, MODE_TEXT_RAMP, PACKET_VERSION, PLANE_MODE_DENSE,
 };
 use crate::smart_tile::pixels::{apply_copy_rect, CopyRectOp};
 #[cfg(feature = "gpu-encoder")]
@@ -227,6 +227,60 @@ fn scc_decoder_rejects_adversarial_intrabc_packets() {
     assert!(dec
         .decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &[MODE_INTRABC, 2]))
         .is_err());
+}
+
+/// A tile of which only a part is new while the rest moves with the frame.
+#[test]
+fn a_partly_moved_tile_names_its_new_part() {
+    // The frame moves by (0, dy), and a tile in the second column is partly green.
+    let packet = |dy: i16, mode: u8, part: &[u8]| {
+        let mut raw = vec![PACKET_VERSION, FLAG_FRAME_MV, 80, 0, 0, 0];
+        raw.extend(dy.to_le_bytes());
+        raw.extend([1, 0, 0, 0]);
+        raw.extend([1, 0, 0, 0, mode]);
+        raw.extend(part);
+        raw.extend([0, 255, 0]);
+        lz4_flex::compress_prepend_size(&raw)
+    };
+    let (w, h) = (128u32, 64u32);
+    let tile: Vec<u8> = (0..64).flat_map(|y| [y, 0, 0, 255].repeat(64)).collect();
+    let decode = |packet: &[u8]| {
+        let mut dec = SmartTileDecoder::new();
+        let mut first = vec![PACKET_VERSION, FLAG_KEYFRAME, 80, 0, 2, 0, 0, 0];
+        for tx in 0..2 {
+            first.extend([tx, 0, 0, 0, MODE_LOSSLESS_RAW]);
+            first.extend(&tile);
+        }
+        dec.decode(w, h, &lz4_flex::compress_prepend_size(&first))
+            .unwrap();
+        dec.decode(w, h, packet).map(|shown| shown.to_vec())
+    };
+    let moved = MODE_SOLID | MODE_FLAG_MV;
+    let before = decode(&packet(0, moved, &[0, 0, 1, 1])).unwrap();
+    let shown = decode(&packet(-10, moved, &[3, 54, 61, 10])).unwrap_err();
+    // Left of the new part, the last ten rows came from outside.
+    assert!(shown.to_string().contains("out of bounds"), "{shown}");
+    let shown = decode(&packet(-10, moved, &[0, 54, 64, 10])).unwrap();
+    let px = |frame: &[u8], x: u32, y: u32| {
+        let at = ((y * w + x) * 4) as usize;
+        [frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let expected = match (x, y) {
+                (64.., 54..) => [0, 255, 0, 255],
+                (64.., _) => px(&before, x, y + 10),
+                _ => px(&before, x, y),
+            };
+            assert_eq!(px(&shown, x, y), expected, "({x}, {y})");
+        }
+    }
+    for part in [[0, 0, 0, 4], [0, 0, 4, 0], [60, 0, 5, 64], [0, 255, 64, 2]] {
+        assert!(decode(&packet(0, moved, &part)).is_err(), "{part:?}");
+    }
+    let xor = MODE_LOSSLESS_XOR | MODE_FLAG_MV;
+    assert!(decode(&packet(0, xor, &[0, 0, 1, 1])).is_err());
+    assert!(decode(&packet(0, moved, &[])).is_err());
 }
 
 #[test]

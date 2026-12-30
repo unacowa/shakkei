@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 /// Tile edge length in pixels (must be a multiple of 16 for 4:2:0 8x8 DCT blocks).
 pub const TILE_SIZE: u32 = 64;
 
-pub(super) const PACKET_VERSION: u8 = 6;
+pub(super) const PACKET_VERSION: u8 = 7;
 
 /// First word of a packet that carries an H.264 picture: a bitmap of the tiles it replaces, the
 /// picture's length, the picture, then possibly a packet with the frame's translucent tiles. No other packet starts like this, as `rans`' magic bits exclude each other.
@@ -150,7 +150,9 @@ pub(super) const MODE_FLAG_SPECTRAL_HF: u8 = 1 << 5;
 pub(super) const SPECTRAL_SPLIT: usize = 10;
 
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to predict from `(x0 - mv_dx, y0 - mv_dy)`
-/// in the previous reference frame instead of `(x0, y0)`.
+/// in the previous reference frame instead of `(x0, y0)`. On an exact mode (raw, solid, palette or
+/// text ramp), four bytes `x, y, width, height` follow the mode: only this part of the tile is
+/// coded, and the rest is copied from there.
 pub(super) const MODE_FLAG_MV: u8 = 1 << 6;
 
 /// Bit flag OR'd onto any `MODE_DCT_*` or `MODE_LOSSLESS_RESIDUAL` tile mode to indicate an alpha plane is included.

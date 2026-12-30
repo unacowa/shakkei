@@ -77,6 +77,9 @@ pub(crate) struct TileTrack {
     /// Last converged local half-pel motion vector `(dx_h, dy_h)` for temporal/spatial GPU MV seeding.
     #[cfg(feature = "gpu-encoder")]
     pub(super) last_mv_hpel: (i8, i8),
+    /// When it last changed in a scroll, the tile only moved.
+    #[cfg(feature = "gpu-encoder")]
+    pub(super) just_moved: bool,
 }
 
 impl TileTrack {

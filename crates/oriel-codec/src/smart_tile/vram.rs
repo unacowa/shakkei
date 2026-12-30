@@ -32,6 +32,10 @@ pub const SCAN_FLAG_SCC: u32 = 1 << 4;
 /// distinguishing active video from subtle +/-1..3 ambient glow or compositor dither.
 pub const SCAN_FLAG_STRONG_MOTION: u32 = 1 << 5;
 
+/// At least two in five pixels have the colour of the one before them, as in the densest text but
+/// not in a photo: the tile stays small if it is sent exactly.
+pub const SCAN_FLAG_RUNS: u32 = 1 << 6;
+
 pub const FAST_UI_MAX_TILES: usize = 8;
 
 #[inline]
@@ -58,6 +62,8 @@ pub const CMD_FLAG_JUST_MOVE: u32 = 1 << 8;
 /// What the reference holds of the tile is blurred: moving it is not enough, even if the frame
 /// itself only moved.
 pub const CMD_FLAG_SHARPEN: u32 = 1 << 9;
+/// Send exactly what the frame lacks of the tile once it has moved, and only that.
+pub const CMD_FLAG_PARTLY_MOVED: u32 = 1 << 10;
 /// Bits of `VramPrepParams::mode`.
 const PREP_MODE_LOCAL_MV: u32 = 1 << 0;
 const PREP_MODE_SWAPPED: u32 = 1 << 1;
@@ -65,6 +71,13 @@ const PREP_MODE_PREV_SOURCE: u32 = 1 << 2;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 pub const MV_RESULT_NEAR_SKIP: u32 = 1 << 30;
+
+/// The part of a `CMD_FLAG_PARTLY_MOVED` tile to send, from its result: x, y, width and height.
+/// `MV_RESULT_NEAR_SKIP` is set if the client does not have the rest exactly.
+pub fn new_part(mv_result: u32) -> [u32; 4] {
+    let bits = |shift: u32| mv_result >> shift & 63;
+    [bits(0), bits(6), bits(12) + 1, bits(18) + 1]
+}
 
 const SMART_TILE_VRAM_WGSL: &str = include_str!("shaders/vram.wgsl");
 
