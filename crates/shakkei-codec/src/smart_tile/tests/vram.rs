@@ -1559,7 +1559,9 @@ fn vram_scan_of_the_damage_finds_all_that_a_full_scan_does() {
     let run = |seed: u64, h264: bool| {
         let mut state = seed;
         let mut rng = move |below: u32| {
-            state = state.wrapping_mul(6_364_136_223_846_793_005) + 1_442_695_040_888_963_407;
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) as u32 % below
         };
         let mut size = (1100u32, 830u32);

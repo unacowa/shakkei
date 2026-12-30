@@ -806,11 +806,15 @@ async fn paused_readers_can_be_killed() {
     let mut dd = std::process::Command::new("dd")
         .arg(format!("if={}", path.display()))
         .args(["of=/dev/null", "bs=1M", "count=1"])
-        .stderr(std::process::Stdio::null())
+        .env("LC_ALL", "C") // its complaint says why, should it end early
         .spawn()
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(dd.try_wait().unwrap().is_none(), "the read must be held");
+    let ended = dd.try_wait().unwrap();
+    assert!(
+        ended.is_none(),
+        "the read must be held, but dd ended: {ended:?}"
+    );
     let unmounted = tokio::task::spawn_blocking(move || drop(mount));
     let status = tokio::time::timeout(
         Duration::from_secs(5),
