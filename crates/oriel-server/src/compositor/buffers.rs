@@ -229,15 +229,7 @@ impl CompositorHandler for AppState {
         self.forget_surface_buffer(&surface.id());
         self.gpu.surface_buffers.remove(&surface.id());
         self.pending_kde_decorations.remove(&surface.id());
-        if let Some(jobs) = self.gpu.jobs_of_surface.remove(&surface.id()) {
-            for id in jobs {
-                if let Some(mut job) = self.gpu.jobs.remove(&id) {
-                    if let Some(token) = job.source_token.take() {
-                        self.loop_handle.remove(token);
-                    }
-                }
-            }
-        }
+        self.drop_readbacks(surface);
     }
 }
 

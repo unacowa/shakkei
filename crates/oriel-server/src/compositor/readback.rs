@@ -245,6 +245,8 @@ pub(super) struct ReadbackJob {
     /// Active calloop source token for the fence/blocker wait, so destroyed or superseded
     /// surfaces cancel pending waits instead of leaking fds and VRAM slots indefinitely.
     pub(super) source_token: Option<calloop::RegistrationToken>,
+    /// Lets the commit apply.
+    released: Arc<AtomicBool>,
 }
 
 /// State carried through the stages of one readback.
@@ -328,11 +330,13 @@ impl AppState {
         with_states(surface, |states| {
             states.cached_state.get::<ReadbackJobState>().pending().job = Some(id);
         });
+        let released = Arc::new(AtomicBool::new(false));
         self.gpu.jobs.insert(
             id,
             ReadbackJob {
                 frame: None,
                 source_token: None,
+                released: released.clone(),
             },
         );
         self.gpu
@@ -340,7 +344,6 @@ impl AppState {
             .entry(surface.id())
             .or_default()
             .push_back(id);
-        let released = Arc::new(AtomicBool::new(false));
         add_blocker(surface, ReadbackBlocker(released.clone()));
         let ctx = ReadbackContext {
             id,
@@ -590,6 +593,32 @@ impl AppState {
         let dh = self.display_handle.clone();
         self.client_compositor_state(&ctx.client)
             .blocker_cleared(self, &dh);
+    }
+
+    /// Stop the readbacks of a destroyed surface. A commit they hold can be a parent's too, which
+    /// lives on.
+    pub(super) fn drop_readbacks(&mut self, surface: &WlSurface) {
+        let Some(jobs) = self.gpu.jobs_of_surface.remove(&surface.id()) else {
+            return;
+        };
+        for id in jobs {
+            if let Some(mut job) = self.gpu.jobs.remove(&id) {
+                if let Some(token) = job.source_token.take() {
+                    self.loop_handle.remove(token);
+                }
+                job.released.store(true, Ordering::Release);
+            }
+        }
+        let Some(client) = surface.client() else {
+            return;
+        };
+        // Not before the surface is gone.
+        self.loop_handle.insert_idle(move |state| {
+            let dh = state.display_handle.clone();
+            state
+                .client_compositor_state(&client)
+                .blocker_cleared(state, &dh);
+        });
     }
 
     /// Take the readback for the commit being applied. Earlier jobs of the surface belong to

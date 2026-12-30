@@ -13,14 +13,20 @@ use oriel_proto::WindowId;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::reexports::drm::control::Device as _;
 use smithay::reexports::wayland_server::Display;
 use tokio::sync::mpsc;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+    wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+};
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1, wp_linux_drm_syncobj_surface_v1,
+    wp_linux_drm_syncobj_timeline_v1,
 };
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -185,6 +191,8 @@ struct Seen {
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    syncobj: Option<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
     /// The size and states each `xdg_toplevel.configure` gave, the last at the end.
     configures: Vec<((i32, i32), Vec<u8>)>,
     /// The buffers given back.
@@ -286,6 +294,11 @@ fn tempfile() -> std::fs::File {
 delegate_noop!(Seen: ignore wl_compositor::WlCompositor);
 delegate_noop!(Seen: ignore wl_surface::WlSurface);
 delegate_noop!(Seen: ignore wl_shm::WlShm);
+delegate_noop!(Seen: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Seen: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Seen: ignore wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1);
+delegate_noop!(Seen: ignore wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1);
+delegate_noop!(Seen: ignore wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1);
 delegate_noop!(Seen: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Seen: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
 delegate_noop!(Seen: ignore zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
@@ -334,6 +347,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Seen {
             seen.decorations = Some(registry.bind(name, 1, qh, ()));
         } else if interface == zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1::interface().name {
             seen.dmabuf = Some(registry.bind(name, 3, qh, ()));
+        } else if interface == wl_subcompositor::WlSubcompositor::interface().name {
+            seen.subcompositor = Some(registry.bind(name, 1, qh, ()));
+        } else if interface
+            == wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1::interface().name
+        {
+            seen.syncobj = Some(registry.bind(name, 1, qh, ()));
         }
     }
 }
@@ -681,4 +700,56 @@ fn an_app_gets_a_buffer_back_once_nobody_reads_it() {
     session.exchange(&mut app);
     session.run(Duration::ZERO);
     assert!(session.state.gpu.surface_buffers.is_empty());
+}
+
+/// A part of a window that is closed before it was drawn does not hold the window for ever.
+#[test]
+fn a_subsurface_destroyed_while_it_is_drawn_does_not_stop_its_window() {
+    let mut session = Session::on(GpuMode::Auto);
+    let mut app = session.app();
+    let gpu = session.state.gpu.importer.as_ref();
+    let gpu = gpu.and_then(|gpu| Some((gpu.node(), gpu.formats(), gpu.syncobj_device()?)));
+    let gpu = gpu.and_then(|(node, formats, device)| {
+        let gbm = Gbm::open(node)?;
+        let argb = |format: &&Format| format.code == Fourcc::Argb8888;
+        let format = *formats.iter().find(argb)?;
+        let buffer = |_| Some(app.dmabuf(&gbm.allocate((64, 64), format)?));
+        let buffers = (0..3).map(buffer).collect::<Option<Vec<_>>>()?;
+        Some((buffers, device))
+    });
+    let (Some((buffers, device)), Some(syncobj)) = (gpu, app.seen.syncobj.clone()) else {
+        eprintln!("Skipping subsurface test: no GPU buffers or explicit sync here");
+        return;
+    };
+    let window = app.toplevel();
+    session.exchange(&mut app);
+    drop(session.show(&mut app, &window, &buffers[0]));
+
+    // The app never finishes drawing the part.
+    let qh = app.queue.handle();
+    let part = app
+        .seen
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let subcompositor = app.seen.subcompositor.as_ref().unwrap();
+    let subsurface = subcompositor.get_subsurface(&part, &window.surface, &qh, ());
+    let points = device.create_syncobj(false).unwrap();
+    let points = device.syncobj_to_fd(points, false).unwrap();
+    let timeline = syncobj.import_timeline(points.as_fd(), &qh, ());
+    let sync = syncobj.get_surface(&part, &qh, ());
+    sync.set_acquire_point(&timeline, 0, 1);
+    sync.set_release_point(&timeline, 0, 2);
+    part.attach(Some(&buffers[1]), 0, 0);
+    part.damage(0, 0, 64, 64);
+    part.commit();
+    window.surface.commit();
+    session.exchange(&mut app);
+    assert_eq!(session.state.gpu.jobs.len(), 1, "the part is waited for");
+
+    sync.destroy();
+    subsurface.destroy();
+    part.destroy();
+    drop(session.show(&mut app, &window, &buffers[2]));
 }
