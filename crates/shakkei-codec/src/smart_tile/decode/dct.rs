@@ -14,8 +14,9 @@ use crate::smart_tile::decode::tile::{TileAt, TileMode, TileReader};
 use crate::smart_tile::format::{
     MODE_DCT_HALF_INTER, MODE_DCT_HALF_INTRA, MODE_DCT_INTER, MODE_DCT_INTRA,
     MODE_DCT_QUARTER_INTER, MODE_DCT_QUARTER_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA,
-    SUBTILE_MV_SENTINEL, TILE_SIZE,
+    MOVED_ABOVE, SUBTILE_MV_SENTINEL, TILE_SIZE,
 };
+use crate::smart_tile::history::KeptRows;
 use crate::smart_tile::pixels::copy_tile_from_prev;
 use crate::smart_tile::planes::{
     FullPlanes, FullPlanes444, Grid, HalfPlanes, Planes, QuarterPlanes,
@@ -117,6 +118,55 @@ impl TileReader<'_> {
             copy_tile_from_prev(prev, bgra, self.packet.size.0, sx, sy, x0, y0, tw, th);
         }
         Ok((x0 + x, y0 + y, w, h))
+    }
+
+    /// Decode a tile of rows that are all known: some moved with the frame, some stayed as they
+    /// were in `prev`, and some are among those `kept`.
+    pub(super) fn known_rows_tile(
+        &mut self,
+        at: TileAt,
+        prev: &[u8],
+        kept: Option<&KeptRows>,
+        bgra: &mut [u8],
+    ) -> Result<()> {
+        let Some(&[first, last]) = self.packet.raw[self.pos..].first_chunk() else {
+            bail!("unexpected EOF reading the known rows of a SmartTile");
+        };
+        self.pos += 2;
+        let TileAt { x0, y0, tw, th, .. } = at;
+        let (from, to) = (u32::from(first & !MOVED_ABOVE), u32::from(last));
+        if from > to || to > th {
+            bail!("invalid known rows of a {tw}x{th} SmartTile: {from} and {to}");
+        }
+        let width = self.packet.size.0;
+        for (y, th, moved) in [
+            (0, from, first & MOVED_ABOVE != 0),
+            (to, th - to, first & MOVED_ABOVE == 0),
+        ] {
+            let y0 = y0 + y;
+            let rows = TileAt { y0, th, ..at };
+            if th == 0 {
+                continue;
+            }
+            let (sx, sy) = if moved {
+                self.frame_mv_source(rows)?
+            } else {
+                (x0, y0)
+            };
+            copy_tile_from_prev(prev, bgra, width, sx, sy, x0, y0, tw, th);
+        }
+        if from < to {
+            let (kept, top) = kept
+                .zip(self.packet.kept_row)
+                .context("SmartTile of rows that were not kept")?;
+            for y in y0 + from..y0 + to {
+                let row = kept.row(top, y).context("SmartTile row out of bounds")?;
+                let (x, len) = (x0 as usize * 4, tw as usize * 4);
+                bgra[y as usize * width as usize * 4 + x..][..len]
+                    .copy_from_slice(&row[x..][..len]);
+            }
+        }
+        Ok(())
     }
 
     /// Read one motion vector for the whole tile.

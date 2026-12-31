@@ -92,6 +92,7 @@ impl SmartTileEncoder {
             allow_aq: policy.allow_aq,
             allow_chroma_444,
             frame_mv,
+            history: None,
             num_tiles: num_changed,
         });
 

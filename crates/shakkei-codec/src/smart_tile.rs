@@ -20,6 +20,7 @@ mod encode;
 mod format;
 #[cfg(feature = "gpu-encoder")]
 pub mod gpu;
+mod history;
 mod loop_filter;
 mod pixels;
 mod planes;

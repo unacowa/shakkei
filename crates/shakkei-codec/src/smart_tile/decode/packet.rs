@@ -4,8 +4,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::smart_tile::compression::{decompress_chunk, decompress_chunks, decompress_lz4_bounded};
 use crate::smart_tile::format::{
-    FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_PREV_REF, FLAG_TILE_AQ, PACKET_VERSION,
+    FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_HISTORY, FLAG_PREV_REF, FLAG_TILE_AQ, PACKET_VERSION,
 };
+use crate::smart_tile::history::HistoryHeader;
 use crate::smart_tile::pixels::CopyRectOp;
 use crate::smart_tile::rans::{self, ChunkCompSpan};
 
@@ -29,7 +30,7 @@ impl Header {
         if version != PACKET_VERSION {
             bail!("unsupported SmartTile packet version: {version}");
         }
-        if (flags & !0x3F) != 0 {
+        if (flags & !0x7F) != 0 {
             bail!("reserved SmartTile header flag bits set: {flags:#x}");
         }
         let num_copy_rects = raw[3] as usize;
@@ -40,6 +41,9 @@ impl Header {
         };
         if header.has(FLAG_TILE_AQ) && header.has(FLAG_CHROMA_444) {
             bail!("invalid mutually exclusive SmartTile flags FLAG_TILE_AQ | FLAG_CHROMA_444");
+        }
+        if header.has(FLAG_HISTORY) && !header.has(FLAG_FRAME_MV) {
+            bail!("SmartTile rows kept without a frame MV");
         }
         if num_copy_rects > 16 {
             bail!("SmartTile copy_rect count {num_copy_rects} exceeds limit 16");
@@ -59,7 +63,12 @@ impl Header {
     /// The size of everything in front of the tiles.
     fn len_with_rects(self) -> usize {
         let frame_mv = if self.has(FLAG_FRAME_MV) { 4 } else { 0 };
-        Self::LEN + self.num_copy_rects * 12 + frame_mv + 4
+        let history = if self.has(FLAG_HISTORY) {
+            HistoryHeader::LEN
+        } else {
+            0
+        };
+        Self::LEN + self.num_copy_rects * 12 + frame_mv + history + 4
     }
 }
 

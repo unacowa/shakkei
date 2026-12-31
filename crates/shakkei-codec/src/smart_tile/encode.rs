@@ -11,7 +11,8 @@ use crate::smart_tile::encode::picture::Pictures;
 use crate::smart_tile::encode::scaling::Scaling;
 use crate::smart_tile::encode::spectral::EncoderSpectralTile;
 use crate::smart_tile::encode::track::TileTrack;
-use crate::smart_tile::format::FLAG_FRAME_MV;
+use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_HISTORY};
+use crate::smart_tile::history::HistoryHeader;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::vram;
 
@@ -57,6 +58,8 @@ pub struct EncodeFrameStats {
     pub extract_tiles: usize,
     pub partial_border_tiles: usize,
     pub settled_tiles: usize,
+    /// Tiles all of whose rows the client had, here or elsewhere.
+    pub known_tiles: usize,
 }
 
 /// Per-window adaptive `SmartTile` encoder.
@@ -163,6 +166,9 @@ impl SmartTileEncoder {
         let mut off = 4;
         if (self.scratch_packet[1] & FLAG_FRAME_MV) != 0 {
             off += 4;
+        }
+        if (self.scratch_packet[1] & FLAG_HISTORY) != 0 {
+            off += HistoryHeader::LEN;
         }
         self.scratch_packet[off..off + 4].copy_from_slice(&(count as u32).to_le_bytes());
     }

@@ -572,7 +572,8 @@ impl Pipeline {
             };
             let frame = encoded.frame;
             let encode_elapsed = encode_start.elapsed();
-            if frame.dirty_tiles >= LARGE_CHANGE_TILES {
+            // A scroll keeps what left the window, however small it is.
+            if frame.dirty_tiles >= LARGE_CHANGE_TILES || frame.had_copy_rect {
                 self.release_buffers_at = Some(tokio::time::Instant::now() + LARGE_BUFFERS_TTL);
             }
 

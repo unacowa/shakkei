@@ -18,6 +18,8 @@ pub struct DecodedFrame {
     pub damage: Vec<(i32, i32, i32, i32)>,
     /// What of that only moved, if known.
     pub moved: Option<Moved>,
+    /// It scrolled, so the decoder keeps what left the window.
+    pub scrolled: bool,
 }
 
 /// Codec-polymorphic per-window video decoder.
@@ -58,6 +60,7 @@ impl WindowVideoDecoder {
                     bgra,
                     damage,
                     moved: dec.moved().cloned(),
+                    scrolled: dec.scrolled(),
                 })
             }
         }
@@ -112,6 +115,7 @@ impl VideoDecoder {
             bgra: Arc::new(self.prev_bgra.clone()),
             damage: Vec::new(),
             moved: None,
+            scrolled: false,
         })
     }
 }

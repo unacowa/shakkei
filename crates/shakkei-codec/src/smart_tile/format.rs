@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 /// Tile edge length in pixels (must be a multiple of 16 for 4:2:0 8x8 DCT blocks).
 pub const TILE_SIZE: u32 = 64;
 
-pub(super) const PACKET_VERSION: u8 = 7;
+pub(super) const PACKET_VERSION: u8 = 8;
 
 /// First word of a packet that carries an H.264 picture: a bitmap of the tiles it replaces, the
 /// picture's length, the picture, then possibly a packet with the frame's translucent tiles. No other packet starts like this, as `rans`' magic bits exclude each other.
@@ -67,6 +67,10 @@ pub(super) const FLAG_TILE_AQ: u8 = 1 << 4;
 /// `MODE_DCT_INTER` tiles (excluding `MODE_FLAG_SUBBLOCK_MASK`) encode full 64x64 Cb/Cr planes
 /// with zero chroma subsampling for crisp colored text/icons/charts on local links.
 pub(super) const FLAG_CHROMA_444: u8 = 1 << 5;
+
+/// The frame moved up or down, and `HistoryHeader` follows its motion vector: tiles may use rows
+/// that were kept when they scrolled out of sight.
+pub(super) const FLAG_HISTORY: u8 = 1 << 6;
 
 pub(super) const MODE_LOSSLESS_RAW: u8 = 0;
 
@@ -152,8 +156,14 @@ pub(super) const SPECTRAL_SPLIT: usize = 10;
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to predict from `(x0 - mv_dx, y0 - mv_dy)`
 /// in the previous reference frame instead of `(x0, y0)`. On an exact mode (raw, solid, palette or
 /// text ramp), four bytes `x, y, width, height` follow the mode: only this part of the tile is
-/// coded, and the rest is copied from there.
+/// coded, and the rest is copied from there. On `MODE_MV_SKIP`, two bytes follow: rows up to the
+/// first of them stayed where they are, those from the second one on moved with the frame, and
+/// those between come from the rows kept. With [`MOVED_ABOVE`] in the first byte, the upper rows
+/// moved and the lower ones stayed.
 pub(super) const MODE_FLAG_MV: u8 = 1 << 6;
+
+/// See [`MODE_FLAG_MV`].
+pub(super) const MOVED_ABOVE: u8 = 1 << 7;
 
 /// Bit flag OR'd onto any `MODE_DCT_*` or `MODE_LOSSLESS_RESIDUAL` tile mode to indicate an alpha plane is included.
 pub(super) const MODE_FLAG_ALPHA: u8 = 1 << 7;

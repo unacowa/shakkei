@@ -22,6 +22,8 @@ pub(super) struct PacketTiles<'a> {
     /// Whether tiles may come from the frame before.
     pub(super) has_prev: bool,
     pub(super) frame_mv: Option<(i16, i16)>,
+    /// The row kept that belongs to the top of the frame, if tiles may use any.
+    pub(super) kept_row: Option<u32>,
 }
 
 impl PacketTiles<'_> {
@@ -107,6 +109,11 @@ impl TileMode {
             MODE_LOSSLESS_RAW | MODE_SOLID | MODE_PALETTE | MODE_TEXT_RAMP
         );
         exact && self.frame_mv
+    }
+
+    /// Its rows moved, stayed, or are among those kept.
+    pub(super) fn is_of_known_rows(self) -> bool {
+        self.bits == MODE_MV_SKIP | MODE_FLAG_MV
     }
 
     pub(super) fn is_inter(self) -> bool {

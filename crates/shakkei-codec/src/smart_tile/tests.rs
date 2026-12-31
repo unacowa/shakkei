@@ -3,6 +3,7 @@
 mod bad_packets;
 #[cfg(feature = "gpu-encoder")]
 mod h264;
+mod history;
 mod kernels;
 mod postfilter;
 mod refine;

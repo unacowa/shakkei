@@ -476,7 +476,10 @@ pub(crate) async fn show_window_stream(
         decoder = Some(dec);
         match decoded {
             Ok(decoded) => {
-                if decoded.damage.is_empty() || decoded.damage.len() >= LARGE_CHANGE_TILES {
+                if decoded.damage.is_empty()
+                    || decoded.damage.len() >= LARGE_CHANGE_TILES
+                    || decoded.scrolled
+                {
                     release_frames_at = Some(tokio::time::Instant::now() + SPARE_FRAMES_TTL);
                 }
                 stats::decoded(window_id, hdr.stats.follow_up, received.elapsed());

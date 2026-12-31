@@ -104,7 +104,9 @@ impl<'a> VramPackInput<'a> {
     /// Tiles read back for the CPU use the tile cache if they are sent as a whole.
     fn may_use_tile_cache(&self, i: usize) -> bool {
         let (tile, cmd, mv) = (&self.dirty_tiles[i], &self.cmds[i], self.mv_res[i]);
-        if cmd.extract_idx == u32::MAX || mv & vram::MV_RESULT_SKIP != 0 {
+        if cmd.extract_idx == u32::MAX
+            || mv & (vram::MV_RESULT_SKIP | vram::MV_RESULT_KNOWN_ROWS) != 0
+        {
             false
         } else if cmd.flags & vram::CMD_FLAG_PARTLY_MOVED != 0 {
             let [_, _, w, h] = vram::new_part(mv);
@@ -418,6 +420,8 @@ impl TilePacker<'_> {
         }
         if just_moved {
             self.moved_tile(i, track);
+        } else if self.input.mv_res[i] & vram::MV_RESULT_KNOWN_ROWS != 0 {
+            self.known_rows_tile(i, track);
         } else if cmd.batch_idx != u32::MAX {
             out.begin_tile(tile.tx, tile.ty);
             let written = self.input.write_gpu_tile(i, &mut out.bytes);
@@ -457,6 +461,29 @@ impl TilePacker<'_> {
         self.out.tiles.bytes.push(MODE_MV_SKIP);
         track.fidelity = self.input.moved_fidelity(i);
         self.out.tiles.used_lossy |= track.is_lossy();
+        track.last_mv_hpel = (0, 0);
+    }
+
+    /// A tile of which the client has every row, here or elsewhere.
+    fn known_rows_tile(&mut self, i: usize, track: &mut TileTrack) {
+        let (tile, cmd) = (&self.input.dirty_tiles[i], &self.input.cmds[i]);
+        let result = self.input.mv_res[i];
+        let out = &mut self.out.tiles;
+        out.begin_tile(tile.tx, tile.ty);
+        out.bytes.push(MODE_MV_SKIP | MODE_FLAG_MV);
+        out.bytes.extend_from_slice(&result.to_le_bytes()[..2]);
+        track.fidelity = if result & vram::MV_RESULT_NEAR_SKIP != 0
+            && cmd.flags & (vram::CMD_FLAG_WANTS_LOSSY | vram::CMD_FLAG_JUST_MOVE)
+                == vram::CMD_FLAG_WANTS_LOSSY
+        {
+            TileFidelity::FullDct {
+                q: self.input.cpu.quality,
+                scc: cmd.flags & vram::CMD_FLAG_SCC != 0,
+            }
+        } else {
+            self.input.moved_fidelity(i)
+        };
+        out.used_lossy |= track.is_lossy();
         track.last_mv_hpel = (0, 0);
     }
 

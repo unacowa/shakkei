@@ -9,9 +9,10 @@ use crate::smart_tile::encode::track::{
 };
 use crate::smart_tile::encode::SmartTileEncoder;
 use crate::smart_tile::format::{
-    FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_RESIZE_OVERLAP, FLAG_TILE_AQ,
+    FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_HISTORY, FLAG_KEYFRAME, FLAG_RESIZE_OVERLAP, FLAG_TILE_AQ,
     PACKET_VERSION, TILE_SIZE,
 };
+use crate::smart_tile::history::HistoryHeader;
 
 /// How a frame follows the one before it.
 #[derive(Clone, Copy)]
@@ -46,6 +47,7 @@ pub(super) struct PacketHeader {
     pub(super) allow_aq: bool,
     pub(super) allow_chroma_444: bool,
     pub(super) frame_mv: Option<(i16, i16)>,
+    pub(super) history: Option<HistoryHeader>,
     pub(super) num_tiles: usize,
 }
 
@@ -146,6 +148,7 @@ impl SmartTileEncoder {
             (header.start.is_keyframe, FLAG_KEYFRAME),
             (header.start.preserve_overlap, FLAG_RESIZE_OVERLAP),
             (header.frame_mv.is_some(), FLAG_FRAME_MV),
+            (header.history.is_some(), FLAG_HISTORY),
             (header.allow_aq, FLAG_TILE_AQ),
             (header.allow_chroma_444, FLAG_CHROMA_444),
         ] {
@@ -160,6 +163,9 @@ impl SmartTileEncoder {
         if let Some((dx, dy)) = header.frame_mv {
             packet.extend_from_slice(&dx.to_le_bytes());
             packet.extend_from_slice(&dy.to_le_bytes());
+        }
+        if let Some(history) = header.history {
+            packet.extend(history.to_bytes());
         }
         packet.extend_from_slice(&(header.num_tiles as u32).to_le_bytes());
     }

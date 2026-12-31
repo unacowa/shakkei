@@ -722,6 +722,13 @@ struct VramPrepParams {
     prev_crop_x: u32,
     prev_crop_y: u32,
     prev_pixel_flags: u32,
+    // The rows kept of what scrolled out of sight: how many there are, and which belongs to the
+    // top of the frame.
+    kept_rows: u32,
+    kept_row: u32,
+    // How far off a colour may be in them, for a tile that would be sent exactly and for others.
+    kept_error: u32,
+    kept_error_lossy: u32,
     _pad: u32,
 }
 
@@ -757,6 +764,7 @@ struct VramTileDesc {
 @group(0) @binding(7) var<storage, read_write> prep_extract_out: array<u32>;
 // The previous frame as the app drew it.
 @group(0) @binding(8) var prep_prev_tex: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> prep_kept: array<u32>;
 
 var<workgroup> wg_mv_diff: atomic<u32>;
 var<workgroup> wg_sad_acc: array<u32, 64>;
@@ -768,6 +776,64 @@ var<workgroup> wg_col_ranges: array<vec4<u32>, 512>;
 var<workgroup> wg_is_skip: u32;
 // The part of a tile that the moved frame lacks: left, top, right and bottom.
 var<workgroup> wg_new_part: array<atomic<u32>, 4>;
+// For each row of a tile, a bit whether it moved with the frame, stayed, or is among those kept
+// (two words each); then the same rows again, if they are so only nearly.
+var<workgroup> wg_known: array<atomic<u32>, 6>;
+var<workgroup> wg_nearly: array<atomic<u32>, 6>;
+
+fn first_unset(lo: u32, hi: u32) -> u32 {
+    return select(countTrailingZeros(~lo), 32u + countTrailingZeros(~hi), lo == 0xFFFFFFFFu);
+}
+
+fn last_unset_end(lo: u32, hi: u32) -> u32 {
+    return select(64u - countLeadingZeros(~hi), 32u - countLeadingZeros(~lo), hi == 0xFFFFFFFFu);
+}
+
+// The bits `first..end`.
+fn row_bits(first: u32, end: u32) -> vec2<u32> {
+    let lo = vec2<u32>(min(first, 32u), min(end, 32u));
+    let hi = vec2<u32>(max(first, 32u) - 32u, max(end, 32u) - 32u);
+    return vec2<u32>(
+        insertBits(0u, 0xFFFFFFFFu, lo.x, lo.y - lo.x),
+        insertBits(0u, 0xFFFFFFFFu, hi.x, hi.y - hi.x),
+    );
+}
+
+// The rows of a tile if the upper ones are of kind `above` and the lower ones of kind `below`,
+// with only rows kept between them: where those start and end, or 0xFFFFFFFF.
+fn known_rows(above: u32, below: u32, th: u32) -> vec2<u32> {
+    let first = min(first_unset(atomicLoad(&wg_known[above * 2u]), atomicLoad(&wg_known[above * 2u + 1u])), th);
+    let below_from = last_unset_end(atomicLoad(&wg_known[below * 2u]), atomicLoad(&wg_known[below * 2u + 1u]));
+    let end = max(first, below_from);
+    let kept = vec2<u32>(atomicLoad(&wg_known[4]), atomicLoad(&wg_known[5]));
+    if (any((row_bits(first, end) & ~kept) != vec2<u32>(0u, 0u))) {
+        return vec2<u32>(0xFFFFFFFFu, 0u);
+    }
+    return vec2<u32>(first, end);
+}
+
+fn nearly(kind: u32, rows: vec2<u32>) -> bool {
+    let bits = vec2<u32>(atomicLoad(&wg_nearly[kind * 2u]), atomicLoad(&wg_nearly[kind * 2u + 1u]));
+    return any((row_bits(rows.x, rows.y) & bits) != vec2<u32>(0u, 0u));
+}
+
+// Whether nothing is drawn within 8 pixels. A trace of something else would stand out there, and
+// rounding leaves none so far away.
+fn is_plain_around(color: u32, x: u32, y: u32, fb_w: u32, fb_h: u32) -> bool {
+    for (var by = max(y, 8u) - 8u; by < min(y + 9u, fb_h); by = by + 1u) {
+        for (var bx = max(x, 8u) - 8u; bx <= min(x + 8u, fb_w - 1u); bx = bx + 1u) {
+            if (prep_cur_bgra[by * fb_w + bx] != color) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn color_error(a: u32, b: u32) -> u32 {
+    let d = abs(vec4<i32>(unpack4xU8(a)) - vec4<i32>(unpack4xU8(b)));
+    return u32(max(max(d.x, d.y), max(d.z, d.w * 256)));
+}
 
 fn sample_hpel_sad_lane(
     sx_h: u32,
@@ -970,6 +1036,134 @@ fn prepare_vram_tile_mvs(
     let mv_diff = atomicLoad(&wg_mv_diff);
     let exact_skip = mv_in_bounds && (mv_diff & 1u) == 0u;
     var near_skip = mv_in_bounds && !exact_skip && check_source && (mv_diff & 4u) == 0u;
+    // A tile where a scroll brings back what it took out of sight, or beside something that stays.
+    // Its rows are told apart one by one: such a tile is rarely as high as what comes back.
+    // This is before the looser test below, which may miss a thin line at the edge of what stays.
+    let may_be_known = !exact_skip && !near_skip && (cmd.flags & 2048u) != 0u;
+    if (may_be_known && prep_params.has_frame_mv != 0u) {
+        if (lane == 0u) {
+            for (var i = 0u; i < 6u; i = i + 1u) {
+                atomicStore(&wg_known[i], 0xFFFFFFFFu);
+                atomicStore(&wg_nearly[i], 0u);
+            }
+        }
+        workgroupBarrier();
+        let sx = i32(cmd.x0 + lane) - prep_params.frame_dx;
+        let has_column = lane < cmd.tw && sx >= 0 && sx < i32(fb_w);
+        let max_error = select(prep_params.kept_error, prep_params.kept_error_lossy, is_gpu_lossy);
+        var known = array<vec2<u32>, 3>();
+        var near = array<vec2<u32>, 3>();
+        for (var py = 0u; lane < cmd.tw && py < cmd.th; py = py + 1u) {
+            let d_idx = (cmd.y0 + py) * fb_w + cmd.x0 + lane;
+            let cp = prep_cur_bgra[d_idx];
+            let word = py >> 5u;
+            let bit = 1u << (py & 31u);
+            for (var kind = 0u; kind < 2u; kind = kind + 1u) {
+                let from_x = select(i32(cmd.x0 + lane), sx, kind == 0u);
+                let from_y = i32(cmd.y0 + py) - select(0, prep_params.frame_dy, kind == 0u);
+                if (!has_column || from_y < 0 || from_y >= i32(fb_h)) {
+                    continue;
+                }
+                let shown = prep_prev_ref_bgra[u32(from_y) * fb_w + u32(from_x)];
+                if (shown == cp) {
+                    known[kind][word] |= bit;
+                } else if (check_source && (kind == 0u || color_error(shown, cp) <= max_error)) {
+                    // A tile that nearly moved may have left traces, which must not stay in place.
+                    let c = textureLoad(
+                        prep_prev_tex,
+                        vec2<i32>(
+                            i32(prep_params.prev_crop_x) + from_x,
+                            i32(prep_params.prev_crop_y) + from_y,
+                        ),
+                        0,
+                    );
+                    if (pack_bgra(c, prep_params.prev_pixel_flags) == cp) {
+                        known[kind][word] |= bit;
+                        near[kind][word] |= bit;
+                    }
+                }
+            }
+            if (prep_params.kept_rows != 0u) {
+                let row = (prep_params.kept_row + cmd.y0 + py) % prep_params.kept_rows;
+                let kept = prep_kept[row * fb_w + cmd.x0 + lane];
+                if (kept == cp) {
+                    known[2][word] |= bit;
+                } else if (color_error(kept, cp) <= max_error) {
+                    known[2][word] |= bit;
+                    near[2][word] |= bit;
+                }
+            }
+        }
+        if (lane < cmd.tw) {
+            let rows = row_bits(0u, cmd.th);
+            for (var i = 0u; i < 6u; i = i + 1u) {
+                atomicAnd(&wg_known[i], known[i >> 1u][i & 1u] | ~rows[i & 1u]);
+                atomicOr(&wg_nearly[i], near[i >> 1u][i & 1u]);
+            }
+        }
+        workgroupBarrier();
+        // What stays is where the scroll brings something in, or else where it takes it out.
+        var moved_above = prep_params.frame_dy < 0;
+        var rows = known_rows(select(1u, 0u, moved_above), select(0u, 1u, moved_above), cmd.th);
+        if (rows.x > 64u) {
+            moved_above = !moved_above;
+            rows = known_rows(select(1u, 0u, moved_above), select(0u, 1u, moved_above), cmd.th);
+        }
+        if (rows.x <= 64u && nearly(2u, rows)) {
+            // Rounding leaves the mean of many pixels as it was. If that differs, so does what was
+            // drawn, such as a pale highlight.
+            var sum = vec3<i32>(0, 0, 0);
+            for (var py = rows.x; lane < cmd.tw && py < rows.y; py = py + 1u) {
+                let row = (prep_params.kept_row + cmd.y0 + py) % prep_params.kept_rows;
+                let cp = prep_cur_bgra[(cmd.y0 + py) * fb_w + cmd.x0 + lane];
+                let kept = prep_kept[row * fb_w + cmd.x0 + lane];
+                sum = sum + vec3<i32>(unpack4xU8(cp).xyz) - vec3<i32>(unpack4xU8(kept).xyz);
+                if (color_error(kept, cp) > 4u
+                    && is_plain_around(cp, cmd.x0 + lane, cmd.y0 + py, fb_w, fb_h))
+                {
+                    atomicOr(&wg_mv_diff, 16u);
+                    break;
+                }
+            }
+            let limit = i32(max(rows.y - rows.x, 8u) * max_error);
+            if (any(abs(sum) * 3 > vec3<i32>(limit))) {
+                atomicOr(&wg_mv_diff, 16u);
+            }
+        }
+        workgroupBarrier();
+        if (rows.x <= 64u && (atomicLoad(&wg_mv_diff) & 16u) == 0u) {
+            for (var py = 0u; lane < cmd.tw && py < cmd.th; py = py + 1u) {
+                let d_idx = (cmd.y0 + py) * fb_w + cmd.x0 + lane;
+                if (py >= rows.x && py < rows.y) {
+                    let row = (prep_params.kept_row + cmd.y0 + py) % prep_params.kept_rows;
+                    prep_ref_bgra[d_idx] = prep_kept[row * fb_w + cmd.x0 + lane];
+                } else if ((py < rows.x) == moved_above) {
+                    let sy = u32(i32(cmd.y0 + py) - prep_params.frame_dy);
+                    prep_ref_bgra[d_idx] = prep_prev_ref_bgra[sy * fb_w + u32(sx)];
+                } else {
+                    prep_ref_bgra[d_idx] = prep_prev_ref_bgra[d_idx];
+                }
+            }
+            if (lane == 0u) {
+                let above = vec2<u32>(0u, rows.x);
+                let below = vec2<u32>(rows.y, cmd.th);
+                let is_near = nearly(2u, rows)
+                    || nearly(0u, select(below, above, moved_above))
+                    || nearly(1u, select(above, below, moved_above));
+                prep_mv_results[cmd_idx] = 0x20000000u | select(0u, 0x40000000u, is_near)
+                    | rows.x | select(0u, 128u, moved_above) | (rows.y << 8u);
+                if (is_gpu_lossy) {
+                    prep_descs[cmd.batch_idx] = VramTileDesc(
+                        cmd.x0, cmd.y0, cmd.tw, cmd.th,
+                        cmd.x0 * 2u, cmd.y0 * 2u, 0u, 0xFFFFFFFFu,
+                    );
+                }
+            }
+            return;
+        }
+    }
+    workgroupBarrier();
+
     if (mv_in_bounds && !exact_skip && !near_skip && allow_near) {
         // No 8x8 block may differ much on average, or be plain now and not before, or a thin line
         // that is gone would stay. Limits as in `tile_near_matches_shifted`.

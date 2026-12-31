@@ -10,13 +10,16 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use bytemuck::{Pod, Zeroable};
 
 use super::dmabuf::hand_over;
 use super::encode::scroll::most_voted;
+use super::format::MOVED_ABOVE;
 use super::gpu::SmartTileGpuEngine;
+use super::history::{self, HistoryHeader};
 use super::TILE_SIZE;
 use crate::pool;
 
@@ -64,6 +67,9 @@ pub const CMD_FLAG_JUST_MOVE: u32 = 1 << 8;
 pub const CMD_FLAG_SHARPEN: u32 = 1 << 9;
 /// Send exactly what the frame lacks of the tile once it has moved, and only that.
 pub const CMD_FLAG_PARTLY_MOVED: u32 = 1 << 10;
+/// Look whether each row of the tile moved, stayed, or is among those kept when they scrolled out
+/// of sight.
+pub const CMD_FLAG_KNOWN_ROWS: u32 = 1 << 11;
 /// Bits of `VramPrepParams::mode`.
 const PREP_MODE_LOCAL_MV: u32 = 1 << 0;
 const PREP_MODE_SWAPPED: u32 = 1 << 1;
@@ -71,6 +77,20 @@ const PREP_MODE_PREV_SOURCE: u32 = 1 << 2;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 pub const MV_RESULT_NEAR_SKIP: u32 = 1 << 30;
+
+/// The client has all rows of the tile. The low bytes say which are where, as the packet does.
+/// `MV_RESULT_NEAR_SKIP` is set if it does not have all of them exactly.
+pub const MV_RESULT_KNOWN_ROWS: u32 = 1 << 29;
+
+/// The rows of a tile `th` high that did not stay where they were, if the client has them all.
+pub(super) fn known_rows(mv_result: u32, th: u32) -> Option<std::ops::Range<u32>> {
+    if mv_result & MV_RESULT_KNOWN_ROWS == 0 {
+        return None;
+    }
+    let (from, to) = (mv_result & 127, mv_result >> 8 & 127);
+    let moved_above = mv_result & u32::from(MOVED_ABOVE) != 0;
+    Some(if moved_above { 0..to } else { from..th })
+}
 
 /// The part of a `CMD_FLAG_PARTLY_MOVED` tile to send, from its result: x, y, width and height.
 /// `MV_RESULT_NEAR_SKIP` is set if the client does not have the rest exactly.
@@ -120,6 +140,10 @@ pub struct VramPrepParamsUniform {
     pub prev_crop_x: u32,
     pub prev_crop_y: u32,
     pub prev_pixel_flags: u32,
+    pub kept_rows: u32,
+    pub kept_row: u32,
+    pub kept_error: u32,
+    pub kept_error_lossy: u32,
     pub _pad: u32,
 }
 
@@ -329,6 +353,7 @@ impl VramPipelines {
                 bgl_storage(6, false),
                 bgl_storage(7, false),
                 bgl_texture(8),
+                bgl_storage(9, true),
             ],
         });
         let prep_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -949,6 +974,36 @@ impl GpuTextureFrame {
     }
 }
 
+/// The rows that scrolled out of sight, as the client has them.
+struct KeptRows {
+    pixels: wgpu::Buffer,
+    /// The row that belongs to the top of the frame.
+    row: u32,
+    /// The rows of the frame between which its contents move, as far as was seen.
+    region: Option<(u32, u32)>,
+    /// The client does not know of them yet.
+    fresh: bool,
+    used: Instant,
+}
+
+/// Of two edges of what moves, the one further out. But if they are in the same row of tiles, an edge
+/// between tiles, or of the window, only says that the rest of them is blank.
+fn outer_edge(a: u32, b: u32, height: u32, further_out: fn(u32, u32) -> u32) -> u32 {
+    let is_vague = |edge: u32| edge.is_multiple_of(TILE_SIZE) || edge == height;
+    if is_vague(a) != is_vague(b) && a.abs_diff(b) < TILE_SIZE {
+        if is_vague(a) {
+            b
+        } else {
+            a
+        }
+    } else {
+        further_out(a, b)
+    }
+}
+
+/// The client forgets the rows some time after the last scroll, and must never do so first.
+const KEPT_ROWS_TTL: Duration = Duration::from_secs(30);
+
 /// Per-window VRAM-resident state owned by `SmartTileEncoder`.
 pub struct VramWindowState {
     engine: Arc<SmartTileGpuEngine>,
@@ -958,6 +1013,7 @@ pub struct VramWindowState {
     cur_buf: Option<wgpu::Buffer>,
     ref_buf: Option<wgpu::Buffer>,
     prev_ref_buf: Option<wgpu::Buffer>,
+    kept: Option<KeptRows>,
 
     ingest_uniform: wgpu::Buffer,
     /// Bytes last written to `ingest_uniform`/`scroll_uniform`, so unchanged parameters
@@ -1139,6 +1195,7 @@ impl VramWindowState {
             cur_buf: None,
             ref_buf: None,
             prev_ref_buf: None,
+            kept: None,
             tiles_capacity: 0,
             scan_list_buf: None,
             last_scan_list: Vec::new(),
@@ -1204,6 +1261,7 @@ impl VramWindowState {
             self.ingest_bg_cache.clear();
             self.scroll_bg_cache = None;
             self.last_scroll_mv = None;
+            self.kept = None;
         }
 
         let dev = self.engine.device();
@@ -1424,6 +1482,7 @@ impl VramWindowState {
         };
         self.engine.queue().write_buffer(ref_buf, 0, ref_bgra);
         self.last_scroll_mv = None;
+        self.kept = None;
         self.engine.queue().submit(std::iter::empty());
         let _ = self.engine.device().poll(wgpu::PollType::Poll);
         true
@@ -2132,6 +2191,10 @@ impl VramWindowState {
             None => (0, 0, 0),
         };
         let prev_source = self.prev_frame.as_ref().filter(|_| frame_mv.is_some());
+        let kept = self
+            .kept
+            .as_ref()
+            .filter(|_| frame_mv.is_some_and(|(dx, _)| dx == 0));
         let prep_uni = VramPrepParamsUniform {
             fb_w: self.width,
             fb_h: self.height,
@@ -2153,6 +2216,13 @@ impl VramWindowState {
             prev_crop_x: prev_source.map_or(0, |f| f.crop_x),
             prev_crop_y: prev_source.map_or(0, |f| f.crop_y),
             prev_pixel_flags: prev_source.map_or(0, GpuTextureFrame::pixel_flags),
+            kept_rows: kept.map_or(0, |_| history::num_rows(self.width, self.height)),
+            kept_row: kept.map_or(0, |k| k.row),
+            // As far off as a text ramp may be.
+            kept_error: 8,
+            // About as much as the quantiser leaves of a sharp edge, so sending it again would
+            // hardly be better.
+            kept_error_lossy: luma_q[63].clamp(8, 255) as u32,
             _pad: 0,
         };
         queue.write_buffer(&self.prep_uniform, 0, bytemuck::bytes_of(&prep_uni));
@@ -2233,6 +2303,10 @@ impl VramWindowState {
                     resource: wgpu::BindingResource::TextureView(
                         prev_source.map_or(&self.dummy_view, |f| &f.view),
                     ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: kept.map_or(cur_buf, |k| &k.pixels).as_entire_binding(),
                 },
             ],
         });
@@ -2934,7 +3008,108 @@ impl VramWindowState {
         self.rects_buf = None;
         self.scatter_buf = None;
         self.upload_buf = None;
+        self.kept = None;
         self.engine.poll_device();
+    }
+
+    /// The contents moved by `mv`, whether or not the packet will say so.
+    pub(super) fn note_moved(&mut self, (_, dy): (i16, i16)) {
+        let rows = history::num_rows(self.width, self.height);
+        if let Some(kept) = &mut self.kept {
+            kept.row = history::ring_row(kept.row, -i32::from(dy), rows);
+        }
+    }
+
+    /// The window shows something else, which may scroll elsewhere.
+    pub(super) fn forget_scroll_region(&mut self) {
+        if let Some(kept) = &mut self.kept {
+            kept.region = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_kept_rows(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_region(&self) -> Option<(u32, u32)> {
+        self.kept.as_ref()?.region
+    }
+
+    /// Forget the rows kept.
+    pub(super) fn forget_kept_rows(&mut self) {
+        self.kept = None;
+    }
+
+    /// Get ready to keep the rows that leave a frame that moves up or down.
+    pub(super) fn open_kept_rows(&mut self, now: Instant) -> HistoryHeader {
+        self.kept = self
+            .kept
+            .take()
+            .filter(|k| now.saturating_duration_since(k.used) < KEPT_ROWS_TTL);
+        let rows = history::num_rows(self.width, self.height);
+        let kept = self.kept.get_or_insert_with(|| KeptRows {
+            pixels: self.engine.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vram_kept_rows"),
+                size: u64::from(self.width) * u64::from(rows) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            row: 0,
+            region: None,
+            fresh: true,
+            used: now,
+        });
+        kept.used = now;
+        HistoryHeader {
+            fresh: kept.fresh,
+            row: kept.row,
+            top: 0,
+            bottom: 0,
+        }
+    }
+
+    /// Keep the rows that left the frame just encoded, which moved by `dy`. Its contents move at
+    /// least between the rows `seen`. Returns what to tell the client.
+    pub(super) fn keep_rows(
+        &mut self,
+        mut header: HistoryHeader,
+        dy: i16,
+        seen: Option<(u32, u32)>,
+    ) -> Option<HistoryHeader> {
+        let kept = self.kept.as_mut()?;
+        kept.fresh = false;
+        // Rows without anything in them do not count as moved.
+        kept.region = match (kept.region, seen) {
+            (Some(a), Some(b)) => Some((
+                outer_edge(a.0, b.0, self.height, u32::min),
+                outer_edge(a.1, b.1, self.height, u32::max),
+            )),
+            (a, b) => a.or(b),
+        };
+        let (top, bottom) = kept.region.unwrap_or_default();
+        (header.top, header.bottom) = (top as u16, bottom as u16);
+        let prev = self.prev_ref_buf.as_ref()?;
+        let mut enc =
+            self.engine
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("vram_keep_rows_enc"),
+                });
+        let stride = u64::from(self.width) * 4;
+        let rows = history::num_rows(self.width, self.height);
+        for (y, at, len) in history::kept_runs(header.row, header.leaving(dy), dy, rows) {
+            enc.copy_buffer_to_buffer(
+                prev,
+                u64::from(y) * stride,
+                &kept.pixels,
+                u64::from(at) * stride,
+                u64::from(len) * stride,
+            );
+        }
+        self.engine.queue().submit(Some(enc.finish()));
+        Some(header)
     }
 }
 

@@ -77,7 +77,7 @@ impl SmartTileDecoder {
                 mode.video_scale()
             },
             mvs: None,
-            moved: mode.base == MODE_MV_SKIP && !mode.cache_hit,
+            moved: mode.bits == MODE_MV_SKIP,
         };
         let bgra = Arc::make_mut(&mut self.bgra).as_mut_slice();
         let prev = self.old.prev();
@@ -100,7 +100,7 @@ impl SmartTileDecoder {
                 reader.pos = end;
                 return Ok(done);
             }
-            if mode.cache_hit {
+            if mode.cache_hit || mode.is_of_known_rows() {
                 pending.tiles[tidx] = PendingTile::Done;
             } else if mode.base != MODE_MV_SKIP && !mode.masked {
                 pending.finish_tile(bgra, prev, tidx, cols, width as usize * 4);
@@ -132,6 +132,9 @@ impl SmartTileDecoder {
             MODE_DCT_INTER | MODE_DCT_SCC_INTER | MODE_DCT_HALF_INTER | MODE_DCT_QUARTER_INTER => {
                 let sc = scratch.get_or_insert_default();
                 done.mvs = reader.dct_tile(mode, at, prev, bgra, sc)?;
+            }
+            _ if mode.is_of_known_rows() => {
+                reader.known_rows_tile(at, prev, self.kept_rows.as_ref(), bgra)?;
             }
             // The other modes need no other frame.
             _ if mode.moved() && !mode.is_partly_moved() => {

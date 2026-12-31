@@ -24,6 +24,7 @@ use crate::smart_tile::encode::{EncodeFrameStats, SmartTileEncoder, SmartTilePac
 use crate::smart_tile::format::{
     is_cacheable_lossless_mode, FLAG_PREV_REF, MODE_FLAG_CACHE_HIT, MODE_MV_SKIP, TILE_SIZE,
 };
+use crate::smart_tile::history::HistoryHeader;
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 use crate::smart_tile::{use_gpu, vram};
 
@@ -88,6 +89,44 @@ impl Scan {
         let pixels = self.pixels.get(slot * 32768..(slot + 1) * 32768)?;
         Some(pixels.split_at(16384))
     }
+}
+
+/// The rows of a frame from the first to the last that moved with it, by what most tiles of a row
+/// say: some, such as those of a scroll bar, say something else. Rather too few than too many: a
+/// row that moves is still kept once it gets there, but one that stays would replace others.
+fn rows_that_moved(changed: &[ScannedTile], mv_res: &[u32]) -> Option<(u32, u32)> {
+    let mut rows = Vec::new();
+    let mut results = mv_res;
+    for tiles in changed.chunk_by(|a, b| a.ty == b.ty) {
+        let (here, rest) = results.split_at(tiles.len());
+        results = rest;
+        let (y0, th) = (tiles[0].y0, tiles[0].th);
+        let moved = here.iter().filter(|&mv| mv & vram::MV_RESULT_SKIP != 0);
+        let num_moved = moved.count();
+        // Where something stays above or below, only tiles with something in both parts can tell:
+        // others see too many rows as still, or as moved.
+        let (mut starts, mut ends) = (Vec::new(), Vec::new());
+        for rows in here.iter().filter_map(|&mv| vram::known_rows(mv, th)) {
+            if rows.start > 0 && rows.start < th {
+                starts.push(rows.start);
+            } else if rows.end > 0 && rows.end < th {
+                ends.push(rows.end);
+            }
+        }
+        if (num_moved + starts.len().max(ends.len())) * 2 > here.len() {
+            starts.sort_unstable();
+            ends.sort_unstable_by(|a, b| b.cmp(a));
+            let start = starts.get(starts.len() / 4);
+            let end = ends.get(ends.len() / 4);
+            rows.push(if starts.len() > ends.len() {
+                (y0 + start.unwrap_or(&0), y0 + th)
+            } else {
+                (y0, y0 + end.unwrap_or(&th))
+            });
+        }
+    }
+    let (top, bottom) = (rows.first()?.0, rows.last()?.1);
+    (top < bottom).then_some((top, bottom))
 }
 
 /// What became of the changes of a frame that are large enough for an H.264 picture.
@@ -166,6 +205,7 @@ impl SmartTileEncoder {
         let t_scanned = Instant::now();
         let is_fast = self.note_speed(now, start, scan.frame_mv);
         let mut changed = self.find_changed_vram_tiles(now, start, &scan);
+        self.note_position(&scan, changed.len());
         let could_scroll = !start.is_keyframe && changed.len() >= vram::SCROLL_MIN_TILES;
         let frame_mv = scan.frame_mv.filter(|_| could_scroll);
         self.note_scroll(could_scroll, frame_mv.is_some());
@@ -207,21 +247,45 @@ impl SmartTileEncoder {
         if !start.is_keyframe && !has_picture && (kind.quality > 28 || frame.num_changed < 120) {
             self.add_settled_tiles(now, &scan, &mut frame);
         }
+        let history = self.open_history(now, frame.policy.frame_mv);
         self.write_header(&PacketHeader {
             start,
             quality: kind.quality,
             allow_aq: frame.policy.allow_aq,
             allow_chroma_444: false,
             frame_mv,
+            history,
             num_tiles: frame.tiles.len(),
         });
         let packet = if self.can_send_scanned(&scan, &frame) {
             self.encode_scanned_tiles(&scan, &frame)
         } else {
-            self.encode_vram_tiles(&frame, has_picture, t_scanned)?
+            self.encode_vram_tiles(&frame, has_picture, history, t_scanned)?
         };
         self.release_previous_frame();
         Ok(packet.behind(picture))
+    }
+
+    /// Follow the contents of the window, also when they move in an H.264 picture.
+    fn note_position(&mut self, scan: &Scan, num_changed: usize) {
+        let Some(vram_state) = &mut self.vram_state else {
+            return;
+        };
+        if let Some(mv) = scan.frame_mv {
+            vram_state.note_moved(mv);
+        } else if num_changed * 2 >= self.tiles.len() {
+            vram_state.forget_scroll_region();
+        }
+    }
+
+    /// Get ready to keep what scrolls out of sight.
+    fn open_history(
+        &mut self,
+        now: Instant,
+        frame_mv: Option<(i16, i16)>,
+    ) -> Option<HistoryHeader> {
+        frame_mv.filter(|&(dx, _)| dx == 0)?;
+        Some(self.vram_state.as_mut()?.open_kept_rows(now))
     }
 
     /// The app may be waiting for its buffer.
@@ -286,6 +350,7 @@ impl SmartTileEncoder {
         if is_keyframe {
             self.width = width;
             self.height = height;
+            vram_state.forget_kept_rows();
             if start.preserve_overlap {
                 self.tiles = remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
             } else {
@@ -696,6 +761,7 @@ impl SmartTileEncoder {
         &mut self,
         frame: &VramFrame<'_>,
         has_picture: bool,
+        history: Option<HistoryHeader>,
         t_scanned: Instant,
     ) -> Result<SmartTilePacket> {
         let VramFrame { policy, scale, .. } = *frame;
@@ -718,6 +784,8 @@ impl SmartTileEncoder {
         out.tiles.bytes = std::mem::take(&mut self.scratch_packet);
         let mut packed_in_parallel = false;
         let mut chunked = None;
+        let mut moved_rows = None;
+        let mut known_tiles = 0;
         let t_submit = Instant::now();
         let mut t_gpu_done = t_submit;
         let vram_state = self.vram_state.as_mut().context("no VRAM state")?;
@@ -735,6 +803,9 @@ impl SmartTileEncoder {
             policy.quant.1,
             |mv_res, qblocks_flat, extract_bytes| {
                 t_gpu_done = Instant::now();
+                let is_known = |mv: &&u32| **mv & vram::MV_RESULT_KNOWN_ROWS != 0;
+                known_tiles = mv_res[..num_tiles].iter().filter(is_known).count();
+                moved_rows = rows_that_moved(&frame.tiles[..frame.num_changed], mv_res);
                 let input = VramPackInput {
                     dirty_tiles: &frame.tiles,
                     num_changed: frame.num_changed,
@@ -775,6 +846,14 @@ impl SmartTileEncoder {
         self.scratch_packet = std::mem::take(&mut out.tiles.bytes);
         done.context("VRAM SmartTile encode pass failed")?;
         let t_packed = Instant::now();
+        let mut history = history;
+        if let (Some(history), Some((_, dy))) = (&mut history, policy.frame_mv) {
+            *history = vram_state
+                .keep_rows(*history, dy, moved_rows)
+                .context("no rows kept")?;
+            // Behind the start of the header and the motion vector.
+            self.scratch_packet[8..8 + HistoryHeader::LEN].copy_from_slice(&history.to_bytes());
+        }
         self.packed_in_parallel = packed_in_parallel;
         if !out.scatter_rects.is_empty() {
             vram_state.scatter_recon_tiles(&out.scatter_rects, &out.scatter_pixels);
@@ -787,6 +866,7 @@ impl SmartTileEncoder {
             extract_tiles: plan.num_read_back,
             partial_border_tiles: plan.num_partial_border,
             settled_tiles: num_tiles - frame.num_changed,
+            known_tiles,
         };
         let used_lossy = out.tiles.used_lossy;
         let payload =
@@ -795,9 +875,11 @@ impl SmartTileEncoder {
         tracing::debug!(
             tiles = num_tiles,
             extracted = plan.num_read_back,
+            known_tiles,
             raw_bytes = self.scratch_packet.len(),
             packed_in_parallel,
             frame_mv = ?policy.frame_mv,
+            scrolls_between = ?history.map(|h| (h.top, h.bottom)),
             scan_us = self.pictures.scan_took.as_micros() as u64,
             plan_us = us(t_scanned, t_submit),
             gpu_us = us(t_submit, t_gpu_done),
@@ -917,6 +999,9 @@ impl SmartTileEncoder {
         if wants_lossy && !policy.is_keyframe && !scrolls {
             let (dx, dy) = self.expected_motion(tile);
             flags |= u32::from(dx as u8) << 16 | u32::from(dy as u8) << 24;
+        }
+        if i < num_changed && policy.frame_mv.is_some_and(|(dx, _)| dx == 0) {
+            flags |= vram::CMD_FLAG_KNOWN_ROWS;
         }
         if i >= num_changed {
             flags |= vram::CMD_FLAG_NO_MV_SKIP;

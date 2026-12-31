@@ -19,9 +19,10 @@ use crate::smart_tile::decode::packet::{
 use crate::smart_tile::decode::spectral::DecoderSpectralTile;
 use crate::smart_tile::decode::tile::{PacketTiles, TileDone};
 use crate::smart_tile::format::{
-    validate_frame_dims, FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_KEYFRAME, FLAG_RESIZE_OVERLAP,
-    FLAG_TILE_AQ, H264_MAGIC, MAX_DECODED_FRAME_BYTES, TILE_SIZE,
+    validate_frame_dims, FLAG_CHROMA_444, FLAG_FRAME_MV, FLAG_HISTORY, FLAG_KEYFRAME,
+    FLAG_RESIZE_OVERLAP, FLAG_TILE_AQ, H264_MAGIC, MAX_DECODED_FRAME_BYTES, TILE_SIZE,
 };
+use crate::smart_tile::history::{HistoryHeader, KeptRows};
 use crate::smart_tile::pixels::{apply_copy_rect, resize_bgra_preserve_overlap, CopyRectOp};
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 
@@ -97,6 +98,10 @@ pub struct SmartTileDecoder {
     pub(super) spectral_cache: HashMap<usize, DecoderSpectralTile>,
     /// Deterministic 512-slot Persistent Tile Cache kept in lockstep with `SmartTileEncoder`.
     pub(super) tile_cache: Box<TileRingCache>,
+    /// The rows that scrolled out of sight, kept in lockstep with `SmartTileEncoder`.
+    kept_rows: Option<KeptRows>,
+    /// See [`Self::scrolled`].
+    scrolled: bool,
     h264: Option<h264::Decoder>,
     /// The decoder of the pictures of half the size.
     h264_half: Option<h264::Decoder>,
@@ -113,10 +118,22 @@ impl SmartTileDecoder {
         Ok((*self.bgra).clone())
     }
 
-    /// Give back the framebuffers that only motion needs, after the last one is over.
+    /// Give back the framebuffers that only motion needs, and the rows that scrolled out of sight,
+    /// after the last one is over. The encoder stops using those rows after half a minute.
     pub fn release_spare_frames(&mut self) {
         self.old = OldFrames::default();
+        self.kept_rows = None;
         self.display_bgra_ring = Default::default();
+    }
+
+    /// Whether the last picture returned moved up or down, and what left it is kept.
+    pub fn scrolled(&self) -> bool {
+        self.scrolled
+    }
+
+    #[cfg(all(test, feature = "gpu-encoder"))]
+    pub(super) fn holds_kept_rows(&self) -> bool {
+        self.kept_rows.is_some()
     }
 
     /// What only moved between the last two pictures returned. A display can move it by itself.
@@ -134,6 +151,7 @@ impl SmartTileDecoder {
         payload: &[u8],
     ) -> Result<(Arc<Vec<u8>>, Vec<Rect>)> {
         self.moved = None;
+        self.scrolled = false;
         let decoded = self.decode_packet(width, height, payload);
         if decoded.is_err() {
             // Some tiles may have been written already.
@@ -187,6 +205,7 @@ impl SmartTileDecoder {
         } else {
             None
         };
+        let history = self.read_history(header, &contents.raw, &mut pos, frame_mv)?;
         self.old.changed(cols, &changes.damage);
         // More than one area is rare, and may have moved in steps.
         if header.num_copy_rects == 0 && !changes.whole_frame() {
@@ -226,6 +245,7 @@ impl SmartTileDecoder {
             chroma_444: header.has(FLAG_CHROMA_444),
             has_prev: header.has_prev(),
             frame_mv,
+            kept_row: history.map(|h| h.row),
         };
         if contents.chunks.is_empty() {
             self.decode_tiles(packet, pos, num_tiles, &mut pending, &mut changes)?;
@@ -256,6 +276,10 @@ impl SmartTileDecoder {
             .map(|d| d.as_mut_slice());
         let bgra = Arc::make_mut(&mut self.bgra);
         pending.finish(bgra, self.old.prev(), packet, shown)?;
+        if let (Some(rows), Some(history), Some((_, dy))) = (&mut self.kept_rows, history, frame_mv)
+        {
+            rows.keep(history, dy, self.old.prev())?;
+        }
         self.old.changed(cols, &changes.damage);
         self.show_with(filters.any().then_some(filters), &mut changes.damage);
         tracing::debug!(
@@ -294,10 +318,11 @@ impl SmartTileDecoder {
         {
             return PendingTiles::default();
         }
-        let (Ok((dx, dy)), Ok(tiles)) = (
-            read_frame_mv(raw, &mut pos),
-            read_tile_count(raw, &mut pos, max_tiles),
-        ) else {
+        let mv = read_frame_mv(raw, &mut pos);
+        if header.has(FLAG_HISTORY) {
+            pos += HistoryHeader::LEN;
+        }
+        let (Ok((dx, dy)), Ok(tiles)) = (mv, read_tile_count(raw, &mut pos, max_tiles)) else {
             return PendingTiles::default();
         };
         if tiles * 2 < max_tiles {
@@ -309,6 +334,32 @@ impl SmartTileDecoder {
             mv: (dx.into(), dy.into()),
             later: Vec::new(),
         }
+    }
+
+    /// Read which rows to keep, and make room for them.
+    fn read_history(
+        &mut self,
+        header: Header,
+        raw: &[u8],
+        pos: &mut usize,
+        frame_mv: Option<(i16, i16)>,
+    ) -> Result<Option<HistoryHeader>> {
+        if !header.has(FLAG_HISTORY) {
+            return Ok(None);
+        }
+        let size = (self.width, self.height);
+        let history = HistoryHeader::read(raw, pos, size)?;
+        if frame_mv.is_none_or(|(dx, _)| dx != 0) {
+            bail!("SmartTile rows kept of a frame that did not just move up or down");
+        }
+        if history.fresh {
+            self.kept_rows = None;
+            self.kept_rows = Some(KeptRows::new(size.0, size.1)?);
+        } else if self.kept_rows.is_none() {
+            bail!("SmartTile packet builds on rows that were not kept");
+        }
+        self.scrolled = true;
+        Ok(Some(history))
     }
 
     /// Give the frame its size, and forget what a keyframe replaces.
@@ -357,6 +408,7 @@ impl SmartTileDecoder {
             self.tile_cache.clear();
         }
         self.spectral_cache.clear();
+        self.kept_rows = None;
         self.width = width;
         self.height = height;
         Changes {
