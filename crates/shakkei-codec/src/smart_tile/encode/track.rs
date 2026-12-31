@@ -99,6 +99,19 @@ impl TileTrack {
         )
     }
 
+    /// It keeps changing.
+    #[inline]
+    pub(super) const fn is_streaming(&self) -> bool {
+        self.motion_streak >= MOTION_STREAK_THRESHOLD
+    }
+
+    /// It has kept changing for longer, and is lossy for that. A line of text that someone types in
+    /// changes as often, but stays exact.
+    #[inline]
+    pub(super) const fn is_blurred_video(&self) -> bool {
+        self.motion_streak >= 4 && self.is_dct()
+    }
+
     /// The tile changed. `strong` is false if hardly anyone would see it, as with the glow next to
     /// a video: that does not make a still tile a moving one. It does keep a moving one moving, so
     /// that a dark scene does not turn a video into large exact tiles.

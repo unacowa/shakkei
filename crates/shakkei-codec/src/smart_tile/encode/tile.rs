@@ -384,7 +384,7 @@ impl TileCoder<'_> {
         let is_scc = (scan & CPU_SCAN_SCC) != 0
             && (p.frame_mv.is_some()
                 || p.num_changed <= TilePolicy::FEW_TILES
-                || !self.is_inside_video(at, 4));
+                || !self.is_among(at, TileTrack::is_blurred_video));
         if !self.wants_lossy(at, is_scc) {
             self.lossless_tile(at, is_scc, is_opaque);
             return;
@@ -403,7 +403,7 @@ impl TileCoder<'_> {
         let scaled_ok = p.lossy_keyframe
             || p.resizing
             || p.allow_single_frame_scaled
-            || self.is_inside_video(at, MOTION_STREAK_THRESHOLD);
+            || self.is_among(at, TileTrack::is_streaming);
         let fidelity = if p.prefer_quarter_res && scaled_ok {
             self.quarter_tile(at, pred, has_alpha);
             TileFidelity::QuarterDct { scc: is_scc }
@@ -457,16 +457,16 @@ impl TileCoder<'_> {
         true
     }
 
-    /// Whether the tile and at least two next to it changed in each of the last `streak` frames.
-    fn is_inside_video(&self, at: TileAt, streak: u8) -> bool {
+    /// Whether the tile keeps changing and at least two next to it are `video`.
+    fn is_among(&self, at: TileAt, video: impl Fn(&TileTrack) -> bool) -> bool {
         let cols = self.band.size.0.div_ceil(TILE_SIZE) as usize;
         let tiles = &*self.band.tiles;
-        let (i, moving) = (at.local, |i: usize| tiles[i].motion_streak >= streak);
+        let (i, moving) = (at.local, |i: usize| video(&tiles[i]));
         let left = at.tx > 0 && i > 0 && moving(i - 1);
         let right = at.tx + 1 < cols && i + 1 < tiles.len() && moving(i + 1);
         let above = i >= cols && moving(i - cols);
         let below = i + cols < tiles.len() && moving(i + cols);
-        moving(i)
+        tiles[i].is_streaming()
             && [left, right, above, below]
                 .into_iter()
                 .filter(|&n| n)

@@ -948,7 +948,9 @@ impl SmartTileEncoder {
         let is_solid = tile.is(vram::SCAN_FLAG_SOLID);
         // Text inside a video at less than full resolution would stand out as sharp squares.
         let is_scc = tile.is(vram::SCAN_FLAG_SCC)
-            && (scrolls || num_changed <= TilePolicy::FEW_TILES || !self.is_inside_video(tile, 4));
+            && (scrolls
+                || num_changed <= TilePolicy::FEW_TILES
+                || !self.is_among(tile, TileTrack::is_blurred_video));
         // Small changes of flat content stay exact. Many tiles read back for the CPU would take too
         // long, and give megabytes.
         let may_be_exact = !policy.lossy_keyframe && !self.resizing;
@@ -981,7 +983,7 @@ impl SmartTileEncoder {
                 i < num_changed
                     && (streaming || (policy.allow_single_frame_lossy && is_strong) || is_burst)
             };
-        let in_video = self.is_inside_video(tile, MOTION_STREAK_THRESHOLD);
+        let in_video = self.is_among(tile, TileTrack::is_streaming);
         let may_scale = policy.lossy_keyframe
             || self.resizing
             || policy.allow_single_frame_scaled
@@ -1088,11 +1090,10 @@ impl SmartTileEncoder {
             || (!self.tiles[tile.tidx].just_moved && self.tiles_next_to(tile).any(|t| t.just_moved))
     }
 
-    /// Whether the tile and at least two next to it changed in each of the last `streak` frames.
-    fn is_inside_video(&self, tile: &ScannedTile, streak: u8) -> bool {
-        let moving = |t: &TileTrack| t.motion_streak >= streak;
-        moving(&self.tiles[tile.tidx])
-            && self.tiles_next_to(tile).filter(|t| moving(t)).count() >= 2
+    /// Whether the tile keeps changing and at least two next to it are `video`.
+    fn is_among(&self, tile: &ScannedTile, video: impl Fn(&TileTrack) -> bool) -> bool {
+        self.tiles[tile.tidx].is_streaming()
+            && self.tiles_next_to(tile).filter(|t| video(t)).count() >= 2
     }
 
     /// Whether the tile and all next to it are a video.

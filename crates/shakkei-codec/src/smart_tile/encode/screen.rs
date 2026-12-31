@@ -327,6 +327,8 @@ pub(super) fn try_write_palette_tile(
 
 /// Attempt 2-endpoint 4-bit linear blend ramp (`MODE_TEXT_RAMP`) for opaque antialiased text tiles
 /// whose intermediate FreeType/GTK shades overflow a 16-color exact palette (`max_ch_err <= 8`).
+/// Not for a tile with an area of another colour that the ramp lacks, such as the highlighted line of
+/// an editor: a slightly wrong shade is invisible at the edge of a letter, but not there.
 /// Returns `Some((has_residual_err, lut, indices_64x64))` when emitted.
 pub(super) fn try_write_text_ramp_core(
     cur_bgra: &[u8],
@@ -338,6 +340,8 @@ pub(super) fn try_write_text_ramp_core(
     row_cache: &mut RowColorCache,
     out: &mut Vec<u8>,
 ) -> Option<(bool, [u32; 16], [u8; 4096])> {
+    /// Letters have a few such pixels too.
+    const MAX_FLAT_ERRORS: u32 = 16;
     let total_px = (tw as usize) * (th as usize);
     if total_px < 4 {
         return None;
@@ -432,6 +436,7 @@ pub(super) fn try_write_text_ramp_core(
     let mut cur_packed = [0u8; 32];
     let mut indices = [0u8; 4096];
     let mut tile_max_err = 0u8;
+    let mut flat_errors = 0;
 
     for py in 0..(th as usize) {
         cur_packed[..row_packed_bytes].fill(0);
@@ -470,6 +475,13 @@ pub(super) fn try_write_text_ramp_core(
                     return None;
                 }
                 tile_max_err = tile_max_err.max(best_merr);
+                let same_as = |q: usize| cur_bgra[q..q + 3] == cur_bgra[p..p + 3];
+                if best_merr > 0 && px > 0 && py > 0 && same_as(p - 4) && same_as(p - stride) {
+                    flat_errors += 1;
+                    if flat_errors > MAX_FLAT_ERRORS {
+                        return None;
+                    }
+                }
                 best_t
             };
             indices[py * 64 + px] = t;
