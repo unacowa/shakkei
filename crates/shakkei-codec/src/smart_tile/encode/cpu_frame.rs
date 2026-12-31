@@ -67,6 +67,7 @@ impl SmartTileEncoder {
         let large = changed.len() >= SPECTRAL_BURST_MIN_TILES;
         let allow_chroma_444 = quality >= 85 && !start.is_keyframe && full_res;
         let allow_var_tx = full_res && !allow_chroma_444;
+        let num_changed = changed.len();
         let mut policy = TilePolicy {
             is_keyframe: start.is_keyframe,
             lossy_keyframe: start.lossy_keyframe,
@@ -84,8 +85,8 @@ impl SmartTileEncoder {
             allow_inter_var_tx: allow_var_tx,
             allow_chroma_444,
             frame_mv,
+            num_changed,
         };
-        let num_changed = changed.len();
         self.write_header(&PacketHeader {
             start,
             quality,

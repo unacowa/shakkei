@@ -336,7 +336,7 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
 
     let f0 = make_colored_code_motion(0);
     let f1 = make_colored_code_motion(1);
-    let f2 = make_colored_code_motion(2); // motion_streak == 2 -> triggers MODE_DCT_SCC_*!
+    let f2 = make_colored_code_motion(2); // motion_streak == 2 and a low quality -> triggers MODE_DCT_SCC_*!
     let f3 = make_colored_code_motion(3); // consecutive MODE_DCT_SCC_INTER!
 
     // 1. CPU SIMD vs CPU Scalar bit-exact encoder & decoder parity!
@@ -360,15 +360,15 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             .decode(w, h, &enc.encode(w, h, &f1, 68).payload)
             .unwrap();
         enc.advance_test_clock(Duration::from_millis(16));
-        let p2 = enc.encode(w, h, &f2, 68);
+        let p2 = enc.encode(w, h, &f2, 28);
         assert!(
             p2.used_lossy,
-            "motion_streak>=2 SCC should use MODE_DCT_SCC"
+            "motion_streak>=2 SCC at a low quality should use MODE_DCT_SCC"
         );
         let d2 = dec.decode(w, h, &p2.payload).unwrap();
         assert_eq!(d2, enc.ref_bgra);
         enc.advance_test_clock(Duration::from_millis(16));
-        let p3 = enc.encode(w, h, &f3, 52); // Q=52 tests SCC staying Full-Res while the frame is half-res!
+        let p3 = enc.encode(w, h, &f3, 24); // Q=24 tests SCC staying Full-Res while the frame is half-res!
         let d3 = dec.decode(w, h, &p3.payload).unwrap();
         assert_eq!(d3, enc.ref_bgra);
         (p2, p3, enc.ref_bgra)
@@ -394,9 +394,9 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             .decode(w, h, &enc_sc.encode(w, h, &f1, 68).payload)
             .unwrap();
         enc_sc.advance_test_clock(Duration::from_millis(16));
-        let p2_sc = enc_sc.encode(w, h, &f2, 68);
+        let p2_sc = enc_sc.encode(w, h, &f2, 28);
         enc_sc.advance_test_clock(Duration::from_millis(16));
-        let p3_sc = enc_sc.encode(w, h, &f3, 52);
+        let p3_sc = enc_sc.encode(w, h, &f3, 24);
         assert_eq!(
             p2_sc.payload, p2_simd.payload,
             "Scalar vs SIMD MODE_DCT_SCC packet mismatch"
@@ -522,14 +522,14 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             }
             enc_g.prev_ref_bgra.resize(f2.len(), 0);
             enc_g.prev_ref_bgra.copy_from_slice(&enc_g.ref_bgra);
-            let lq = build_quant_table(&BASE_LUMA_QUANT, 68);
-            let cq = build_quant_table(&BASE_CHROMA_QUANT, 68);
-            let mut raw_pkt = vec![PACKET_VERSION, 0, 68, 0];
+            let lq = build_quant_table(&BASE_LUMA_QUANT, 28);
+            let cq = build_quant_table(&BASE_CHROMA_QUANT, 28);
+            let mut raw_pkt = vec![PACKET_VERSION, 0, 28, 0];
             raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
             let policy = TilePolicy {
                 allow_single_frame_lossy: true,
                 frame_mv: None,
-                ..TilePolicy::new(68, (&lq, &cq))
+                ..TilePolicy::new(28, (&lq, &cq))
             };
             let frame_band = TileBand {
                 reference: &mut enc_g.ref_bgra,
@@ -561,7 +561,7 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             );
         }
 
-        // 3b. `encode_gpu_texture` (VRAM) zero-drift across Q=68 (scale=1) & Q=52 (scale=2 override -> scale=1 SCC) + lossless idle convergence!
+        // 3b. `encode_gpu_texture` (VRAM) zero-drift across Q=68 (scale=1) & Q=28, 24 (scaled down, override -> scale=1 SCC) + lossless idle convergence!
         {
             let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
                 label: Some("test_scc_vram_cfl"),
@@ -593,7 +593,7 @@ fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
             let mut venc = SmartTileEncoder::new();
             venc.enable_test_clock();
             let mut vdec = SmartTileDecoder::new();
-            for (frame, q) in [(&f0, 68u8), (&f1, 68), (&f2, 68), (&f3, 52)] {
+            for (frame, q) in [(&f0, 68u8), (&f1, 68), (&f2, 28), (&f3, 24)] {
                 venc.advance_test_clock(Duration::from_millis(16));
                 engine.queue().write_texture(
                     wgpu::TexelCopyTextureInfo {

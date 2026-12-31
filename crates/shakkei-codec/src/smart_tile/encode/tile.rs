@@ -45,9 +45,27 @@ pub(in crate::smart_tile) struct TilePolicy<'a> {
     pub(in crate::smart_tile) allow_chroma_444: bool,
     /// How far the whole frame moved.
     pub(in crate::smart_tile) frame_mv: Option<(i16, i16)>,
+    /// How many tiles changed in the whole frame.
+    pub(in crate::smart_tile) num_changed: usize,
 }
 
 impl<'a> TilePolicy<'a> {
+    /// So few tiles are hardly a video, and even the lowest quality would save nothing.
+    pub(super) const FEW_TILES: usize = 8;
+
+    /// Whether text that does not scroll stays exact however often it changes, as when someone
+    /// types. A lossy tile shifts the colours around what changed, and is often larger: flat
+    /// content with sharp edges is what exact tiles are good at, and a DCT is not.
+    pub(super) fn keeps_text_exact(&self) -> bool {
+        /// More would fill a slow link, which only the quality of lossy tiles adapts to.
+        const MAX_TILES: usize = 64;
+        self.frame_mv.is_none()
+            && !self.lossy_keyframe
+            && !self.resizing
+            && (self.num_changed <= Self::FEW_TILES
+                || (self.num_changed <= MAX_TILES && self.quality > 28))
+    }
+
     /// With nothing special allowed.
     #[cfg(all(test, feature = "gpu-encoder"))]
     pub(in crate::smart_tile) fn new(quality: u8, quant: (&'a [i32; 64], &'a [i32; 64])) -> Self {
@@ -67,6 +85,7 @@ impl<'a> TilePolicy<'a> {
             allow_inter_var_tx: false,
             allow_chroma_444: false,
             frame_mv: None,
+            num_changed: usize::MAX,
         }
     }
 }
@@ -362,8 +381,10 @@ impl TileCoder<'_> {
             self.track(at).fidelity = TileFidelity::Lossless;
             return;
         }
-        let is_scc =
-            (scan & CPU_SCAN_SCC) != 0 && !(p.frame_mv.is_none() && self.is_inside_video(at, 4));
+        let is_scc = (scan & CPU_SCAN_SCC) != 0
+            && (p.frame_mv.is_some()
+                || p.num_changed <= TilePolicy::FEW_TILES
+                || !self.is_inside_video(at, 4));
         if !self.wants_lossy(at, is_scc) {
             self.lossless_tile(at, is_scc, is_opaque);
             return;
@@ -459,11 +480,12 @@ impl TileCoder<'_> {
         let scrolling = p.frame_mv.is_some();
         let streaming = track.motion_streak >= MOTION_STREAK_THRESHOLD;
         let sharp = is_scc
-            && !p.lossy_keyframe
-            && !p.resizing
-            && p.quality > 28
-            && (self.batch_len <= 64 || scrolling)
-            && (!streaming || scrolling);
+            && (p.keeps_text_exact()
+                || (!p.lossy_keyframe
+                    && !p.resizing
+                    && p.quality > 28
+                    && (self.batch_len <= 64 || scrolling)
+                    && (!streaming || scrolling)));
         if sharp {
             return false;
         }

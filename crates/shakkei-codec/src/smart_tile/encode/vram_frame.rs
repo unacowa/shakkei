@@ -640,6 +640,7 @@ impl SmartTileEncoder {
                 allow_inter_var_tx: false,
                 allow_chroma_444: false,
                 frame_mv,
+                num_changed,
             },
             tiles,
             num_changed,
@@ -673,8 +674,11 @@ impl SmartTileEncoder {
             && frame.policy.frame_mv.is_none()
             && !frame.kind.massive_motion
             && frame.tiles.iter().all(|t| {
-                self.tiles[t.tidx].motion_streak < MOTION_STREAK_THRESHOLD
-                    && (t.is(vram::SCAN_FLAG_SOLID) || scan.read_back(t).is_some())
+                let is_solid = t.is(vram::SCAN_FLAG_SOLID);
+                (is_solid || scan.read_back(t).is_some())
+                    && (is_solid
+                        || t.is(vram::SCAN_FLAG_SCC)
+                        || self.tiles[t.tidx].motion_streak < MOTION_STREAK_THRESHOLD)
             })
     }
 
@@ -686,7 +690,7 @@ impl SmartTileEncoder {
         let mut row_cache = RowColorCache::new();
         let mut used_lossy = false;
         let packet = &mut self.scratch_packet;
-        for tile in &frame.tiles {
+        for (i, tile) in frame.tiles.iter().enumerate() {
             self.spectral_pending.remove(&tile.tidx);
             row_cache.advance_tile(tile.tx as u32, tile.ty as u32);
             packet.extend_from_slice(&(tile.tx as u16).to_le_bytes());
@@ -712,7 +716,9 @@ impl SmartTileEncoder {
             let mode_pos = packet.len();
             let (tw, th) = (tile.tw, tile.th);
             let (flags, _) = classify_cpu_tile(cur, 64, 0, 0, tw, th);
-            let allow_ramp = (flags & CPU_SCAN_SCC) != 0 && frame.kind.quality > 28;
+            // A settled tile is here to become exact, which a ramp may not be.
+            let allow_ramp =
+                (flags & CPU_SCAN_SCC) != 0 && frame.kind.quality > 28 && i < frame.num_changed;
             let shown = write_lossless_tile_extracted(
                 cur,
                 reference,
@@ -824,6 +830,8 @@ impl SmartTileEncoder {
                     cpu: TilePolicy {
                         allow_spectral: false,
                         frame_mv: None,
+                        // Which tiles stay exact is planned already.
+                        num_changed: usize::MAX,
                         ..policy
                     },
                 };
@@ -939,7 +947,8 @@ impl SmartTileEncoder {
         let is_opaque = tile.is(vram::SCAN_FLAG_OPAQUE);
         let is_solid = tile.is(vram::SCAN_FLAG_SOLID);
         // Text inside a video at less than full resolution would stand out as sharp squares.
-        let is_scc = tile.is(vram::SCAN_FLAG_SCC) && (scrolls || !self.is_inside_video(tile, 4));
+        let is_scc = tile.is(vram::SCAN_FLAG_SCC)
+            && (scrolls || num_changed <= TilePolicy::FEW_TILES || !self.is_inside_video(tile, 4));
         // Small changes of flat content stay exact. Many tiles read back for the CPU would take too
         // long, and give megabytes.
         let may_be_exact = !policy.lossy_keyframe && !self.resizing;
@@ -952,11 +961,11 @@ impl SmartTileEncoder {
                 .frame_mv
                 .is_some_and(|mv| self.is_at_scroll_edge(tile, mv));
         let is_small_change = if scrolls {
-            num_changed <= 24
+            num_changed <= 24 && policy.quality > 28
         } else {
-            num_changed <= 64 && !streaming
+            policy.keeps_text_exact()
         };
-        let sharp = at_edge || (may_be_exact && is_scc && is_small_change && policy.quality > 28);
+        let sharp = at_edge || (may_be_exact && is_scc && is_small_change);
         let is_strong =
             policy.is_keyframe || !frame.has_source || tile.is(vram::SCAN_FLAG_STRONG_MOTION);
         // Then even tiles that hardly changed are lossy.

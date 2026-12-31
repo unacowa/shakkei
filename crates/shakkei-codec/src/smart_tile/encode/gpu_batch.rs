@@ -197,10 +197,11 @@ fn plan_for_gpu(
     let scrolling = policy.frame_mv.is_some();
     let streaming = track.motion_streak >= MOTION_STREAK_THRESHOLD;
     let sharp = is_scc
-        && !policy.resizing
-        && policy.quality > 28
-        && (num_items <= 64 || scrolling)
-        && (!streaming || scrolling);
+        && (policy.keeps_text_exact()
+            || (!policy.resizing
+                && policy.quality > 28
+                && (num_items <= 64 || scrolling)
+                && (!streaming || scrolling)));
     if sharp || (scan & CPU_SCAN_SOLID) != 0 || (scan & CPU_SCAN_OPAQUE) == 0 {
         return None;
     }

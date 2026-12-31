@@ -11,6 +11,7 @@ mod resize;
 mod screen_content;
 mod scroll;
 mod transforms;
+mod typing;
 mod video_beside_ui;
 #[cfg(feature = "gpu-encoder")]
 mod vram;
