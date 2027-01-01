@@ -238,9 +238,18 @@ fn an_app_gets_the_edits_for_the_field_it_is_in() {
             preedit: Some(preedit),
             commit: Some("語".into()),
             delete: (3, 0),
+            serial: 1,
+            begun: 1,
         },
     );
-    s.edit(moved.id, TextInputEdit::default());
+    s.edit(
+        moved.id,
+        TextInputEdit {
+            serial: 2,
+            begun: 1,
+            ..TextInputEdit::default()
+        },
+    );
     s.key(1, 48);
     assert_eq!(
         s.seen(Seen::Key(48)),
@@ -255,42 +264,71 @@ fn an_app_gets_the_edits_for_the_field_it_is_in() {
         ]
     );
 
-    // Starting over makes it another field; what was meant for the old one is dropped.
+    // Starting over, here by leaving it first, makes it another field. What was begun for the old one is dropped.
+    input.disable();
+    input.commit();
     input.enable();
     input.commit();
     let next = s.field().unwrap();
     assert_ne!(next.id, field.id);
     assert_eq!(next.surrounding, None);
-    let commit = |text: &str| TextInputEdit {
+    assert_eq!(next.after_edit, 2);
+    let commit = |text: &str, serial, begun| TextInputEdit {
         commit: Some(text.into()),
+        serial,
+        begun,
         ..TextInputEdit::default()
     };
-    s.edit(field.id, commit("late"));
-    s.edit(next.id, commit("new"));
+    s.edit(field.id, commit("late", 3, 2));
+    // The user went on typing before the client knew of the field. None of it is for the text in
+    // the old one.
+    s.edit(
+        field.id,
+        TextInputEdit {
+            delete: (3, 0),
+            ..commit("first", 4, 4)
+        },
+    );
+    s.edit(next.id, commit("new", 5, 5));
+    s.key(1, 31);
     assert_eq!(
-        s.seen(Seen::Done(3)),
-        [Seen::Commit(Some("new".into())), Seen::Done(3)]
+        s.seen(Seen::Key(31)),
+        [
+            Seen::Commit(Some("first".into())),
+            Seen::Done(4),
+            Seen::Commit(Some("new".into())),
+            Seen::Done(4),
+            Seen::Key(31),
+        ]
     );
 
     // A client that comes back to the window is told again.
     s.command(CompositorCommand::KeyboardEnter {
         window_id: 1,
-        pressed_keys: vec![30, 48],
+        pressed_keys: vec![30, 48, 31],
     });
     assert_eq!(s.field().unwrap(), next);
 
     // Without the keyboard there is no field, until the app enables one again.
     s.command(CompositorCommand::KeyboardLeave { window_id: 1 });
     assert_eq!(s.field(), None);
-    s.edit(next.id, commit("late"));
+    s.edit(next.id, commit("late", 6, 6));
     s.command(CompositorCommand::KeyboardEnter {
         window_id: 1,
         pressed_keys: Vec::new(),
     });
     assert_eq!(s.seen(Seen::Enter), [Seen::Leave, Seen::Enter]);
     input.enable();
+    input.set_content_type(
+        zwp_text_input_v3::ContentHint::None,
+        zwp_text_input_v3::ContentPurpose::Password,
+    );
     input.commit();
     assert!(s.field().is_some());
+    // The input method is not for passwords.
+    s.edit(next.id, commit("kana", 7, 7));
+    s.key(1, 32);
+    assert_eq!(s.seen(Seen::Key(32)), [Seen::Key(32)]);
     input.disable();
     input.commit();
     assert_eq!(s.field(), None);

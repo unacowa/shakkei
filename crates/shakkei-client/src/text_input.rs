@@ -136,8 +136,10 @@ struct Relay {
     enabled: Option<TextField>,
     /// What the input method did since its last `done`.
     edit: TextInputEdit,
-    /// The app shows a preedit, which an edit without one removes.
-    composing: bool,
+    last_serial: u32,
+    /// The serial of the edit that began the preedit the app shows, which an edit without one
+    /// removes.
+    composing: Option<u32>,
 }
 
 impl Relay {
@@ -165,9 +167,13 @@ impl Relay {
         }
         let same_field = wanted.map(|f| f.id) == self.enabled.as_ref().map(|f| f.id);
         let mut steps = Vec::new();
+        let same_field = same_field
+            // The input method is already composing for it, and would stop if it started over.
+            || self.enabled.is_some()
+                && wanted.zip(self.composing).is_some_and(|(f, begun)| f.takes_over(begun));
         if !same_field {
             self.edit = TextInputEdit::default();
-            self.composing = false;
+            self.composing = None;
             if self.enabled.is_some() {
                 steps.push(Step::Disable);
             }
@@ -183,10 +189,16 @@ impl Relay {
 
     /// The input method is done with an edit: what of it to send, for which field.
     fn done(&mut self) -> Option<(u32, TextInputEdit)> {
-        let edit = std::mem::take(&mut self.edit);
+        let mut edit = std::mem::take(&mut self.edit);
         let id = self.enabled.as_ref()?.id;
-        let was_composing = std::mem::replace(&mut self.composing, edit.preedit.is_some());
-        (edit != TextInputEdit::default() || was_composing).then_some((id, edit))
+        if edit == TextInputEdit::default() && self.composing.is_none() {
+            return None;
+        }
+        self.last_serial = self.last_serial.wrapping_add(1);
+        edit.serial = self.last_serial;
+        edit.begun = self.composing.unwrap_or(edit.serial);
+        self.composing = edit.preedit.is_some().then_some(edit.begun);
+        Some((id, edit))
     }
 }
 
@@ -277,6 +289,14 @@ mod tests {
         }
     }
 
+    fn sent(edit: TextInputEdit, serial: u32, begun: u32) -> TextInputEdit {
+        TextInputEdit {
+            serial,
+            begun,
+            ..edit
+        }
+    }
+
     #[test]
     fn a_field_is_enabled_only_while_its_window_has_the_focus() {
         let mut relay = Relay {
@@ -306,7 +326,7 @@ mod tests {
         relay.field = Some((1, field(7)));
         relay.steps();
         relay.edit = preedit("に");
-        assert_eq!(relay.done(), Some((7, preedit("に"))));
+        assert_eq!(relay.done(), Some((7, sent(preedit("に"), 1, 1))));
 
         let moved = TextField {
             cursor: Some([1, 2, 0, 9]),
@@ -315,15 +335,57 @@ mod tests {
         relay.field = Some((1, moved.clone()));
         assert_eq!(relay.steps(), [Step::Update(moved)]);
 
+        // Composing began before the app was in the other field.
         relay.edit = preedit("half an edit");
-        relay.field = Some((1, field(8)));
-        assert_eq!(relay.steps(), [Step::Disable, Step::Enable(field(8))]);
+        relay.field = Some((
+            1,
+            TextField {
+                after_edit: 1,
+                ..field(8)
+            },
+        ));
+        let next = relay.field.clone().unwrap().1;
+        assert_eq!(relay.steps(), [Step::Disable, Step::Enable(next)]);
         assert_eq!(relay.done(), None);
 
         relay.field = None;
         assert_eq!(relay.steps(), [Step::Disable]);
         relay.edit = preedit("too late");
         assert_eq!(relay.done(), None);
+    }
+
+    #[test]
+    fn composing_goes_on_in_a_field_the_app_was_in_before_it_began() {
+        let passwords = [(0x80, 0), (0x40, 0), (0, 8), (0, 9)];
+        for (content_hint, content_purpose) in [(0, 0)].into_iter().chain(passwords) {
+            let mut relay = Relay::default();
+            relay.enter(Some(1));
+            relay.field = Some((1, field(7)));
+            relay.steps();
+            relay.edit = TextInputEdit {
+                commit: Some("前".into()),
+                ..TextInputEdit::default()
+            };
+            assert_eq!(relay.done().unwrap().1.serial, 1);
+
+            // The server tells of the field the user went to only after the next key.
+            relay.edit = preedit("k");
+            assert_eq!(relay.done(), Some((7, sent(preedit("k"), 2, 2))));
+            let next = TextField {
+                after_edit: 1,
+                content_hint,
+                content_purpose,
+                ..field(8)
+            };
+            relay.field = Some((1, next.clone()));
+            if (content_hint, content_purpose) == (0, 0) {
+                assert_eq!(relay.steps(), [Step::Update(next)]);
+                relay.edit = preedit("か");
+                assert_eq!(relay.done(), Some((8, sent(preedit("か"), 3, 2))));
+            } else {
+                assert_eq!(relay.steps(), [Step::Disable, Step::Enable(next)]);
+            }
+        }
     }
 
     #[test]
@@ -335,7 +397,10 @@ mod tests {
         assert_eq!(relay.done(), None);
         relay.edit = preedit("に");
         assert!(relay.done().is_some());
-        assert_eq!(relay.done(), Some((7, TextInputEdit::default())));
+        assert_eq!(
+            relay.done(),
+            Some((7, sent(TextInputEdit::default(), 2, 1)))
+        );
         assert_eq!(relay.done(), None);
     }
 }

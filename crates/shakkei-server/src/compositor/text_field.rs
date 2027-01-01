@@ -28,14 +28,10 @@ impl AppState {
         self.text_fields.sent = None;
         self.text_field_changed();
     }
-}
 
-impl TextInputHandler for AppState {
-    fn text_inputs(&mut self) -> &mut TextInputs {
-        &mut self.text_fields.inputs
-    }
-
-    fn text_field_changed(&mut self) {
+    /// The text field may have changed. Only called once all of what apps sent is read: they
+    /// leave a field just before they enter the next, and the input method would stop composing.
+    pub(super) fn text_field_changed(&mut self) {
         let field = self
             .text_fields
             .inputs
@@ -64,5 +60,11 @@ impl TextInputHandler for AppState {
         let _ = self
             .event_tx
             .send(CompositorEvent::TextField { window_id, field });
+    }
+}
+
+impl TextInputHandler for AppState {
+    fn text_inputs(&mut self) -> &mut TextInputs {
+        &mut self.text_fields.inputs
     }
 }

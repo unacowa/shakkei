@@ -95,6 +95,7 @@ pub(super) fn run_compositor_loop(
                 if let Err(err) = unsafe { display.get_mut() }.dispatch_clients(state) {
                     warn!(error = %err, "Wayland dispatch_clients error");
                 }
+                state.text_field_changed();
                 state.poll_pending_selections();
                 Ok(PostAction::Continue)
             },

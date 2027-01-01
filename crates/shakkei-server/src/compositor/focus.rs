@@ -25,8 +25,6 @@ use smithay::wayland::selection::data_device::WlOfferData;
 use smithay::xwayland::xwm::XwmOfferData;
 use smithay::xwayland::X11Surface;
 
-use crate::text_input::TextInputHandler;
-
 use super::AppState;
 
 /// Keyboard focus target supporting both native Wayland surfaces and XWayland `X11Surface`s.

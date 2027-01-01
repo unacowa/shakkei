@@ -12,6 +12,9 @@ pub struct TextField {
     /// Another one each time the app starts over: in another field, or in the same one after
     /// dropping what was being composed there.
     pub id: u32,
+    /// The [`TextInputEdit::serial`] of the last edit before the app was in this field. What the
+    /// input method composes from later edits on is for this field, as the user went on typing.
+    pub after_edit: u32,
     /// The text around the cursor, if the app tells.
     pub surrounding: Option<SurroundingText>,
     /// The text or the cursor last changed because of the input method.
@@ -34,6 +37,10 @@ pub struct SurroundingText {
 /// Without a `preedit` the app removes the one it shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextInputEdit {
+    /// Counts the client's edits, from 1.
+    pub serial: u32,
+    /// The `serial` of the edit that began what this one goes on composing, or its own.
+    pub begun: u32,
     pub preedit: Option<Preedit>,
     pub commit: Option<String>,
     /// Bytes to delete before and after the cursor.
@@ -49,6 +56,17 @@ pub struct Preedit {
 }
 
 impl TextField {
+    /// Takes what the input method has been composing since the edit `begun`, in the field the user
+    /// was in before. Never so for a password: the input method is not for it.
+    pub fn takes_over(&self, begun: u32) -> bool {
+        const HIDDEN_OR_SENSITIVE: u32 = 0x40 | 0x80;
+        const PASSWORD: u32 = 8;
+        const PIN: u32 = 9;
+        begun > self.after_edit
+            && self.content_hint & HIDDEN_OR_SENSITIVE == 0
+            && !matches!(self.content_purpose, PASSWORD | PIN)
+    }
+
     /// The field with only what a Wayland compositor accepts.
     pub fn sanitized(mut self) -> Self {
         self.surrounding = self.surrounding.filter(|s| {

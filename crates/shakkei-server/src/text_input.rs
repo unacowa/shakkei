@@ -36,9 +36,6 @@ use smithay::wayland::{Dispatch2, GlobalDispatch2};
 /// State that has the text inputs of its apps.
 pub(crate) trait TextInputHandler {
     fn text_inputs(&mut self) -> &mut TextInputs;
-
-    /// [`TextInputs::field`] may have changed.
-    fn text_field_changed(&mut self);
 }
 
 /// The text inputs of all apps, and the text field the user is in.
@@ -49,6 +46,8 @@ pub(crate) struct TextInputs {
     focus: Option<WlSurface>,
     active: Option<Active>,
     last_field_id: u32,
+    /// The serial of the last edit.
+    last_edit: u32,
 }
 
 #[derive(Debug)]
@@ -130,12 +129,20 @@ impl TextInputs {
         }
     }
 
-    /// Pass on what the client's input method did in the field `id`. Does nothing if the user has
-    /// left that field in the meantime.
-    pub(crate) fn edit(&self, id: u32, edit: TextInputEdit) {
-        let Some(active) = self.active.as_ref().filter(|a| a.field.id == id) else {
+    /// Pass on what the client's input method did in the field `id`. If the user has left that
+    /// field in the meantime, it goes to the one they are in, unless it was begun before.
+    pub(crate) fn edit(&mut self, id: u32, mut edit: TextInputEdit) {
+        self.last_edit = edit.serial;
+        let Some(active) = &self.active else {
             return;
         };
+        if active.field.id != id {
+            if !active.field.takes_over(edit.begun) {
+                return;
+            }
+            // Of the text in the other field.
+            edit.delete = (0, 0);
+        }
         let Some(instance) = self.instances.iter().find(|i| i.object == active.object) else {
             return;
         };
@@ -198,6 +205,7 @@ impl TextInputs {
                 self.last_field_id = self.last_field_id.wrapping_add(1);
                 let mut field = TextField {
                     id: self.last_field_id,
+                    after_edit: self.last_edit,
                     ..TextField::default()
                 };
                 pending.apply(&mut field);
@@ -276,7 +284,6 @@ impl<D: TextInputHandler> Dispatch2<ZwpTextInputV3, D> for TextInputData {
         use zwp_text_input_v3::Request;
         if matches!(request, Request::Commit) {
             state.text_inputs().commit(object);
-            state.text_field_changed();
             return;
         }
         let Some(pending) = state.text_inputs().pending(object) else {
@@ -320,6 +327,5 @@ impl<D: TextInputHandler> Dispatch2<ZwpTextInputV3, D> for TextInputData {
 
     fn destroyed(&self, state: &mut D, _: ClientId, object: &ZwpTextInputV3) {
         state.text_inputs().remove(object);
-        state.text_field_changed();
     }
 }
