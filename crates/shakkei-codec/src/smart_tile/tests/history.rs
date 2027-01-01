@@ -171,6 +171,8 @@ struct Scene {
     footer: u32,
     /// From this row on, the header is blank.
     blank_from: u32,
+    /// The document shows faintly through the header, whose titles are blue.
+    is_glass: bool,
     /// Text beyond this line of the document looks different.
     edited_from: u32,
     source: Vec<u8>,
@@ -196,6 +198,7 @@ impl Scene {
             header: 100,
             footer: 30,
             blank_from: u32::MAX,
+            is_glass: false,
             edited_from: u32::MAX,
             source: Vec::new(),
             painted: None,
@@ -207,7 +210,19 @@ impl Scene {
         let mut buf = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
-                let stays = y < self.header || y >= h - self.footer;
+                let title = (x / 8 + y / 3).wrapping_mul(2_654_435_761) >> 29;
+                if self.is_glass
+                    && y < self.header
+                    && (40..60).contains(&y)
+                    && x % 200 < 90
+                    && x < 400
+                    && x % 8 < 3
+                    && title < 3
+                {
+                    buf.extend([220, 120, 70, 255]);
+                    continue;
+                }
+                let stays = (y < self.header && !self.is_glass) || y >= h - self.footer;
                 if (self.blank_from..self.header).contains(&y) {
                     buf.extend([250, 250, 250, 255]);
                     continue;
@@ -225,10 +240,15 @@ impl Scene {
                     buf.extend(px);
                     continue;
                 }
+                let ink = if self.is_glass && y < self.header {
+                    235
+                } else {
+                    30
+                };
                 buf.extend(if photo {
                     [(line / 3 + noise) as u8, (x / 2 + noise) as u8, 120, 255]
                 } else if (3..17).contains(&(line % 20)) && (stroke >> 20) % 7 < 3 {
-                    [30, 30, 30, 255]
+                    [ink, ink, ink, 255]
                 } else {
                     [250, 250, 250, 255]
                 });
@@ -409,6 +429,46 @@ fn text_goes_under_a_header_with_a_blank_edge() {
     assert_eq!(region.map(|r| r.0), Some(138), "the header counts as moved");
     assert!(costs[1] * 3 < costs[0], "{costs:?} bytes there and back");
     scene.settle();
+}
+
+/// Lines leave below the titles of a translucent header, and are kept with them. They must not come
+/// back with them, however rough the picture is.
+#[cfg(feature = "gpu-encoder")]
+#[test]
+fn the_titles_of_a_translucent_header_do_not_come_back_with_the_lines() {
+    for (quality, step) in [(22, 68), (22, 90), (35, 68), (60, 68)] {
+        let Some(mut scene) = Scene::new((1000, 800)) else {
+            return;
+        };
+        scene.is_glass = true;
+        scene.quality = quality;
+        // High enough for most of it to move with the page.
+        scene.header = 148;
+        // No photo, whose colours could pass for a title.
+        scene.painted = Some(Box::new(|_, x| {
+            (700..900).contains(&x).then_some([250, 250, 250, 255])
+        }));
+        scene.show(0);
+        let (on, _) = scene.scroll(0, step * 12, step);
+        let (mut back, mut known, mut titles) = (0, 0, 0);
+        for at in (0..12).rev().map(|i| i * step) {
+            let (bytes, tiles) = scene.show(at);
+            (back, known) = (back + bytes, known + tiles);
+            let shown = scene.vram().download_ref_bgra().unwrap();
+            // Below the tiles that the header is in. A coarse quantiser tints what is beside a
+            // title, but by less.
+            let (body, _) = shown[1000 * 4 * 192..].as_chunks::<4>();
+            let blue = body.iter().filter(|px| px[0] > px[2].saturating_add(100));
+            titles = titles.max(blue.count());
+        }
+        eprintln!("quality {quality}, step {step}: on {on}, back {back}, {known} tiles known, {titles} pixels of titles");
+        assert_eq!(
+            titles, 0,
+            "titles in the page, quality {quality}, step {step}"
+        );
+        assert!(back < on, "{on} bytes on, {back} back");
+        scene.settle();
+    }
 }
 
 #[cfg(feature = "gpu-encoder")]

@@ -1110,22 +1110,32 @@ fn prepare_vram_tile_mvs(
             rows = known_rows(select(1u, 0u, moved_above), select(0u, 1u, moved_above), cmd.th);
         }
         if (rows.x <= 64u && nearly(2u, rows)) {
-            // Rounding leaves the mean of many pixels as it was. If that differs, so does what was
-            // drawn, such as a pale highlight.
+            // Rounding leaves the mean of an 8x8 block as it was, and a coarse quantiser nearly so,
+            // however far off single pixels are. If that differs, so does what was drawn, such as a
+            // pale highlight, or the title of a header that the row was under when it left.
+            let px0 = (lane & 7u) * 8u;
+            let px_end = min(px0 + 8u, cmd.tw);
+            let py0 = max(lane & 56u, rows.x);
+            let py_end = min((lane & 56u) + 8u, rows.y);
             var sum = vec3<i32>(0, 0, 0);
-            for (var py = rows.x; lane < cmd.tw && py < rows.y; py = py + 1u) {
+            var count = 0u;
+            for (var py = py0; py < py_end; py = py + 1u) {
                 let row = (prep_params.kept_row + cmd.y0 + py) % prep_params.kept_rows;
-                let cp = prep_cur_bgra[(cmd.y0 + py) * fb_w + cmd.x0 + lane];
-                let kept = prep_kept[row * fb_w + cmd.x0 + lane];
-                sum = sum + vec3<i32>(unpack4xU8(cp).xyz) - vec3<i32>(unpack4xU8(kept).xyz);
-                if (color_error(kept, cp) > 4u
-                    && is_plain_around(cp, cmd.x0 + lane, cmd.y0 + py, fb_w, fb_h))
-                {
-                    atomicOr(&wg_mv_diff, 16u);
-                    break;
+                for (var px = px0; px < px_end; px = px + 1u) {
+                    let cp = prep_cur_bgra[(cmd.y0 + py) * fb_w + cmd.x0 + px];
+                    let kept = prep_kept[row * fb_w + cmd.x0 + px];
+                    sum = sum + vec3<i32>(unpack4xU8(cp).xyz) - vec3<i32>(unpack4xU8(kept).xyz);
+                    count = count + 1u;
+                    if (color_error(kept, cp) > 4u
+                        && is_plain_around(cp, cmd.x0 + px, cmd.y0 + py, fb_w, fb_h))
+                    {
+                        atomicOr(&wg_mv_diff, 16u);
+                        break;
+                    }
                 }
             }
-            let limit = i32(max(rows.y - rows.x, 8u) * max_error);
+            // At most as far off as a tile that nearly moved.
+            let limit = i32(max(count, 8u) * min(max_error, 42u));
             if (any(abs(sum) * 3 > vec3<i32>(limit))) {
                 atomicOr(&wg_mv_diff, 16u);
             }
