@@ -163,6 +163,10 @@ pub(super) fn decode_masked_tile(
     Ok(())
 }
 
+/// More threads than this copy no faster: the memory is what they wait for, each of them
+/// spending CPU time on it.
+const MAX_COPIERS: usize = 2;
+
 /// Tiles of a frame decoded into another framebuffer than the one before it (`prev`), and what
 /// they still need from there. Copying them all at the end takes one pass over the frame, which
 /// the codec pool can share.
@@ -273,25 +277,50 @@ impl PendingTiles {
             stale.resize(self.tiles.len(), false);
             copy.chunks_mut(band_bytes)
         });
+        let mut decodes = vec![false; bgra.len().div_ceil(band_bytes)];
+        for (tidx, ..) in &self.later {
+            decodes[tidx / cols] = true;
+        }
         let this = &*self;
-        let jobs = bgra
-            .chunks_mut(band_bytes)
-            .enumerate()
-            .map(|(ty, band)| {
-                let copy = copies.as_mut().and_then(|c| c.next());
-                move || {
-                    this.copy_row(band, prev, ty * cols..(ty + 1) * cols, cols, stride);
-                    for &(tidx, pos, kind) in &this.later {
-                        if tidx / cols == ty {
-                            let decoded = decode_later_tile(packet, prev, band, tidx, pos, kind);
-                            if decoded.is_err() {
-                                *failed.lock().unwrap() = decoded;
-                            }
-                        }
+        let finish_band = |(ty, band, copy): (usize, &mut [u8], Option<&mut [u8]>)| {
+            this.copy_row(band, prev, ty * cols..(ty + 1) * cols, cols, stride);
+            for &(tidx, pos, kind) in &this.later {
+                if tidx / cols == ty {
+                    let decoded = decode_later_tile(packet, prev, band, tidx, pos, kind);
+                    if decoded.is_err() {
+                        *failed.lock().unwrap() = decoded;
                     }
-                    // While the band is still in the cache.
-                    if let Some(copy) = copy {
-                        copy.copy_from_slice(band);
+                }
+            }
+            if let Some(copy) = copy {
+                // While the band is still in the cache.
+                copy.copy_from_slice(band);
+            }
+        };
+        let bands = bgra.chunks_mut(band_bytes).enumerate().map(|(ty, band)| {
+            let copy = copies.as_mut().and_then(|c| c.next());
+            (ty, band, copy)
+        });
+        let (decoding, copying): (Vec<_>, Vec<_>) = bands.partition(|&(ty, ..)| decodes[ty]);
+        let copiers = copying.len().min(MAX_COPIERS);
+        let copying = std::sync::Mutex::new(copying.into_iter());
+        let (finish_band, copying) = (&finish_band, &copying);
+        // Each job takes the band that is its own, or those that are left to copy.
+        let own = decoding.into_iter().map(Some);
+        let jobs = std::iter::repeat_with(|| None)
+            .take(copiers)
+            .chain(own)
+            .map(|own| {
+                move || {
+                    if let Some(band) = own {
+                        return finish_band(band);
+                    }
+                    loop {
+                        let next = copying.lock().unwrap().next();
+                        let Some(band) = next else {
+                            return;
+                        };
+                        finish_band(band);
                     }
                 }
             })
