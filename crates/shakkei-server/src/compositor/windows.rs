@@ -41,8 +41,9 @@ impl AppState {
     }
 
     /// Tell clients what the ledger says happened.
-    pub(super) fn tell(&self, events: impl IntoIterator<Item = windows::Event<FramePixels>>) {
+    pub(super) fn tell(&mut self, events: impl IntoIterator<Item = windows::Event<FramePixels>>) {
         for event in events {
+            self.shares.note(&event, &self.ledger);
             let _ = self.event_tx.send(event.into());
         }
     }

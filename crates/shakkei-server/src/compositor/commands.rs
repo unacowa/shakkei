@@ -167,6 +167,8 @@ pub enum CompositorCommand {
     ListWindows {
         reply: tokio::sync::oneshot::Sender<Vec<WindowInfo>>,
     },
+    /// An app wants to see a window.
+    Share(shakkei_desktop::share::Request),
     /// The launch with process group `pgid` exited.
     AppExited {
         pgid: i32,
@@ -258,6 +260,8 @@ impl AppState {
             C::ListWindows { reply } => {
                 let _ = reply.send(self.list_windows());
             }
+
+            C::Share(request) => self.share_request(request),
 
             C::SetDisplayScale { scale_factor } => self.set_display_scale(scale_factor),
             C::SetServerDownscale { enabled } => self.set_server_downscale(enabled),

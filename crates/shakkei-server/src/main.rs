@@ -481,6 +481,13 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         session_dir = %session_guard.runtime_dir().display(),
         "headless Wayland compositor ready"
     );
+    let share_tx = comp_handle.cmd_tx.clone();
+    session_guard.desktop().screen_share.connect(
+        move |request| {
+            let _ = share_tx.send(compositor::CompositorCommand::Share(request));
+        },
+        session::apply_session_env,
+    );
     session_guard.announce(&comp_handle.socket_name, !cli.no_xwayland);
     let wayland_socket = wallet::wayland_socket_path(&host_runtime_dir, &comp_handle.socket_name);
     let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(

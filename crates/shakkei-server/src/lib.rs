@@ -17,10 +17,12 @@ pub mod media;
 pub mod quic;
 mod resync;
 pub mod session;
+mod share;
 pub mod shell_env;
 pub mod shm_frames;
 pub mod text_input;
 mod video;
+mod video_node;
 mod windows;
 pub mod x11_selection;
 

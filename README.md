@@ -11,6 +11,7 @@ made for desktop work (browsers, editors, terminals, CAD), not for games.
   come back when you connect again.
 - Small changes and scrolling go as exact tiles (SmartTile), large changes as H.264.
 - Clipboard, drag and drop, notifications, sound, microphone, cameras and input methods work across the two.
+- Remote apps can share a window of the session in a call. Its picture goes to them directly.
 - One server per Unix user, which acts as that user's graphical session.
 
 ## Status
@@ -20,7 +21,7 @@ client with an Intel GPU, both on Arch Linux with KDE Plasma (Wayland). Other co
 and running the Nix or `aarch64` builds, are untested. The protocol changes without notice, so
 install the same version on both sides.
 
-Known gaps: screen sharing from remote apps, touchpad pinch, syncing Caps Lock and Num Lock,
+Known gaps: sharing a whole screen from remote apps, touchpad pinch, syncing Caps Lock and Num Lock,
 input methods in X11 apps.
 
 ## Origin
@@ -59,6 +60,10 @@ cargo build --workspace
 # Run all tests, including the loopback client/server tests in crates/shakkei-server/tests
 cargo test --workspace
 ```
+
+`shakkei-share`, which `shakkei-server` starts from its own directory to ask which window to share,
+is part of `shakkei-desktop` and needs GTK4. Without it remote apps cannot share windows. The Nix
+build of the server does not include it yet.
 
 `shakkei-codec` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
 `gpu-encoder` feature, which the server enables. Built on its own
@@ -157,6 +162,29 @@ With `camera`, each camera of the client appears in the session under its own na
 camera. It is open only while an app there uses it. Browsers look for PipeWire cameras when told
 to: Chrome with `--enable-features=WebRtcPipeWireCamera`, Firefox with
 `media.webrtc.camera.allow-pipewire` in `about:config`.
+
+### Sharing windows
+
+`xdg-desktop-portal` has to know that Shakkei answers `ScreenCast`, with these two files in
+`~/.local/share/xdg-desktop-portal` (or `/usr/share/xdg-desktop-portal`) on the server:
+
+```ini
+# portals/shakkei.portal
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.shakkei
+Interfaces=org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.ScreenCast;
+```
+
+```ini
+# shakkei-portals.conf
+[preferred]
+default=kde;gtk;
+org.freedesktop.impl.portal.Settings=shakkei;gtk;kde;
+org.freedesktop.impl.portal.ScreenCast=shakkei;
+```
+
+An app that asks to share gets the one window you pick, with its menus and nothing that lies over
+it. The share goes on while the client is away, and ends with the window.
 
 ### Security model
 

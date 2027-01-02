@@ -41,6 +41,7 @@ bytemuck = { version = "1.22", features = ["derive"] }
 calloop = "0.14"
 clap = { version = "4.5", features = ["derive"] }
 fuser = { version = "0.19", default-features = false }
+gtk4 = { version = "0.11", features = ["v4_12"] }
 libc = "0.2"
 lz4_flex = "0.14"
 futures-util = { version = "0.3", default-features = false }
@@ -68,4 +69,4 @@ wgpu = { version = "30.0", default-features = false, features = ["std", "parking
 zbus = "5"
 shakkei-proto = { path = "crates/shakkei-proto" }
 shakkei-codec = { path = "crates/shakkei-codec", default-features = false }
-shakkei-desktop = { path = "crates/shakkei-desktop" }
+shakkei-desktop = { path = "crates/shakkei-desktop", default-features = false }

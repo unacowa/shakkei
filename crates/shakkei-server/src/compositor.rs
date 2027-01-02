@@ -23,6 +23,7 @@ mod readback;
 mod run;
 mod scale;
 mod selection;
+mod share;
 mod surface_tree;
 mod tablet;
 #[cfg(test)]
@@ -90,6 +91,7 @@ use pointer_constraint::Constraint;
 use readback::Gpu;
 use scale::Screen;
 use selection::Selections;
+use share::Shares;
 use tablet::Tablets;
 use text_field::TextFields;
 use x11::X11;
@@ -146,6 +148,7 @@ struct AppState {
     text_fields: TextFields,
     selections: Selections,
     drags: Drags,
+    shares: Shares,
     activation: Activation,
     presence: Presence,
     launches: Launches,
@@ -241,6 +244,7 @@ impl AppState {
             text_fields: TextFields::default(),
             selections: Selections::default(),
             drags: Drags::default(),
+            shares: Shares::default(),
             activation: Activation::new(dh),
             presence: Presence::new(dh, loop_handle, options.presence),
             launches: Launches::new(options.command.clone()),

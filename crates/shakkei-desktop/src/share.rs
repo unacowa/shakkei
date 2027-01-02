@@ -1,0 +1,815 @@
+//! The session's `org.freedesktop.impl.portal.ScreenCast`: an app asks to see a window, the user
+//! picks one in `shakkei-share`, a program shown like any other app of the session, and the app
+//! gets a `PipeWire` stream of it.
+//!
+//! What the windows are, and the streams of them, is the business of whoever takes the
+//! [`Request`]s. A share goes on while its client is away, but none starts then, as nobody could
+//! pick.
+//!
+//! Apps ask twice for what the user sees as one share: for a preview, and for the real thing.
+//! The second time they bring the `restore_data` of the first, which for [`RESTORE_TIME`] after
+//! that share ended stands for the user's choice.
+
+#![warn(
+    unsafe_op_in_unsafe_fn,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use shakkei_proto::WindowId;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{oneshot, watch};
+use tokio::task::AbortHandle;
+use tracing::{info, warn};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Structure, Value};
+
+/// The program that asks the user, next to the server's own.
+const PICKER: &str = "shakkei-share";
+const VERSION: u32 = 6;
+/// Of `AvailableSourceTypes`.
+const SOURCE_MONITOR: u32 = 1;
+const SOURCE_WINDOW: u32 = 2;
+/// Of `AvailableCursorModes`: the stream is without the pointer.
+const CURSOR_HIDDEN: u32 = 1;
+/// The most that is granted of `persist_mode`: while the app runs.
+const PERSIST_WHILE_RUNNING: u32 = 1;
+const RESTORE_VENDOR: &str = "SHAKKEI";
+const RESTORE_VERSION: u32 = 1;
+
+/// How long after a share ended the app may go on with it without asking the user.
+const RESTORE_TIME: Duration = Duration::from_secs(10);
+/// How long a stream may take to appear.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `response` of the portal's methods.
+const SUCCESS: u32 = 0;
+const CANCELLED: u32 = 1;
+const FAILED: u32 = 2;
+
+/// A window the user can pick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub id: WindowId,
+    pub title: String,
+    pub app_id: String,
+}
+
+/// What [`PICKER`] reads on its standard input, as JSON. It writes the id of the window the user
+/// picked, or nothing.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Question {
+    /// Who asks, empty if unknown.
+    pub app_id: String,
+    pub windows: Vec<Window>,
+}
+
+/// A `PipeWire` stream that apps can connect to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    pub id: u32,
+    pub serial: Option<u64>,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// What the portal asks of whoever has the windows.
+#[derive(Debug)]
+pub enum Request {
+    Windows {
+        reply: oneshot::Sender<Vec<Window>>,
+    },
+    /// Make a stream of a window, and drop `started` if that fails.
+    Start {
+        window_id: WindowId,
+        started: oneshot::Sender<Node>,
+        /// Becomes true when the window is gone, and is dropped with the stream. That is there
+        /// until nobody listens here any more, so that the app can be told first.
+        ended: watch::Sender<bool>,
+    },
+}
+
+/// The answers to [`Request`]s, and how to start a program in the session.
+struct Windows {
+    ask: Box<dyn Fn(Request) + Send + Sync>,
+    session_env: fn(&mut std::process::Command),
+}
+
+/// Screen sharing in one session. Clones share one state.
+#[derive(Clone, Default)]
+pub struct ScreenShare(Arc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    windows: OnceLock<Windows>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The connected client, by its generation.
+    client: Option<u64>,
+    /// By the object path the frontend gave it.
+    sessions: HashMap<OwnedObjectPath, Session>,
+    /// What an app may go on with, and when that share ended.
+    ended: Vec<(Grant, Instant)>,
+}
+
+/// One app's use of the portal, from `CreateSession` to `Close`.
+struct Session {
+    /// The bus name of the frontend.
+    owner: String,
+    stage: Stage,
+}
+
+enum Stage {
+    Created,
+    Selected(Selection),
+    /// The user is being asked.
+    Asking(Task),
+    Sharing {
+        /// What lets the app go on with the share after it ended.
+        grant: Option<Grant>,
+        _task: Task,
+    },
+}
+
+/// What an app asked for with `SelectSources`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Selection {
+    persist: bool,
+    /// The [`Grant::token`] it brought.
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grant {
+    token: String,
+    window_id: WindowId,
+}
+
+/// Ends with what keeps it, and with it the picker or the stream.
+struct Task(AbortHandle);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl State {
+    fn create(&mut self, path: OwnedObjectPath, owner: String) -> bool {
+        if self.sessions.contains_key(&path) {
+            return false;
+        }
+        let stage = Stage::Created;
+        self.sessions.insert(path, Session { owner, stage });
+        true
+    }
+
+    fn select(&mut self, path: &ObjectPath<'_>, selection: Selection) -> bool {
+        match self.sessions.get_mut(path) {
+            Some(session) if matches!(session.stage, Stage::Created) => {
+                session.stage = Stage::Selected(selection);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What the app selected, if its share may start now.
+    fn startable(&self, path: &ObjectPath<'_>) -> Option<Selection> {
+        match &self.sessions.get(path)?.stage {
+            Stage::Selected(selection) if self.client.is_some() => Some(selection.clone()),
+            _ => None,
+        }
+    }
+
+    /// `task` asks the user and shares from now on.
+    fn ask(&mut self, path: &ObjectPath<'_>, task: Task) {
+        if let Some(session) = self.sessions.get_mut(path) {
+            session.stage = Stage::Asking(task);
+        }
+    }
+
+    /// The window that `token` stands for. It does so once.
+    fn restore(&mut self, token: &str, now: Instant) -> Option<WindowId> {
+        self.ended
+            .retain(|(_, at)| now.saturating_duration_since(*at) < RESTORE_TIME);
+        let index = self.ended.iter().position(|(g, _)| g.token == token)?;
+        Some(self.ended.swap_remove(index).0.window_id)
+    }
+
+    /// The stream is there. `false` if the session has ended meanwhile.
+    fn shared(&mut self, path: &ObjectPath<'_>, grant: Option<Grant>) -> bool {
+        let Some(session) = self.sessions.get_mut(path) else {
+            return false;
+        };
+        match std::mem::replace(&mut session.stage, Stage::Created) {
+            Stage::Asking(_task) => {
+                session.stage = Stage::Sharing { grant, _task };
+                true
+            }
+            other => {
+                session.stage = other;
+                false
+            }
+        }
+    }
+
+    /// Returns whether there was such a session. If the app is what ended it, at `by_app`, it may
+    /// go on for a while.
+    fn close(&mut self, path: &ObjectPath<'_>, by_app: Option<Instant>) -> bool {
+        let Some(session) = self.sessions.remove(path) else {
+            return false;
+        };
+        if let Stage::Sharing { grant, .. } = session.stage {
+            self.ended.extend(grant.zip(by_app));
+        }
+        true
+    }
+
+    /// Stop asking the user, and start nothing.
+    fn cancel(&mut self, path: &ObjectPath<'_>) {
+        if let Some(session) = self.sessions.get_mut(path) {
+            if matches!(session.stage, Stage::Asking(_)) {
+                session.stage = Stage::Created;
+            }
+        }
+    }
+
+    fn detach(&mut self, generation: u64) {
+        if self.client != Some(generation) {
+            return;
+        }
+        self.client = None;
+        let paths: Vec<OwnedObjectPath> = self.sessions.keys().cloned().collect();
+        for path in paths {
+            self.cancel(&path);
+        }
+    }
+}
+
+impl ScreenShare {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Who answers [`Request`]s from now on. `session_env` points a program at the session.
+    /// Before this every share is refused.
+    pub fn connect(
+        &self,
+        ask: impl Fn(Request) + Send + Sync + 'static,
+        session_env: fn(&mut std::process::Command),
+    ) {
+        let ask = Box::new(ask);
+        let _ = self.0.windows.set(Windows { ask, session_env });
+    }
+
+    pub(crate) fn attach(&self, generation: u64) {
+        self.state().client = Some(generation);
+    }
+
+    pub(crate) fn detach(&self, generation: u64) {
+        self.state().detach(generation);
+    }
+
+    /// What answers the portal's frontend. Needs a Tokio runtime.
+    pub(crate) fn backend(&self) -> Result<impl zbus::object_server::Interface> {
+        Ok(Backend {
+            share: self.clone(),
+            runtime: tokio::runtime::Handle::try_current().context("no Tokio runtime")?,
+        })
+    }
+
+    /// End the shares of a frontend that left the bus, which nobody could end any more.
+    pub(crate) fn watch_frontend(&self, conn: &zbus::Connection) {
+        let (share, conn) = (self.clone(), conn.clone());
+        tokio::spawn(async move {
+            let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await else {
+                return;
+            };
+            let Ok(mut owners) = dbus.receive_name_owner_changed().await else {
+                return;
+            };
+            while let Some(change) = owners.next().await {
+                let Ok(args) = change.args() else {
+                    continue;
+                };
+                if args.new_owner().is_some() {
+                    continue;
+                }
+                let name = args.name().as_str();
+                let orphans: Vec<OwnedObjectPath> = {
+                    let state = share.state();
+                    let sessions = state.sessions.iter();
+                    let orphans = sessions.filter(|(_, session)| session.owner == name);
+                    orphans.map(|(path, _)| path.clone()).collect()
+                };
+                for path in orphans {
+                    share.end(&conn, &path).await;
+                }
+            }
+        });
+    }
+
+    /// End session `path`, which its app did not.
+    async fn end(&self, conn: &zbus::Connection, path: &ObjectPath<'_>) {
+        if self.state().close(path, None) {
+            let _ = conn.object_server().remove::<SessionObject, _>(path).await;
+        }
+    }
+
+    /// Ask whoever has the windows.
+    async fn ask<T>(&self, request: impl FnOnce(oneshot::Sender<T>) -> Request) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
+        (self.0.windows.get()?.ask)(request(reply));
+        tokio::time::timeout(START_TIMEOUT, answer).await.ok()?.ok()
+    }
+
+    /// Let the user pick a window for the app `app_id`. Dropping this takes the question back.
+    async fn pick_window(&self, app_id: String) -> Result<Option<WindowId>> {
+        let windows = self.ask(|reply| Request::Windows { reply }).await;
+        let windows = windows.context("the compositor did not answer")?;
+        let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
+        let question = serde_json::to_vec(&Question { app_id, windows })?;
+
+        let path = picker_path().context("the picker is not installed")?;
+        let mut command = std::process::Command::new(path);
+        if let Some(windows) = self.0.windows.get() {
+            (windows.session_env)(&mut command);
+        }
+        let mut picker = tokio::process::Command::from(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("the picker did not start")?;
+        if let Some(mut stdin) = picker.stdin.take() {
+            stdin.write_all(&question).await?;
+        }
+        let answer = picker.wait_with_output().await?.stdout;
+        let picked = String::from_utf8_lossy(&answer).trim().parse().ok();
+        Ok(picked.filter(|id| ids.contains(id)))
+    }
+
+    /// Start to share for session `path`, tell `reply`, and stay until the share ends.
+    async fn run(
+        self,
+        conn: zbus::Connection,
+        path: OwnedObjectPath,
+        app_id: String,
+        selection: Selection,
+        reply: oneshot::Sender<Result<(Node, Option<Grant>), u32>>,
+    ) {
+        let token = selection.token.as_deref();
+        let restored = token.and_then(|token| self.state().restore(token, Instant::now()));
+        let picked = match restored {
+            Some(window_id) => Some(window_id),
+            None => match self.pick_window(app_id).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    warn!(error = %format!("{err:#}"), "cannot ask which window to share");
+                    let _ = reply.send(Err(FAILED));
+                    return;
+                }
+            },
+        };
+        let Some(window_id) = picked else {
+            info!("the user shares no window");
+            let _ = reply.send(Err(CANCELLED));
+            return;
+        };
+        let (ended, mut window_gone) = watch::channel(false);
+        let start = |started| Request::Start {
+            window_id,
+            started,
+            ended,
+        };
+        let Some(node) = self.ask(start).await else {
+            warn!("no stream of the window to share");
+            let _ = reply.send(Err(FAILED));
+            return;
+        };
+        let token = selection.persist.then(new_token).flatten();
+        let grant = token.map(|token| Grant { token, window_id });
+        if !self.state().shared(&path, grant.clone()) {
+            return;
+        }
+        info!(
+            width = node.width,
+            height = node.height,
+            restored = restored.is_some(),
+            "sharing a window"
+        );
+        let _ = reply.send(Ok((node, grant)));
+
+        // An error is the end of the stream.
+        let _ = window_gone.wait_for(|gone| *gone).await;
+        info!("a share ends, as its window or its stream is gone");
+        // Without this the app would show the last picture forever.
+        let _ = conn
+            .emit_signal(None::<()>, &path, SESSION_INTERFACE, "Closed", &())
+            .await;
+        // On another task: this one ends with the session.
+        tokio::spawn(async move { self.end(&conn, &path).await });
+    }
+}
+
+/// One that no other app can guess.
+fn new_token() -> Option<String> {
+    let mut bytes = [0; 16];
+    let flags = rustix::rand::GetRandomFlags::empty();
+    let filled = rustix::rand::getrandom(&mut bytes, flags).ok()?;
+    (filled == bytes.len()).then(|| format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+/// The installed picker.
+fn picker_path() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name(PICKER);
+    path.is_file().then_some(path)
+}
+
+/// What `options` of `SelectSources` ask for; `None` if that is not to be had.
+fn selection(options: &HashMap<String, OwnedValue>) -> Option<Selection> {
+    let number = |key| options.get(key).and_then(|v| u32::try_from(v).ok());
+    let types = number("types").unwrap_or(SOURCE_MONITOR);
+    if types & SOURCE_WINDOW == 0 {
+        return None;
+    }
+    Some(Selection {
+        persist: number("persist_mode").unwrap_or_default() >= PERSIST_WHILE_RUNNING,
+        token: options.get("restore_data").and_then(restore_token),
+    })
+}
+
+/// The token in a `restore_data` of ours.
+fn restore_token(data: &OwnedValue) -> Option<String> {
+    let data: &Structure<'_> = data.downcast_ref().ok()?;
+    let [vendor, version, value] = data.fields() else {
+        return None;
+    };
+    let ours = vendor.downcast_ref::<&str>().ok()? == RESTORE_VENDOR
+        && version.downcast_ref::<u32>().ok()? == RESTORE_VERSION;
+    let Value::Value(value) = value else {
+        return None;
+    };
+    ours.then(|| value.downcast_ref::<String>().ok()).flatten()
+}
+
+type Results = HashMap<&'static str, Value<'static>>;
+
+/// The results of a `Start` that succeeded.
+fn started(node: Node, grant: Option<Grant>) -> Results {
+    let mut stream = HashMap::from([
+        ("size", Value::from((node.width, node.height))),
+        ("source_type", Value::from(SOURCE_WINDOW)),
+    ]);
+    if let Some(serial) = node.serial {
+        stream.insert("pipewire-serial", Value::from(serial));
+    }
+    let mut results = HashMap::from([("streams", Value::from(vec![(node.id, stream)]))]);
+    let mut persist_mode = 0u32;
+    if let Some(grant) = grant {
+        persist_mode = PERSIST_WHILE_RUNNING;
+        let token = Value::Value(Box::new(Value::from(grant.token)));
+        let data = (RESTORE_VENDOR, RESTORE_VERSION, token);
+        results.insert("restore_data", Value::from(data));
+    }
+    results.insert("persist_mode", Value::from(persist_mode));
+    results
+}
+
+struct Backend {
+    share: ScreenShare,
+    runtime: tokio::runtime::Handle,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.ScreenCast")]
+impl Backend {
+    async fn create_session(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        _handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        _app_id: String,
+        _options: HashMap<String, OwnedValue>,
+    ) -> (u32, Results) {
+        let owner = header.sender().map(ToString::to_string);
+        let created = self
+            .share
+            .state()
+            .create(session_handle.clone(), owner.unwrap_or_default());
+        if !created {
+            return (FAILED, Results::new());
+        }
+        let object = SessionObject {
+            share: self.share.clone(),
+            runtime: self.runtime.clone(),
+        };
+        let id = session_handle.to_string();
+        if let Err(err) = conn.object_server().at(session_handle, object).await {
+            warn!(error = %err, "no object for a screen sharing session");
+            return (FAILED, Results::new());
+        }
+        (SUCCESS, HashMap::from([("session_id", Value::from(id))]))
+    }
+
+    fn select_sources(
+        &self,
+        _handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        _app_id: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> (u32, Results) {
+        let Some(selection) = selection(&options) else {
+            info!("an app asks for a whole screen, which cannot be shared");
+            return (FAILED, Results::new());
+        };
+        let selected = self.share.state().select(&session_handle, selection);
+        (if selected { SUCCESS } else { FAILED }, Results::new())
+    }
+
+    async fn start(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+        _parent_window: String,
+        _options: HashMap<String, OwnedValue>,
+    ) -> (u32, Results) {
+        let started_or_not = {
+            let mut state = self.share.state();
+            let Some(selection) = state.startable(&session_handle) else {
+                info!(
+                    connected = state.client.is_some(),
+                    "a request to share a window is refused"
+                );
+                return (FAILED, Results::new());
+            };
+            let (reply, started_or_not) = oneshot::channel();
+            let path = session_handle.clone();
+            let run = self
+                .share
+                .clone()
+                .run(conn.clone(), path, app_id, selection, reply);
+            // It waits for the lock if it gets to change the session's stage before this does.
+            let task = Task(self.runtime.spawn(run).abort_handle());
+            state.ask(&session_handle, task);
+            started_or_not
+        };
+        let request = RequestObject {
+            share: self.share.clone(),
+            session: session_handle,
+        };
+        let objects = conn.object_server();
+        let _ = objects.at(&handle, request).await;
+        // No answer: the app or the client went away while the user was asked.
+        let answer = started_or_not.await.unwrap_or(Err(CANCELLED));
+        let _ = objects.remove::<RequestObject, _>(&handle).await;
+        match answer {
+            Ok((node, grant)) => (SUCCESS, started(node, grant)),
+            Err(response) => (response, Results::new()),
+        }
+    }
+
+    #[zbus(property)]
+    fn available_source_types(&self) -> u32 {
+        if picker_path().is_some() {
+            SOURCE_WINDOW
+        } else {
+            0
+        }
+    }
+
+    #[zbus(property)]
+    fn available_cursor_modes(&self) -> u32 {
+        CURSOR_HIDDEN
+    }
+
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        VERSION
+    }
+}
+
+const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
+
+/// A session on the bus. Its signal `Closed` is sent by [`ScreenShare::run`].
+struct SessionObject {
+    share: ScreenShare,
+    runtime: tokio::runtime::Handle,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Session")]
+impl SessionObject {
+    fn close(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) {
+        let Some(path) = header.path().map(|path| path.to_owned()) else {
+            return;
+        };
+        // At once, as the app may go on with the share right after.
+        self.share.state().close(&path, Some(Instant::now()));
+        let conn = conn.clone();
+        // Not here: the object would wait for its own call to end.
+        self.runtime.spawn(async move {
+            let _ = conn.object_server().remove::<SessionObject, _>(&path).await;
+        });
+    }
+
+    #[zbus(signal)]
+    async fn closed(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        1
+    }
+}
+
+/// The question a `Start` puts to the user.
+struct RequestObject {
+    share: ScreenShare,
+    session: OwnedObjectPath,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
+impl RequestObject {
+    fn close(&self) {
+        self.share.state().cancel(&self.session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(name: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/session/{name}")).unwrap()
+    }
+
+    fn grant(token: &str, window_id: WindowId) -> Grant {
+        let token = token.into();
+        Grant { token, window_id }
+    }
+
+    /// A task that only ends when it is aborted.
+    fn task() -> (Task, tokio::task::JoinHandle<()>) {
+        let run = tokio::spawn(std::future::pending());
+        (Task(run.abort_handle()), run)
+    }
+
+    /// The state with a client, and a session in which the user is asked.
+    fn asking(name: &str) -> (State, tokio::task::JoinHandle<()>) {
+        let mut state = State {
+            client: Some(1),
+            ..State::default()
+        };
+        assert!(state.create(path(name), "frontend".into()));
+        assert!(state.select(&path(name), Selection::default()));
+        let (task, run) = task();
+        state.ask(&path(name), task);
+        (state, run)
+    }
+
+    fn options(list: &[(&str, Value<'_>)]) -> HashMap<String, OwnedValue> {
+        let owned = |(key, value): &(&str, Value<'_>)| {
+            (String::from(*key), OwnedValue::try_from(value).unwrap())
+        };
+        list.iter().map(owned).collect()
+    }
+
+    #[tokio::test]
+    async fn a_share_starts_once_and_in_order() {
+        let mut state = State::default();
+        let (a, b) = (path("a"), path("b"));
+        assert!(!state.select(&a, Selection::default()), "no such session");
+        assert!(state.create(a.clone(), "frontend".into()));
+        assert!(!state.create(a.clone(), "frontend".into()));
+        assert_eq!(state.startable(&a), None, "nothing selected");
+        assert!(state.select(&a, Selection::default()));
+        assert!(!state.select(&a, Selection::default()));
+        assert_eq!(state.startable(&b), None);
+
+        assert_eq!(state.startable(&a), None, "nobody there to ask");
+        state.client = Some(1);
+        assert!(state.startable(&a).is_some());
+        assert!(!state.shared(&a, None), "the user was not asked");
+        let (task, _run) = task();
+        state.ask(&a, task);
+        assert_eq!(state.startable(&a), None, "twice");
+        assert!(state.shared(&a, None));
+        assert_eq!(state.startable(&a), None, "twice");
+
+        assert!(state.close(&a, None));
+        assert!(!state.close(&a, None));
+    }
+
+    #[tokio::test]
+    async fn the_question_goes_with_the_client_but_not_the_share() {
+        let (mut state, asked) = asking("asking");
+        let sharing = path("sharing");
+        assert!(state.create(sharing.clone(), "frontend".into()));
+        assert!(state.select(&sharing, Selection::default()));
+        let (task, mut shared) = task();
+        state.ask(&sharing, task);
+        assert!(state.shared(&sharing, None));
+
+        // Another client took over before the old one was gone.
+        state.client = Some(2);
+        state.detach(1);
+        assert!(!asked.is_finished());
+        state.detach(2);
+        assert!(asked.await.unwrap_err().is_cancelled());
+        let soon = Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, &mut shared).await.is_err());
+        assert!(!state.shared(&path("asking"), None));
+
+        state.close(&sharing, None);
+        assert!(shared.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn an_app_may_go_on_with_a_share_for_a_while() {
+        let end = Instant::now();
+        let ended = |by_app| {
+            let (mut state, _run) = asking("a");
+            assert!(state.shared(&path("a"), Some(grant("token", 7))));
+            let running = state.restore("token", end);
+            assert_eq!(running, None, "the share has not ended");
+            state.close(&path("a"), by_app);
+            state
+        };
+        let in_time = end + RESTORE_TIME - Duration::from_millis(1);
+        let mut state = ended(Some(end));
+        assert_eq!(state.restore("other", in_time), None);
+        assert_eq!(state.restore("token", in_time), Some(7));
+        assert_eq!(state.restore("token", in_time), None, "twice");
+        assert_eq!(ended(Some(end)).restore("token", end + RESTORE_TIME), None);
+        assert_eq!(ended(None).restore("token", end), None, "the window closed");
+    }
+
+    #[test]
+    fn only_requests_that_windows_answer_are_taken() {
+        let types = |types: u32| selection(&options(&[("types", types.into())]));
+        assert_eq!(selection(&options(&[])), None, "a monitor is the default");
+        assert_eq!(types(SOURCE_MONITOR), None);
+        assert_eq!(types(SOURCE_WINDOW), Some(Selection::default()));
+        let either = types(SOURCE_MONITOR | SOURCE_WINDOW);
+        assert_eq!(either, Some(Selection::default()));
+    }
+
+    #[test]
+    fn what_a_share_returns_restores_it_later() {
+        let node = Node {
+            id: 5,
+            serial: Some(6),
+            width: 7,
+            height: 8,
+        };
+        let mut results = started(node, Some(grant("token", 1)));
+        // Not for longer than the app runs, even if it asked for that.
+        assert_eq!(results["persist_mode"], Value::from(1u32));
+        let data = results.remove("restore_data").unwrap();
+        let again = [
+            ("types", Value::from(SOURCE_WINDOW)),
+            ("persist_mode", Value::from(2u32)),
+            ("restore_data", data),
+        ];
+        let expected = Selection {
+            persist: true,
+            token: Some("token".into()),
+        };
+        assert_eq!(selection(&options(&again)), Some(expected));
+
+        let results = started(node, None);
+        assert_eq!(results["persist_mode"], Value::from(0u32));
+        assert!(!results.contains_key("restore_data"));
+        for (vendor, version) in [("KDE", 1u32), (RESTORE_VENDOR, 2)] {
+            let token = Value::Value(Box::new("token".into()));
+            let data = OwnedValue::try_from(Value::from((vendor, version, token))).unwrap();
+            assert_eq!(restore_token(&data), None, "{vendor} {version}");
+        }
+        assert_eq!(restore_token(&OwnedValue::from(1u32)), None);
+    }
+}

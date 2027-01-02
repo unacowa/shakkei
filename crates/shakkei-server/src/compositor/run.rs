@@ -211,6 +211,8 @@ impl AppState {
         for id in gone {
             self.forget_surface_buffer(&id);
         }
+        // After what changed went to the client's encoder, which must not wait for this.
+        self.show_shares();
     }
 }
 

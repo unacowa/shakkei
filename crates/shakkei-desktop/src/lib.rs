@@ -1,5 +1,6 @@
 //! What a desktop's shell does for apps over D-Bus, for a session whose windows are shown
-//! somewhere else: notifications, settings, the password store, the list of apps, the tray.
+//! somewhere else: notifications, settings, the password store, the list of apps, the tray, screen
+//! sharing.
 //!
 //! The session's end is [`Desktop`]; the end on the computer that shows the windows is
 //! [`local`]. Between them go `shakkei_proto` messages, over whatever the caller connects them with.
@@ -11,6 +12,7 @@ pub mod local;
 pub mod media;
 pub mod notifications;
 pub mod settings_portal;
+pub mod share;
 pub mod tray;
 pub mod wallet;
 
@@ -49,6 +51,7 @@ pub struct Desktop {
     tray: tray::Tray,
     inhibit: inhibit::Inhibit,
     media: media::Media,
+    pub screen_share: share::ScreenShare,
     last_generation: Arc<AtomicU64>,
 }
 
@@ -89,6 +92,7 @@ impl Desktop {
         self.tray.attach(sender.clone(), tokens);
         self.inhibit.attach(sender.clone());
         self.media.attach(sender);
+        self.screen_share.attach(generation);
         ClientLink {
             desktop: self.clone(),
             generation,
@@ -118,5 +122,6 @@ impl Drop for ClientLink {
         self.desktop.tray.detach(self.generation);
         self.desktop.inhibit.detach(self.generation);
         self.desktop.media.detach(self.generation);
+        self.desktop.screen_share.detach(self.generation);
     }
 }

@@ -10,9 +10,8 @@ use pipewire as pw;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::param::ParamType;
-use pw::spa::pod::serialize::PodSerializer;
-use pw::spa::pod::{object, property, ChoiceValue, Object, Pod, Property, Value};
-use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
+use pw::spa::pod::{object, property, Object, Pod, Property, Value};
+use pw::spa::utils::{Fraction, Id, Rectangle, SpaTypes};
 use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 use pw::{properties::properties, spa};
 use shakkei_codec::camera::i420_len;
@@ -21,6 +20,8 @@ use shakkei_proto::camera::{
 };
 use shakkei_proto::ControlMessage;
 use tokio::sync::mpsc;
+
+use crate::video_node::{picture_buffers, serialize};
 
 /// How long a client that connects has to name its cameras before those of the last one go.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -276,14 +277,6 @@ impl VirtualCameras {
     }
 }
 
-fn serialize(object: Object) -> Result<Vec<u8>> {
-    let written =
-        PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object));
-    let (cursor, _) =
-        written.map_err(|e| anyhow::anyhow!("failed to serialize a SPA pod: {e:?}"))?;
-    Ok(cursor.into_inner())
-}
-
 fn node_format(mode: CameraMode) -> Object {
     let mut object = object!(
         SpaTypes::ObjectParamFormat,
@@ -324,40 +317,10 @@ fn node_format(mode: CameraMode) -> Object {
     object
 }
 
-/// One plane after the other in shared memory.
+/// One plane after the other.
 fn node_buffers(mode: CameraMode) -> Object {
-    let int = |key, value| Property::new(key, Value::Int(value));
-    let choice = |key, value| {
-        let choice = Choice(ChoiceFlags::empty(), value);
-        Property::new(key, Value::Choice(ChoiceValue::Int(choice)))
-    };
-    Object {
-        type_: SpaTypes::ObjectParamBuffers.as_raw(),
-        id: ParamType::Buffers.as_raw(),
-        properties: vec![
-            choice(
-                spa::sys::SPA_PARAM_BUFFERS_buffers,
-                ChoiceEnum::Range {
-                    default: 4,
-                    min: 2,
-                    max: 16,
-                },
-            ),
-            int(spa::sys::SPA_PARAM_BUFFERS_blocks, 1),
-            int(
-                spa::sys::SPA_PARAM_BUFFERS_size,
-                i420_len(mode.width, mode.height) as i32,
-            ),
-            int(spa::sys::SPA_PARAM_BUFFERS_stride, mode.width as i32),
-            choice(
-                spa::sys::SPA_PARAM_BUFFERS_dataType,
-                ChoiceEnum::Flags {
-                    default: (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr),
-                    flags: vec![],
-                },
-            ),
-        ],
-    }
+    let size = i420_len(mode.width, mode.height) as i32;
+    picture_buffers(size, mode.width as i32)
 }
 
 /// What a node's callbacks keep.

@@ -4,12 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["gtk4"]
+# Builds `shakkei-share`.
+gtk4 = ["dep:gtk4"]
+
+[[bin]]
+name = "shakkei-share"
+required-features = ["gtk4"]
+
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
+gtk4 = { workspace = true, optional = true }
 libc.workspace = true
+rustix.workspace = true
 shakkei-proto.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zbus.workspace = true

@@ -27,6 +27,8 @@ use tracing::{info, warn};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Str, Value};
 
+use crate::share::ScreenShare;
+
 const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.shakkei";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.impl.portal.Settings";
@@ -230,8 +232,9 @@ impl Backend {
 
 impl SettingsPortal {
     /// Claim the backend's bus name on the session bus and start serving the settings last
-    /// passed to [`Self::update`]. Must run before xdg-desktop-portal starts.
-    pub fn serve(&self, dbus_address: &str) -> Result<()> {
+    /// passed to [`Self::update`], and `screen_share`, whose interface is the same program's to
+    /// xdg-desktop-portal. Must run before that starts, in a Tokio runtime.
+    pub fn serve(&self, dbus_address: &str, screen_share: &ScreenShare) -> Result<()> {
         if self.inner.connection.get().is_some() {
             // A second connection would be dropped right away (releasing the bus name);
             // keep serving from the first one.
@@ -242,8 +245,10 @@ impl SettingsPortal {
             .context("invalid D-Bus address")?
             .name(BUS_NAME)?
             .serve_at(OBJECT_PATH, Backend(self.clone()))?
+            .serve_at(OBJECT_PATH, screen_share.backend()?)?
             .build()
             .context("failed to start the Shakkei settings portal backend")?;
+        screen_share.watch_frontend(conn.inner());
         if self.inner.connection.set(conn).is_err() {
             warn!("settings portal backend started concurrently; keeping the first connection");
         }

@@ -10,7 +10,7 @@ Server and client are always the same version.
 |---|---|---|
 | `shakkei-codec` | Pixels in, packets out, and back | Wayland, the network, windows, the settings file |
 | `shakkei-proto` | What server and client say to each other; file transfer, settings, tracing | the codec, Smithay |
-| `shakkei-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows |
+| `shakkei-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake, and asking which window to share. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows (more than their ids and names) |
 | `shakkei-server` | The compositor, the session around it, and sending | the client |
 | `shakkei-client` | Local windows, input, and receiving | the server, Smithay |
 
@@ -47,6 +47,11 @@ A part that cannot say in a line what it must not know is a module, not a crate.
   (`display`), and has that one's session: `session` is its loop, `bus` and `forward` are the
   way out, `inbox` the way in. `messages` is what is the same on both sides.
 - `video/` sends the pictures of windows and popups, each on a stream of its own.
+- Sharing a window in a call stays inside the session: the portal (`shakkei-desktop`'s `share`)
+  asks the user with a small program of its own, `shakkei-share`, and the compositor's `share`
+  draws the window it is told into a PipeWire stream. That happens on the compositor's thread,
+  which has the windows, after their pictures went to the encoder. A share ends when either side
+  lets go of what joins them.
 - At the end the hosted password store goes first, then the compositor with the apps' display,
   then what the session put on the user's computer, and the connections last.
 

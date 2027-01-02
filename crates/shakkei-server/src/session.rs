@@ -185,7 +185,7 @@ impl SessionGuard {
         desktop.serve(&dbus_address);
         if let Err(err) = SETTINGS_PORTAL
             .get_or_init(Default::default)
-            .serve(&dbus_address)
+            .serve(&dbus_address, &desktop.screen_share)
         {
             warn!(error = %err, "settings portal backend not started");
         }
