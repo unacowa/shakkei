@@ -14,7 +14,7 @@ use crate::smart_tile::format::{
     MODE_DCT_INTER, MODE_DCT_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA, MODE_FLAG_MV,
     PLANE_MODE_CBP, PLANE_MODE_DENSE, PLANE_MODE_ZERO, TILE_SIZE,
 };
-use crate::smart_tile::pixels::sync_stale_tiles;
+use crate::smart_tile::pixels::{copy_bytes, outgrows_cache, sync_stale_tiles};
 use crate::smart_tile::planes::Grid;
 
 /// Read the mask of a tile that only changes in some of its 16x16 blocks.
@@ -207,6 +207,7 @@ impl PendingTiles {
         tiles: std::ops::Range<usize>,
         cols: usize,
         stride: usize,
+        bypass: bool,
     ) {
         let tile = TILE_SIZE as usize;
         let top = tiles.start / cols * tile;
@@ -226,7 +227,7 @@ impl PendingTiles {
                     - dy as isize * stride as isize
                     - dx as isize * 4;
                 let src = src as usize;
-                row[from..to].copy_from_slice(&prev[src..src + to - from]);
+                copy_bytes(&mut row[from..to], &prev[src..src + to - from], bypass);
             }
         }
     }
@@ -246,7 +247,14 @@ impl PendingTiles {
         let band = TILE_SIZE as usize * stride;
         let top = tidx / cols * band;
         let end = (top + band).min(bgra.len());
-        self.copy_row(&mut bgra[top..end], prev, tidx..tidx + 1, cols, stride);
+        self.copy_row(
+            &mut bgra[top..end],
+            prev,
+            tidx..tidx + 1,
+            cols,
+            stride,
+            false,
+        );
         self.tiles[tidx] = PendingTile::Done;
     }
 
@@ -281,9 +289,12 @@ impl PendingTiles {
         for (tidx, ..) in &self.later {
             decodes[tidx / cols] = true;
         }
+        let bypass = outgrows_cache(bgra.len());
         let this = &*self;
         let finish_band = |(ty, band, copy): (usize, &mut [u8], Option<&mut [u8]>)| {
-            this.copy_row(band, prev, ty * cols..(ty + 1) * cols, cols, stride);
+            // What is read again right away is better kept in the cache.
+            let once = bypass && copy.is_none() && !decodes[ty];
+            this.copy_row(band, prev, ty * cols..(ty + 1) * cols, cols, stride, once);
             for &(tidx, pos, kind) in &this.later {
                 if tidx / cols == ty {
                     let decoded = decode_later_tile(packet, prev, band, tidx, pos, kind);
@@ -293,8 +304,7 @@ impl PendingTiles {
                 }
             }
             if let Some(copy) = copy {
-                // While the band is still in the cache.
-                copy.copy_from_slice(band);
+                copy_bytes(copy, band, bypass);
             }
         };
         let bands = bgra.chunks_mut(band_bytes).enumerate().map(|(ty, band)| {

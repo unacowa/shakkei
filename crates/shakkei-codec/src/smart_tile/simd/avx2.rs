@@ -52,6 +52,31 @@ fn store_bytes(v: &mut [u8], at: usize, x: __m256i) {
     unsafe { _mm256_storeu_si256(v.as_mut_ptr().cast(), x) }
 }
 
+/// `dst.copy_from_slice(src)` past the cache: the lines of `dst` are written without being read
+/// first, and do not stay.
+#[target_feature(enable = "avx2")]
+pub(crate) fn copy_streamed(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    let head = dst.as_ptr().align_offset(64).min(dst.len());
+    let (dst_head, dst) = dst.split_at_mut(head);
+    let (src_head, src) = src.split_at(head);
+    dst_head.copy_from_slice(src_head);
+    let (lines, dst_tail) = dst.as_chunks_mut::<64>();
+    let (src_lines, src_tail) = src.as_chunks::<64>();
+    for (to, from) in lines.iter_mut().zip(src_lines) {
+        let (a, b) = (load_bytes(from, 0), load_bytes(from, 32));
+        let to = to.as_mut_ptr().cast::<__m256i>();
+        // SAFETY: `to` is 64 bytes to write, aligned by `head`.
+        unsafe {
+            _mm256_stream_si256(to, a);
+            _mm256_stream_si256(to.add(1), b);
+        }
+    }
+    // Streamed stores are not ordered with the later ones that tell other threads about them.
+    _mm_sfence();
+    dst_tail.copy_from_slice(src_tail);
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 fn transpose_8x8_epi32(

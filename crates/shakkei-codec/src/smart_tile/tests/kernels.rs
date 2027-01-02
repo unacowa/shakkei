@@ -29,12 +29,26 @@ use crate::smart_tile::format::{FLAG_FRAME_MV, FLAG_PREV_REF, PACKET_VERSION, TI
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::gpu;
 use crate::smart_tile::loop_filter::deblock_and_sao_plane;
-use crate::smart_tile::pixels::{xor_decode_row, xor_encode_row};
+use crate::smart_tile::pixels::{copy_bytes, xor_decode_row, xor_encode_row};
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 use crate::smart_tile::{apply_test_overrides, simd};
 
 #[test]
+#[test]
+fn copies_past_the_cache_are_exact_at_any_alignment() {
+    let src: Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    for len in [0, 1, 63, 64, 65, 200, 900] {
+        for (from, to) in [(0, 0), (1, 0), (0, 1), (16, 48), (33, 63)] {
+            let mut dst = vec![0; src.len()];
+            copy_bytes(&mut dst[to..to + len], &src[from..from + len], true);
+            assert_eq!(dst[to..to + len], src[from..from + len]);
+            let outside = dst[..to].iter().chain(&dst[to + len..]);
+            assert!(outside.copied().all(|b| b == 0));
+        }
+    }
+}
+
 fn simd_kernels_match_scalar_bit_for_bit() {
     let mut rng = 0x853c_49e6_748f_ea9bu64;
     let mut next_u32 = || -> u32 {

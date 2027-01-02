@@ -89,6 +89,28 @@ pub(super) fn resize_bgra_preserve_overlap(
     out
 }
 
+/// Whether copying a frame of `len` bytes leaves nothing of its start in the cache, as the frame
+/// and its copy go through it. Then the copy may as well bypass it, which spares reading what is
+/// about to be overwritten. `memcpy` does so too, but sees only one row at a time.
+pub(super) fn outgrows_cache(len: usize) -> bool {
+    static CACHE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let size = || {
+        let size =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size").ok()?;
+        let kib: usize = size.trim().strip_suffix('K')?.parse().ok()?;
+        Some(kib * 1024)
+    };
+    CACHE.get_or_init(size).is_some_and(|cache| len * 2 > cache)
+}
+
+/// `dst.copy_from_slice(src)`, past the cache if `bypass`.
+pub(super) fn copy_bytes(dst: &mut [u8], src: &[u8], bypass: bool) {
+    if bypass {
+        try_avx2!(copy_streamed(dst, src));
+    }
+    dst.copy_from_slice(src);
+}
+
 /// `dst.copy_from_slice(src)` on the codec pool, for whole frames.
 pub fn copy_frame(dst: &mut [u8], src: &[u8]) {
     assert_eq!(dst.len(), src.len());
