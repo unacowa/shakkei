@@ -189,6 +189,8 @@ pub(super) enum PendingTile {
     Moved,
     /// Unchanged, except for what `PendingTiles::later` adds.
     Later,
+    /// What `PendingTiles::later` holds for it replaces all of it, without reading it.
+    Replaced,
     Done,
 }
 
@@ -214,7 +216,7 @@ impl PendingTiles {
                 let (dx, dy) = match run[0] {
                     PendingTile::Unchanged | PendingTile::Later => (0, 0),
                     PendingTile::Moved => self.mv,
-                    PendingTile::Done => continue,
+                    PendingTile::Replaced | PendingTile::Done => continue,
                 };
                 let src = (top + py) as isize * stride as isize + from as isize
                     - dy as isize * stride as isize

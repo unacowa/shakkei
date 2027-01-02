@@ -87,7 +87,11 @@ impl SmartTileDecoder {
             self.spectral_cache.remove(&tidx)
         };
 
-        if mode.base == MODE_INTRABC || pending.tiles.get(tidx) == Some(&PendingTile::Later) {
+        let is_later = matches!(
+            pending.tiles.get(tidx),
+            Some(PendingTile::Later | PendingTile::Replaced)
+        );
+        if mode.base == MODE_INTRABC || is_later {
             // Reads other tiles, or the tile came before.
             pending.finish(bgra, prev, packet, None)?;
         } else if !pending.tiles.is_empty() {
@@ -95,7 +99,12 @@ impl SmartTileDecoder {
                 .then(|| end_of_batch_tile(raw, reader.pos, mode.bits, packet.has_tile_aq, tw, th));
             if let Some(end) = batch_end.flatten() {
                 let start = reader.pos - 5;
-                pending.tiles[tidx] = PendingTile::Later;
+                // Without a motion vector, it is predicted from what it holds.
+                pending.tiles[tidx] = if mode.is_inter() && !mode.moved() {
+                    PendingTile::Later
+                } else {
+                    PendingTile::Replaced
+                };
                 pending.later.push((tidx, start, LaterTile::Batch { end }));
                 reader.pos = end;
                 return Ok(done);
