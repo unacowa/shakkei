@@ -1,28 +1,16 @@
-//! Asks the user which window to share (see `shakkei_desktop::share`): the question comes on
-//! standard input, and the id of the window goes to standard output. Ending without one is a no.
-
-#![warn(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unwrap_used
-)]
+//! Asks the user which window to share.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use anyhow::{Context, Result};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
-use shakkei_desktop::share::{Question, Window};
+use shakkei_desktop::share::Window;
 use shakkei_proto::WindowId;
 
-/// The app id of its window, which the icon goes by.
-const APP_ID: &str = "io.github.unacowa.Shakkei";
+use crate::MARGIN;
+
 const ICON_SIZE: i32 = 32;
-const MARGIN: i32 = 12;
 
 struct Texts {
     title: &'static str,
@@ -52,27 +40,13 @@ const JAPANESE: Texts = Texts {
     share: "共有",
 };
 
-fn main() -> Result<()> {
-    let question: Question =
-        serde_json::from_reader(std::io::stdin()).context("no question on standard input")?;
-    glib::set_prgname(Some(APP_ID));
-    gtk4::init().context("no display")?;
-    if let Some(id) = ask(&question) {
-        println!("{id}");
-    }
-    Ok(())
-}
-
-/// Show the question until the user has decided.
-fn ask(question: &Question) -> Option<WindowId> {
-    let japanese = glib::language_names()
-        .first()
-        .is_some_and(|name| name.starts_with("ja"));
+/// Ask, for the app `app_id`, until the user has decided.
+pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<WindowId> {
     let texts = if japanese { &JAPANESE } else { &ENGLISH };
     let apps = gio::AppInfo::all();
 
-    let asking = app_info(&apps, &question.app_id).map(|app| app.display_name().to_string());
-    let asking = asking.or_else(|| Some(question.app_id.clone()).filter(|id| !id.is_empty()));
+    let asking = app_info(&apps, app_id).map(|app| app.display_name().to_string());
+    let asking = asking.or_else(|| Some(app_id.to_owned()).filter(|id| !id.is_empty()));
     let asking = asking.as_deref().unwrap_or(texts.unknown_app);
     let heading = gtk4::Label::builder()
         .label(format!("{}{asking}{}", texts.asks.0, texts.asks.1))
@@ -86,7 +60,7 @@ fn ask(question: &Question) -> Option<WindowId> {
         .css_classes(["boxed-list"])
         .build();
     list.set_placeholder(Some(&gtk4::Label::new(Some(texts.no_windows))));
-    for window in &question.windows {
+    for window in windows {
         list.append(&row(window, &apps));
     }
     let scrolled = gtk4::ScrolledWindow::builder()
@@ -95,11 +69,7 @@ fn ask(question: &Question) -> Option<WindowId> {
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .build();
 
-    let content = gtk4::Box::new(gtk4::Orientation::Vertical, MARGIN);
-    content.set_margin_top(MARGIN);
-    content.set_margin_bottom(MARGIN);
-    content.set_margin_start(MARGIN);
-    content.set_margin_end(MARGIN);
+    let content = crate::column();
     content.append(&heading);
     content.append(&scrolled);
 
@@ -122,7 +92,7 @@ fn ask(question: &Question) -> Option<WindowId> {
 
     let main_loop = glib::MainLoop::new(None, false);
     let picked = Rc::new(Cell::new(None));
-    let ids: Vec<WindowId> = question.windows.iter().map(|w| w.id).collect();
+    let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
     let pick = {
         let (picked, dialog) = (Rc::clone(&picked), dialog.clone());
         move |row: Option<gtk4::ListBoxRow>| {

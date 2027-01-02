@@ -50,8 +50,9 @@ A part that cannot say in a line what it must not know is a module, not a crate.
 - Sharing a window in a call stays inside the session: the portal (`shakkei-desktop`'s `share`)
   asks the user with a small program of its own, `shakkei-share`, and the compositor's `share`
   draws the window it is told into a PipeWire stream. That happens on the compositor's thread,
-  which has the windows, after their pictures went to the encoder. A share ends when either side
-  lets go of what joins them.
+  which has the windows, after their pictures went to the encoder, and on the GPU, which it does not
+  wait for. A share ends when either side lets go of what joins them, or when the `shakkei-share`
+  that shows it ends: nothing is shared that the user could not stop.
 - At the end the hosted password store goes first, then the compositor with the apps' display,
   then what the session put on the user's computer, and the connections last.
 

@@ -1,6 +1,7 @@
 //! The session's `org.freedesktop.impl.portal.ScreenCast`: an app asks to see a window, the user
 //! picks one in `shakkei-share`, a program shown like any other app of the session, and the app
-//! gets a `PipeWire` stream of it.
+//! gets a `PipeWire` stream of it. As long as that is there, `shakkei-share` shows that it is, and
+//! lets the user end it.
 //!
 //! What the windows are, and the streams of them, is the business of whoever takes the
 //! [`Request`]s. A share goes on while its client is away, but none starts then, as nobody could
@@ -35,13 +36,14 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use shakkei_proto::WindowId;
 use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Structure, Value};
 
-/// The program that asks the user, next to the server's own.
-const PICKER: &str = "shakkei-share";
+/// The program that talks with the user, next to the server's own.
+const PROGRAM: &str = "shakkei-share";
 const VERSION: u32 = 6;
 /// Of `AvailableSourceTypes`.
 const SOURCE_MONITOR: u32 = 1;
@@ -72,13 +74,18 @@ pub struct Window {
     pub app_id: String,
 }
 
-/// What [`PICKER`] reads on its standard input, as JSON. It writes the id of the window the user
-/// picked, or nothing.
+/// What [`PROGRAM`] is there for: the first line of its standard input, as JSON.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Question {
-    /// Who asks, empty if unknown.
-    pub app_id: String,
-    pub windows: Vec<Window>,
+pub enum Question {
+    /// Which window? It writes the id of the one the user picked, or nothing.
+    Pick {
+        /// Who asks, empty if unknown.
+        app_id: String,
+        windows: Vec<Window>,
+    },
+    /// Show that this window is shared. It ends when the user ends the share, or when its
+    /// standard input does, as the share is over.
+    Sharing { title: String },
 }
 
 /// A `PipeWire` stream that apps can connect to.
@@ -347,27 +354,37 @@ impl ScreenShare {
         tokio::time::timeout(START_TIMEOUT, answer).await.ok()?.ok()
     }
 
-    /// Let the user pick a window for the app `app_id`. Dropping this takes the question back.
-    async fn pick_window(&self, app_id: String) -> Result<Option<WindowId>> {
+    async fn windows(&self) -> Result<Vec<Window>> {
         let windows = self.ask(|reply| Request::Windows { reply }).await;
-        let windows = windows.context("the compositor did not answer")?;
-        let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
-        let question = serde_json::to_vec(&Question { app_id, windows })?;
+        windows.context("the compositor did not answer")
+    }
 
-        let path = picker_path().context("the picker is not installed")?;
+    /// [`PROGRAM`], as an app of the session.
+    fn program(&self) -> Result<Command> {
+        let path = program_path().with_context(|| format!("{PROGRAM} is not installed"))?;
         let mut command = std::process::Command::new(path);
         if let Some(windows) = self.0.windows.get() {
             (windows.session_env)(&mut command);
         }
-        let mut picker = tokio::process::Command::from(command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("the picker did not start")?;
-        if let Some(mut stdin) = picker.stdin.take() {
-            stdin.write_all(&question).await?;
-        }
+        Ok(command.into())
+    }
+
+    /// Show the user that `window_id` is shared, until the input returned with it is dropped.
+    async fn show_sharing(&self, window_id: WindowId) -> Result<(Child, ChildStdin)> {
+        let windows = self.windows().await?;
+        let window = windows.into_iter().find(|window| window.id == window_id);
+        let title = window.context("the window is gone")?.title;
+        start(self.program()?, &Question::Sharing { title }).await
+    }
+
+    /// Let the user pick a window for the app `app_id`. Dropping this takes the question back.
+    async fn pick_window(&self, app_id: String) -> Result<Option<WindowId>> {
+        let windows = self.windows().await?;
+        let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
+        let mut command = self.program()?;
+        command.stdout(Stdio::piped()).kill_on_drop(true);
+        let (picker, stdin) = start(command, &Question::Pick { app_id, windows }).await?;
+        drop(stdin);
         let answer = picker.wait_with_output().await?.stdout;
         let picked = String::from_utf8_lossy(&answer).trim().parse().ok();
         Ok(picked.filter(|id| ids.contains(id)))
@@ -412,6 +429,15 @@ impl ScreenShare {
             let _ = reply.send(Err(FAILED));
             return;
         };
+        // Nothing is shared that the user could not end.
+        let (mut sign, _input) = match self.show_sharing(window_id).await {
+            Ok(sign) => sign,
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "cannot show that a window is shared");
+                let _ = reply.send(Err(FAILED));
+                return;
+            }
+        };
         let token = selection.persist.then(new_token).flatten();
         let grant = token.map(|token| Grant { token, window_id });
         if !self.state().shared(&path, grant.clone()) {
@@ -425,9 +451,16 @@ impl ScreenShare {
         );
         let _ = reply.send(Ok((node, grant)));
 
-        // An error is the end of the stream.
-        let _ = window_gone.wait_for(|gone| *gone).await;
-        info!("a share ends, as its window or its stream is gone");
+        tokio::select! {
+            // An error is the end of the stream.
+            _ = window_gone.wait_for(|gone| *gone) => {
+                info!("a share ends, as its window or its stream is gone");
+            }
+            status = sign.wait() => {
+                let by_user = status.is_ok_and(|status| status.success());
+                info!(by_user, "a share ends, as nothing shows it any more");
+            }
+        }
         // Without this the app would show the last picture forever.
         let _ = conn
             .emit_signal(None::<()>, &path, SESSION_INTERFACE, "Closed", &())
@@ -435,6 +468,19 @@ impl ScreenShare {
         // On another task: this one ends with the session.
         tokio::spawn(async move { self.end(&conn, &path).await });
     }
+}
+
+/// Start [`PROGRAM`] with `question`. Its input ends with what is returned.
+async fn start(mut command: Command, question: &Question) -> Result<(Child, ChildStdin)> {
+    let mut program = command
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("{PROGRAM} did not start"))?;
+    let mut input = program.stdin.take().context("no standard input")?;
+    let mut question = serde_json::to_vec(question)?;
+    question.push(b'\n');
+    input.write_all(&question).await?;
+    Ok((program, input))
 }
 
 /// One that no other app can guess.
@@ -445,9 +491,9 @@ fn new_token() -> Option<String> {
     (filled == bytes.len()).then(|| format!("{:032x}", u128::from_ne_bytes(bytes)))
 }
 
-/// The installed picker.
-fn picker_path() -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?.with_file_name(PICKER);
+/// Where [`PROGRAM`] is installed.
+fn program_path() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name(PROGRAM);
     path.is_file().then_some(path)
 }
 
@@ -599,7 +645,7 @@ impl Backend {
 
     #[zbus(property)]
     fn available_source_types(&self) -> u32 {
-        if picker_path().is_some() {
+        if program_path().is_some() {
             SOURCE_WINDOW
         } else {
             0

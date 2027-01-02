@@ -61,8 +61,8 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-`shakkei-share`, which `shakkei-server` starts from its own directory to ask which window to share,
-is part of `shakkei-desktop` and needs GTK4. Without it remote apps cannot share windows. The Nix
+`shakkei-share`, which `shakkei-server` starts from its own directory to ask which window to share
+and to show that one is, is part of `shakkei-desktop` and needs GTK4. Without it remote apps cannot share windows. The Nix
 build of the server does not include it yet.
 
 `shakkei-codec` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
@@ -184,7 +184,8 @@ org.freedesktop.impl.portal.ScreenCast=shakkei;
 ```
 
 An app that asks to share gets the one window you pick, with its menus and nothing that lies over
-it. The share goes on while the client is away, and ends with the window.
+it. Meanwhile there is an icon in the tray; a click on it shows which window it is and a button that
+ends the share. The share goes on while the client is away, and ends with the window.
 
 ### Security model
 
