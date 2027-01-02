@@ -1,8 +1,8 @@
 //! Puts the surfaces of a window together into the picture clients are sent.
 
-use crate::downscale::BoxDownscaler;
 use std::sync::Arc;
 
+use shakkei_codec::downscale::{scaled_size, BoxDownscaler};
 use shakkei_proto::{FrameRect, WindowId};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -15,7 +15,6 @@ use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData};
 use tracing::{debug, info, warn};
 
 use crate::damage::{DamageRect, FrameDamage};
-use crate::downscale::scaled_size;
 use crate::gpu::{CompositeLayer, FramePixels};
 use crate::windows::{self};
 
@@ -339,12 +338,12 @@ impl AppState {
             .and_then(|i| Arc::try_unwrap(self.downscale.pool.swap_remove(i)).ok())
             .unwrap_or_else(|| vec![0u8; len]);
 
-        match (prev, damage) {
-            (Some(FramePixels::Cpu(prev)), FrameDamage::Rects(rects)) if prev.len() == len => {
+        match (prev, damage.clipped_rects(out.0, out.1)) {
+            (Some(FramePixels::Cpu(prev)), Some(rects)) if prev.len() == len => {
                 buf.copy_from_slice(prev);
                 self.downscale
                     .scaler
-                    .downscale_rects(&src, src_size, &mut buf, out, rects);
+                    .downscale_rects(&src, src_size, &mut buf, out, &rects);
             }
             _ => self
                 .downscale

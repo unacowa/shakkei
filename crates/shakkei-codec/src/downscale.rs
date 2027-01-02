@@ -5,7 +5,8 @@
 //! their colour. The filter is separable: source rows are weighted into a 16-bit accumulator row
 //! (which vectorizes on baseline x86-64), which is then weighted across columns.
 
-use smithay::utils::{Physical, Rectangle};
+/// `x`, `y`, width and height.
+type Rect = (u32, u32, u32, u32);
 
 /// Fixed-point bits of the vertical weights: `255 << Y_BITS` fits the `u16` accumulator.
 const Y_BITS: u32 = 8;
@@ -98,7 +99,7 @@ impl BoxDownscaler {
         dst: &mut [u8],
         (dst_w, dst_h): (u32, u32),
     ) {
-        let full = Rectangle::from_size((dst_w as i32, dst_h as i32).into());
+        let full = (0, 0, dst_w, dst_h);
         self.downscale_rects(src, (src_w, src_h), dst, (dst_w, dst_h), &[full]);
     }
 
@@ -110,7 +111,7 @@ impl BoxDownscaler {
         (src_w, src_h): (u32, u32),
         dst: &mut [u8],
         (dst_w, dst_h): (u32, u32),
-        rects: &[Rectangle<i32, Physical>],
+        rects: &[Rect],
     ) {
         assert!(dst_w > 0 && dst_h > 0 && dst_w <= src_w && dst_h <= src_h);
         let src_stride = src_w as usize * 4;
@@ -140,7 +141,7 @@ impl BoxDownscaler {
         src_stride: usize,
         dst: &mut [u8],
         dst_size: (u32, u32),
-        rects: &[Rectangle<i32, Physical>],
+        rects: &[Rect],
     ) {
         self.filter_rects(src, src_stride, dst, dst_size, rects);
     }
@@ -152,13 +153,13 @@ impl BoxDownscaler {
         src_stride: usize,
         dst: &mut [u8],
         (dst_w, dst_h): (u32, u32),
-        rects: &[Rectangle<i32, Physical>],
+        rects: &[Rect],
     ) {
         let dst_stride = dst_w as usize * 4;
-        let frame = Rectangle::<i32, Physical>::from_size((dst_w as i32, dst_h as i32).into());
-        for rect in rects.iter().filter_map(|r| r.intersection(frame)) {
-            let (x0, x1) = (rect.loc.x as usize, (rect.loc.x + rect.size.w) as usize);
-            let (y0, y1) = (rect.loc.y as usize, (rect.loc.y + rect.size.h) as usize);
+        for &(x, y, w, h) in rects {
+            let end = |from: u32, len: u32, max: u32| from.saturating_add(len).min(max) as usize;
+            let (x0, x1) = (x as usize, end(x, w, dst_w));
+            let (y0, y1) = (y as usize, end(y, h, dst_h));
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -410,14 +411,17 @@ mod tests {
         let full = downscale(&src, sw, sh, dw, dh);
         let mut out = vec![7u8; (dw * dh * 4) as usize];
         let rects = [
-            Rectangle::new((3, 4).into(), (5, 6).into()),
-            Rectangle::new((25, 20).into(), (10, 10).into()), // clipped at the edge
+            (3, 4, 5, 6),
+            (25, 20, 10, 10), // clipped at the edge
         ];
         BoxDownscaler::default().downscale_rects(&src, (sw, sh), &mut out, (dw, dh), &rects);
-        for y in 0..dh as i32 {
-            for x in 0..dw as i32 {
-                let i = ((y * dw as i32 + x) * 4) as usize;
-                let inside = rects.iter().any(|r| r.contains((x, y)));
+        for y in 0..dh {
+            for x in 0..dw {
+                let i = ((y * dw + x) * 4) as usize;
+                let within = |at: u32, from: u32, len: u32| (from..from + len).contains(&at);
+                let inside = rects
+                    .iter()
+                    .any(|r| within(x, r.0, r.2) && within(y, r.1, r.3));
                 let want = if inside {
                     &full[i..i + 4]
                 } else {

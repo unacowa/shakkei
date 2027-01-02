@@ -21,6 +21,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use calloop::generic::Generic;
 use calloop::{Interest, Mode, PostAction};
+use shakkei_codec::downscale::BoxDownscaler;
 use shakkei_desktop::share::{Node, Request, Window, WindowPicture};
 use shakkei_proto::WindowId;
 use smithay::reexports::wayland_server::Resource;
@@ -28,7 +29,6 @@ use smithay::utils::{Physical, Point, Rectangle};
 use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
-use crate::downscale::BoxDownscaler;
 use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
 use crate::share::{Drawing, PipeWire, Pointer, PointerImage, SharedPicture, Target, WindowStream};
 use crate::windows::{Event, Frame, Ledger};

@@ -1942,7 +1942,12 @@ mod tests {
         let got = scaled.read_to_cpu_bgra().expect("read downscaled frame");
 
         let mut want = vec![0u8; (dw * dh * 4) as usize];
-        crate::downscale::BoxDownscaler::default().downscale(&src, (sw, sh), &mut want, (dw, dh));
+        shakkei_codec::downscale::BoxDownscaler::default().downscale(
+            &src,
+            (sw, sh),
+            &mut want,
+            (dw, dh),
+        );
         let worst = got
             .iter()
             .zip(&want)

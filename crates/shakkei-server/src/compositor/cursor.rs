@@ -1,12 +1,12 @@
 //! The cursors clients show over the windows: the pointer's, and those of tablet tools.
 
+use shakkei_codec::downscale::BoxDownscaler;
 use shakkei_proto::MAX_CURSOR_DIM;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::compositor::with_states;
 
-use crate::downscale::BoxDownscaler;
 use crate::share::{PointerImage, MAX_POINTER};
 
 use super::events::CompositorEvent;

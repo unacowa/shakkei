@@ -5,6 +5,7 @@
 //! live here and share their arithmetic.
 
 pub mod camera;
+pub mod downscale;
 mod h264;
 mod pool;
 pub mod smart_tile;

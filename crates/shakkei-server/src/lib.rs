@@ -7,7 +7,6 @@ pub mod audio;
 pub mod camera;
 pub mod compositor;
 pub mod damage;
-pub mod downscale;
 #[cfg(test)]
 mod gbm;
 pub mod gpu;
