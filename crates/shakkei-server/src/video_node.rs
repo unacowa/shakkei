@@ -1,4 +1,4 @@
-//! What the session's video nodes in `PipeWire`, cameras and shared windows, have in common.
+//! What the session's video nodes in `PipeWire`, cameras and what is shared, have in common.
 
 use anyhow::Result;
 use pipewire::spa::param::ParamType;

@@ -3,9 +3,12 @@
 //! gets a `PipeWire` stream of it. As long as that is there, `shakkei-share` shows that it is, and
 //! lets the user end it.
 //!
+//! An app that asks for a whole screen gets that of the client, as the session has none. There
+//! the client's own desktop asks the user, shows that the screen is shared, and ends it.
+//!
 //! What the windows are, and the streams of them, is the business of whoever takes the
-//! [`Request`]s. A share goes on while its client is away, but none starts then, as nobody could
-//! pick.
+//! [`Request`]s, and that of the screen of whoever takes the [`ScreenRequest`]s. A share goes on
+//! while its client is away, but none starts then, as nobody could pick.
 //!
 //! Apps ask twice for what the user sees as one share: for a preview, and for the real thing.
 //! The second time they bring the `restore_data` of the first, which for [`RESTORE_TIME`] after
@@ -158,6 +161,18 @@ pub enum Request {
     },
 }
 
+/// Share the client's screen. `started` is dropped if the user refuses, or if there is no screen to
+/// be had. The user is asked, and the screen shared, until nobody listens to `ended` any more.
+#[derive(Debug)]
+pub struct ScreenRequest {
+    /// The pictures show the pointer.
+    pub with_pointer: bool,
+    pub started: oneshot::Sender<Node>,
+    /// Becomes true when the user ended it, and is dropped with the stream, as in
+    /// [`Request::Start`].
+    pub ended: watch::Sender<bool>,
+}
+
 /// The answers to [`Request`]s, and how to start a program in the session.
 struct Windows {
     ask: Box<dyn Fn(Request) + Send + Sync>,
@@ -172,6 +187,7 @@ pub struct ScreenShare(Arc<Inner>);
 struct Inner {
     state: Mutex<State>,
     windows: OnceLock<Windows>,
+    ask_for_screen: OnceLock<Box<dyn Fn(ScreenRequest) + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -203,19 +219,58 @@ enum Stage {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Source {
+    #[default]
+    Window,
+    Screen,
+}
+
 /// What an app asked for with `SelectSources`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Selection {
+    source: Source,
     with_pointer: bool,
     persist: bool,
     /// The [`Grant::token`] it brought.
     token: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Grant {
     token: String,
-    window_id: WindowId,
+    what: Shared,
+}
+
+/// What the user chose to share.
+#[derive(Debug, Clone)]
+enum Shared {
+    Window(WindowId),
+    /// It stays open as long as this is there. To ask the client's desktop again would be to ask
+    /// the user again.
+    Screen(Stream),
+}
+
+/// A stream that is there.
+#[derive(Debug, Clone)]
+struct Stream {
+    node: Node,
+    /// Becomes true, or an error, when what it shows is gone.
+    gone: watch::Receiver<bool>,
+}
+
+impl Stream {
+    fn is_there(&self) -> bool {
+        self.gone.has_changed().is_ok() && !*self.gone.borrow()
+    }
+}
+
+/// A share that begins.
+struct Opened {
+    what: Shared,
+    stream: Stream,
+    /// What shows the user that it is there, if that is not the client's desktop.
+    sign: Option<(Child, ChildStdin)>,
 }
 
 /// Ends with what keeps it, and with it the picker or the stream.
@@ -262,12 +317,17 @@ impl State {
         }
     }
 
-    /// The window that `token` stands for. It does so once.
-    fn restore(&mut self, token: &str, now: Instant) -> Option<WindowId> {
+    /// Forget the shares that ended too long ago to go on with.
+    fn expire(&mut self, now: Instant) {
         self.ended
             .retain(|(_, at)| now.saturating_duration_since(*at) < RESTORE_TIME);
+    }
+
+    /// What `token` stands for. It does so once.
+    fn restore(&mut self, token: &str, now: Instant) -> Option<Shared> {
+        self.expire(now);
         let index = self.ended.iter().position(|(g, _)| g.token == token)?;
-        Some(self.ended.swap_remove(index).0.window_id)
+        Some(self.ended.swap_remove(index).0.what)
     }
 
     /// The stream is there. `false` if the session has ended meanwhile.
@@ -334,6 +394,11 @@ impl ScreenShare {
     ) {
         let ask = Box::new(ask);
         let _ = self.0.windows.set(Windows { ask, session_env });
+    }
+
+    /// Who answers [`ScreenRequest`]s from now on. Before this every one is refused.
+    pub fn connect_screen(&self, ask: impl Fn(ScreenRequest) + Send + Sync + 'static) {
+        let _ = self.0.ask_for_screen.set(Box::new(ask));
     }
 
     pub(crate) fn attach(&self, generation: u64) {
@@ -448,6 +513,76 @@ impl ScreenShare {
         Ok(picked.filter(|id| ids.contains(id)))
     }
 
+    /// Share a window: the one the user chose before, or the one to choose now. An error is the
+    /// portal's response.
+    async fn open_window(
+        &self,
+        app_id: String,
+        with_pointer: bool,
+        chosen: Option<WindowId>,
+    ) -> Result<Opened, u32> {
+        let picked = match chosen {
+            Some(window_id) => Some(window_id),
+            None => self.pick_window(app_id).await.map_err(|err| {
+                warn!(error = %format!("{err:#}"), "cannot ask which window to share");
+                FAILED
+            })?,
+        };
+        let Some(window_id) = picked else {
+            info!("the user shares no window");
+            return Err(CANCELLED);
+        };
+        let (ended, gone) = watch::channel(false);
+        let start = |started| Request::Start {
+            window_id,
+            with_pointer,
+            started,
+            ended,
+        };
+        let Some(node) = self.ask(start).await else {
+            warn!("no stream of the window to share");
+            return Err(FAILED);
+        };
+        // Nothing is shared that the user could not end.
+        let sign = self.show_sharing(window_id).await.map_err(|err| {
+            warn!(error = %format!("{err:#}"), "cannot show that a window is shared");
+            FAILED
+        })?;
+        Ok(Opened {
+            what: Shared::Window(window_id),
+            stream: Stream { node, gone },
+            sign: Some(sign),
+        })
+    }
+
+    /// Share the client's screen: the one that is still open, or the one the user chooses now.
+    async fn open_screen(&self, with_pointer: bool, open: Option<Stream>) -> Result<Opened, u32> {
+        let stream = match open.filter(Stream::is_there) {
+            Some(stream) => stream,
+            None => {
+                let (started, node) = oneshot::channel();
+                let (ended, gone) = watch::channel(false);
+                let ask = self.0.ask_for_screen.get().ok_or(FAILED)?;
+                ask(ScreenRequest {
+                    with_pointer,
+                    started,
+                    ended,
+                });
+                // The user may take as long as it takes.
+                let Ok(node) = node.await else {
+                    info!("the client shares no screen");
+                    return Err(CANCELLED);
+                };
+                Stream { node, gone }
+            }
+        };
+        Ok(Opened {
+            what: Shared::Screen(stream.clone()),
+            stream,
+            sign: None,
+        })
+    }
+
     /// Start to share for session `path`, tell `reply`, and stay until the share ends.
     async fn run(
         self,
@@ -455,66 +590,59 @@ impl ScreenShare {
         path: OwnedObjectPath,
         app_id: String,
         selection: Selection,
-        reply: oneshot::Sender<Result<(Node, Option<Grant>), u32>>,
+        reply: oneshot::Sender<Result<Results, u32>>,
     ) {
         let token = selection.token.as_deref();
-        let restored = token.and_then(|token| self.state().restore(token, Instant::now()));
-        let picked = match restored {
-            Some(window_id) => Some(window_id),
-            None => match self.pick_window(app_id).await {
-                Ok(picked) => picked,
-                Err(err) => {
-                    warn!(error = %format!("{err:#}"), "cannot ask which window to share");
-                    let _ = reply.send(Err(FAILED));
-                    return;
-                }
-            },
+        let before = token.and_then(|token| self.state().restore(token, Instant::now()));
+        let restored = before.is_some();
+        let with_pointer = selection.with_pointer;
+        let opened = match (selection.source, before) {
+            (Source::Window, Some(Shared::Window(window_id))) => {
+                self.open_window(app_id, with_pointer, Some(window_id))
+                    .await
+            }
+            (Source::Window, _) => self.open_window(app_id, with_pointer, None).await,
+            (Source::Screen, Some(Shared::Screen(stream))) => {
+                self.open_screen(with_pointer, Some(stream)).await
+            }
+            (Source::Screen, _) => self.open_screen(with_pointer, None).await,
         };
-        let Some(window_id) = picked else {
-            info!("the user shares no window");
-            let _ = reply.send(Err(CANCELLED));
-            return;
-        };
-        let (ended, mut window_gone) = watch::channel(false);
-        let start = |started| Request::Start {
-            window_id,
-            with_pointer: selection.with_pointer,
-            started,
-            ended,
-        };
-        let Some(node) = self.ask(start).await else {
-            warn!("no stream of the window to share");
-            let _ = reply.send(Err(FAILED));
-            return;
-        };
-        // Nothing is shared that the user could not end.
-        let (mut sign, _input) = match self.show_sharing(window_id).await {
-            Ok(sign) => sign,
-            Err(err) => {
-                warn!(error = %format!("{err:#}"), "cannot show that a window is shared");
-                let _ = reply.send(Err(FAILED));
+        let Opened { what, stream, sign } = match opened {
+            Ok(opened) => opened,
+            Err(response) => {
+                let _ = reply.send(Err(response));
                 return;
             }
         };
+        let Stream { node, mut gone } = stream;
         let token = selection.persist.then(new_token).flatten();
-        let grant = token.map(|token| Grant { token, window_id });
-        if !self.state().shared(&path, grant.clone()) {
+        let token_to_tell = token.clone();
+        let grant = token.map(|token| Grant { token, what });
+        if !self.state().shared(&path, grant) {
             return;
         }
         info!(
+            what = ?selection.source,
             width = node.width,
             height = node.height,
-            restored = restored.is_some(),
-            "sharing a window"
+            restored,
+            "sharing"
         );
-        let _ = reply.send(Ok((node, grant)));
+        let _ = reply.send(Ok(started(node, selection.source, token_to_tell)));
 
+        let (mut sign, _input) = sign.unzip();
+        let sign_ended = async {
+            match &mut sign {
+                Some(sign) => sign.wait().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             // An error is the end of the stream.
-            _ = window_gone.wait_for(|gone| *gone) => {
-                info!("a share ends, as its window or its stream is gone");
+            _ = gone.wait_for(|gone| *gone) => {
+                info!("a share ends, as what it shows or its stream is gone");
             }
-            status = sign.wait() => {
+            status = sign_ended => {
                 let by_user = status.is_ok_and(|status| status.success());
                 info!(by_user, "a share ends, as nothing shows it any more");
             }
@@ -559,10 +687,17 @@ fn program_path() -> Option<PathBuf> {
 fn selection(options: &HashMap<String, OwnedValue>) -> Option<Selection> {
     let number = |key| options.get(key).and_then(|v| u32::try_from(v).ok());
     let types = number("types").unwrap_or(SOURCE_MONITOR);
-    if types & SOURCE_WINDOW == 0 {
+    let source = if types & SOURCE_WINDOW != 0 {
+        // Also if the app would take either: a window shows less, and there is one question to
+        // answer instead of one for the kind and one for what of it.
+        Source::Window
+    } else if types & SOURCE_MONITOR != 0 {
+        Source::Screen
+    } else {
         return None;
-    }
+    };
     Some(Selection {
+        source,
         with_pointer: number("cursor_mode") == Some(CURSOR_METADATA),
         persist: number("persist_mode").unwrap_or_default() >= PERSIST_WHILE_RUNNING,
         token: options.get("restore_data").and_then(restore_token),
@@ -585,20 +720,24 @@ fn restore_token(data: &OwnedValue) -> Option<String> {
 
 type Results = HashMap<&'static str, Value<'static>>;
 
-/// The results of a `Start` that succeeded.
-fn started(node: Node, grant: Option<Grant>) -> Results {
+/// The results of a `Start` that succeeded. With `token` the app can go on with the share later.
+fn started(node: Node, source: Source, token: Option<String>) -> Results {
+    let source = match source {
+        Source::Window => SOURCE_WINDOW,
+        Source::Screen => SOURCE_MONITOR,
+    };
     let mut stream = HashMap::from([
         ("size", Value::from((node.width, node.height))),
-        ("source_type", Value::from(SOURCE_WINDOW)),
+        ("source_type", Value::from(source)),
     ]);
     if let Some(serial) = node.serial {
         stream.insert("pipewire-serial", Value::from(serial));
     }
     let mut results = HashMap::from([("streams", Value::from(vec![(node.id, stream)]))]);
     let mut persist_mode = 0u32;
-    if let Some(grant) = grant {
+    if let Some(token) = token {
         persist_mode = PERSIST_WHILE_RUNNING;
-        let token = Value::Value(Box::new(Value::from(grant.token)));
+        let token = Value::Value(Box::new(Value::from(token)));
         let data = (RESTORE_VENDOR, RESTORE_VERSION, token);
         results.insert("restore_data", Value::from(data));
     }
@@ -650,7 +789,7 @@ impl Backend {
         options: HashMap<String, OwnedValue>,
     ) -> (u32, Results) {
         let Some(selection) = selection(&options) else {
-            info!("an app asks for a whole screen, which cannot be shared");
+            info!("an app asks for something else than a window or a screen");
             return (FAILED, Results::new());
         };
         let selected = self.share.state().select(&session_handle, selection);
@@ -671,7 +810,7 @@ impl Backend {
             let Some(selection) = state.startable(&session_handle) else {
                 info!(
                     connected = state.client.is_some(),
-                    "a request to share a window is refused"
+                    "a request to share is refused"
                 );
                 return (FAILED, Results::new());
             };
@@ -696,7 +835,7 @@ impl Backend {
         let answer = started_or_not.await.unwrap_or(Err(CANCELLED));
         let _ = objects.remove::<RequestObject, _>(&handle).await;
         match answer {
-            Ok((node, grant)) => (SUCCESS, started(node, grant)),
+            Ok(results) => (SUCCESS, results),
             Err(response) => (response, Results::new()),
         }
     }
@@ -704,9 +843,9 @@ impl Backend {
     #[zbus(property)]
     fn available_source_types(&self) -> u32 {
         if program_path().is_some() {
-            SOURCE_WINDOW
+            SOURCE_MONITOR | SOURCE_WINDOW
         } else {
-            0
+            SOURCE_MONITOR
         }
     }
 
@@ -741,10 +880,12 @@ impl SessionObject {
         };
         // At once, as the app may go on with the share right after.
         self.share.state().close(&path, Some(Instant::now()));
-        let conn = conn.clone();
+        let (share, conn) = (self.share.clone(), conn.clone());
         // Not here: the object would wait for its own call to end.
         self.runtime.spawn(async move {
             let _ = conn.object_server().remove::<SessionObject, _>(&path).await;
+            tokio::time::sleep(RESTORE_TIME).await;
+            share.state().expire(Instant::now());
         });
     }
 
@@ -779,8 +920,16 @@ mod tests {
     }
 
     fn grant(token: &str, window_id: WindowId) -> Grant {
-        let token = token.into();
-        Grant { token, window_id }
+        let (token, what) = (token.into(), Shared::Window(window_id));
+        Grant { token, what }
+    }
+
+    /// The window that `token` brings back.
+    fn restored(state: &mut State, token: &str, now: Instant) -> Option<WindowId> {
+        state.restore(token, now).map(|what| match what {
+            Shared::Window(window_id) => window_id,
+            Shared::Screen(_) => panic!("a screen"),
+        })
     }
 
     /// A task that only ends when it is aborted.
@@ -865,28 +1014,63 @@ mod tests {
         let ended = |by_app| {
             let (mut state, _run) = asking("a");
             assert!(state.shared(&path("a"), Some(grant("token", 7))));
-            let running = state.restore("token", end);
+            let running = restored(&mut state, "token", end);
             assert_eq!(running, None, "the share has not ended");
             state.close(&path("a"), by_app);
             state
         };
         let in_time = end + RESTORE_TIME - Duration::from_millis(1);
         let mut state = ended(Some(end));
-        assert_eq!(state.restore("other", in_time), None);
-        assert_eq!(state.restore("token", in_time), Some(7));
-        assert_eq!(state.restore("token", in_time), None, "twice");
-        assert_eq!(ended(Some(end)).restore("token", end + RESTORE_TIME), None);
-        assert_eq!(ended(None).restore("token", end), None, "the window closed");
+        assert_eq!(restored(&mut state, "other", in_time), None);
+        assert_eq!(restored(&mut state, "token", in_time), Some(7));
+        assert_eq!(restored(&mut state, "token", in_time), None, "twice");
+        let (mut late, mut closed) = (ended(Some(end)), ended(None));
+        assert_eq!(restored(&mut late, "token", end + RESTORE_TIME), None);
+        assert_eq!(restored(&mut closed, "token", end), None, "window closed");
     }
 
     #[test]
-    fn only_requests_that_windows_answer_are_taken() {
-        let types = |types: u32| selection(&options(&[("types", types.into())]));
-        assert_eq!(selection(&options(&[])), None, "a monitor is the default");
-        assert_eq!(types(SOURCE_MONITOR), None);
-        assert_eq!(types(SOURCE_WINDOW), Some(Selection::default()));
-        let either = types(SOURCE_MONITOR | SOURCE_WINDOW);
-        assert_eq!(either, Some(Selection::default()));
+    fn an_app_gets_the_kind_it_asked_for_and_of_both_a_window() {
+        let source = |list: &[_]| selection(&options(list)).map(|s| s.source);
+        let types = |types: u32| source(&[("types", types.into())]);
+        assert_eq!(source(&[]), Some(Source::Screen), "the portal's default");
+        assert_eq!(types(SOURCE_MONITOR), Some(Source::Screen));
+        assert_eq!(types(SOURCE_WINDOW), Some(Source::Window));
+        assert_eq!(types(SOURCE_MONITOR | SOURCE_WINDOW), Some(Source::Window));
+        assert_eq!(types(4), None, "a virtual screen");
+    }
+
+    #[test]
+    fn a_screen_stays_open_only_as_long_as_the_app_may_go_on_with_it() {
+        let node = Node {
+            id: 5,
+            serial: None,
+            width: 7,
+            height: 8,
+        };
+        let (ended, gone) = watch::channel(false);
+        let what = Shared::Screen(Stream { node, gone });
+        let token = String::from("token");
+        let end = Instant::now();
+        let mut state = State {
+            ended: vec![(Grant { token, what }, end)],
+            ..State::default()
+        };
+        state.expire(end + RESTORE_TIME / 2);
+        assert!(!ended.is_closed());
+        let Some(Shared::Screen(stream)) = state.restore("token", end) else {
+            panic!("the screen is not open any more");
+        };
+        assert!(stream.is_there());
+        ended.send_replace(true);
+        assert!(!stream.is_there(), "the user ended it");
+
+        let (ended, gone) = watch::channel(false);
+        let what = Shared::Screen(Stream { node, gone });
+        let token = String::from("token");
+        state.ended.push((Grant { token, what }, end));
+        state.expire(end + RESTORE_TIME);
+        assert!(ended.is_closed());
     }
 
     #[test]
@@ -920,7 +1104,7 @@ mod tests {
             width: 7,
             height: 8,
         };
-        let mut results = started(node, Some(grant("token", 1)));
+        let mut results = started(node, Source::Window, Some("token".into()));
         // Not for longer than the app runs, even if it asked for that.
         assert_eq!(results["persist_mode"], Value::from(1u32));
         let data = results.remove("restore_data").unwrap();
@@ -931,13 +1115,14 @@ mod tests {
             ("restore_data", data),
         ];
         let expected = Selection {
+            source: Source::Window,
             with_pointer: true,
             persist: true,
             token: Some("token".into()),
         };
         assert_eq!(selection(&options(&again)), Some(expected));
 
-        let results = started(node, None);
+        let results = started(node, Source::Screen, None);
         assert_eq!(results["persist_mode"], Value::from(0u32));
         assert!(!results.contains_key("restore_data"));
         for (vendor, version) in [("KDE", 1u32), (RESTORE_VENDOR, 2)] {

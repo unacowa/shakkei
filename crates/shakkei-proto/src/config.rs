@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use toml::{Table, Value};
 
+use crate::screen::MAX_SCREEN_SIDE;
 use crate::StreamLimits;
 
 /// Whose activity keeps the user from counting as away in the apps of a session.
@@ -177,6 +178,11 @@ pub struct Client {
     pub transfer_limit_mbs: u32,
     /// Let apps of the session use the cameras of this computer.
     pub camera: bool,
+    /// Let apps of the session ask to share the screen of this computer. Its desktop asks the
+    /// user each time.
+    pub share_screen: bool,
+    /// The longest side of the pictures of a shared screen, in pixels.
+    pub max_screen_side: u32,
 }
 
 impl Client {
@@ -226,6 +232,9 @@ impl Config {
             stream_limit_mbs: 0,
             transfer_limit_mbs: 0,
             camera: false,
+            share_screen: false,
+            // Much less work than 3840, and small text is still sharp, unlike at 1920.
+            max_screen_side: 2560,
         },
     };
 }
@@ -545,6 +554,8 @@ fn parse(
         stream_limit_mbs: s.number("stream_limit_mbs", d.stream_limit_mbs, 0..=10_000),
         transfer_limit_mbs: s.number("transfer_limit_mbs", d.transfer_limit_mbs, 0..=10_000),
         camera: s.switch("camera", d.camera, None),
+        share_screen: s.switch("share_screen", d.share_screen, None),
+        max_screen_side: s.number("max_screen_side", d.max_screen_side, 640..=MAX_SCREEN_SIDE),
     };
     drop(s);
 
@@ -638,6 +649,8 @@ mod tests {
             stream_limit_mbs = 5
             transfer_limit_mbs = 2
             camera = true
+            share_screen = true
+            max_screen_side = 1920
             "#,
             &[],
         );
@@ -670,6 +683,8 @@ mod tests {
                     stream_limit_mbs: 5,
                     transfer_limit_mbs: 2,
                     camera: true,
+                    share_screen: true,
+                    max_screen_side: 1920,
                 },
             }
         );
@@ -836,6 +851,7 @@ mod tests {
             let mut config = loaded.config;
             // Off unless the owner of the computer says otherwise, as the launcher's do.
             config.client.camera = Config::DEFAULT.client.camera;
+            config.client.share_screen = Config::DEFAULT.client.share_screen;
             assert_eq!(config, Config::DEFAULT);
         }
     }

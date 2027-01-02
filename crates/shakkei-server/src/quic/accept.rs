@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::camera::VirtualCameras;
 use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
+use crate::screen::Screens;
 use crate::video::VideoSettings;
 
 use super::bus::EventBus;
@@ -46,6 +47,7 @@ pub(super) struct Shared {
     pub(super) xfer_mount: Option<Arc<XferMount>>,
     pub(super) desktop: shakkei_desktop::Desktop,
     pub(super) cameras: VirtualCameras,
+    pub(super) screens: Screens,
     pub(super) video_settings: VideoSettings,
 }
 
@@ -96,6 +98,11 @@ pub async fn run_server_with_limits(
         }
     });
 
+    let screens = Screens::default();
+    let asked = screens.clone();
+    desktop
+        .screen_share
+        .connect_screen(move |request| asked.start(request));
     let shared = Arc::new(Shared {
         valid_tokens: Arc::clone(&creds.valid_tokens),
         pending_auth: Arc::default(),
@@ -107,6 +114,7 @@ pub async fn run_server_with_limits(
         xfer_mount,
         desktop,
         cameras: VirtualCameras::default(),
+        screens,
         video_settings: VideoSettings::from(&config::get().performance),
     });
     while let Some(incoming) = endpoint.accept().await {

@@ -8,6 +8,7 @@ pub mod heap;
 pub mod live_trace;
 pub mod pointer;
 pub mod rate_limit;
+pub mod screen;
 pub mod selection;
 pub mod text_input;
 pub mod transfers;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 57;
+pub const PROTOCOL_VERSION: u32 = 58;
 
 /// What a scroll came from, as in `wl_pointer.axis_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +496,11 @@ pub enum StreamHeader {
         id: u32,
         mode: camera::CameraMode,
     },
+    /// Client -> Server: the pictures of a shared screen in H.264, each written with
+    /// [`screen::write_screen_picture`].
+    Screen {
+        id: u64,
+    },
 }
 
 /// Identifies the role of a newly opened secondary bidirectional QUIC stream.
@@ -924,6 +930,8 @@ pub enum ControlMessage {
     IdleInhibit(desktop::IdleInhibit),
     /// The client's cameras (see [`camera::CameraMessage`] for the direction of each).
     Camera(camera::CameraMessage),
+    /// The client's screen (see [`screen::ScreenMessage`] for the direction of each).
+    Screen(screen::ScreenMessage),
 }
 
 /// Availability and running state of the host's `org.freedesktop.secrets` service, as

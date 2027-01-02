@@ -1,4 +1,5 @@
-//! Shared windows as `PipeWire` streams. They run in the event loop of whoever draws them.
+//! Shared windows and screens as `PipeWire` streams. They run in the event loop of whoever draws
+//! them.
 
 #![warn(
     unsafe_op_in_unsafe_fn,
@@ -47,8 +48,6 @@ use crate::video_node::{picture_buffers, serialize};
 use buffer::{Buffer, Memory, PointerMeta, BYTES_PER_PIXEL};
 pub(crate) use buffer::{Pointer, PointerImage, SharedPicture, Target, MAX_POINTER};
 
-/// Names the node. Not after the window: every program can read it.
-const NODE_NAME: &str = "shakkei-shared-window";
 /// As much as calls show. Browsers ask for 60 whatever the page wants, read every picture, and drop
 /// half of them; with a 4K window other windows are slower meanwhile.
 const MAX_FPS: u32 = 30;
@@ -73,7 +72,7 @@ impl PipeWire {
             .add_listener_local()
             .error(move |id, _, res, message| {
                 if id == pw::core::PW_ID_CORE {
-                    warn!(res, message, "lost PipeWire, and the shared windows");
+                    warn!(res, message, "lost PipeWire, and what was shared");
                     is_lost.set(true);
                 }
             })
@@ -93,10 +92,22 @@ impl PipeWire {
 
     /// Do what is due. Returns whether the connection still stands.
     pub(crate) fn dispatch(&self) -> bool {
-        self.mainloop
-            .loop_()
-            .iterate(Timeout::Finite(Duration::ZERO));
+        self.wait(Duration::ZERO)
+    }
+
+    /// As [`Self::dispatch`], but wait for something to do, at most for `timeout`.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        self.mainloop.loop_().iterate(Timeout::Finite(timeout));
         !self.lost.get()
+    }
+
+    /// Have `take` called with what comes from other threads.
+    pub(crate) fn attach<T>(
+        &self,
+        receiver: pw::channel::Receiver<T>,
+        take: impl Fn(T) + 'static,
+    ) -> pw::channel::AttachedReceiver<'_, T> {
+        receiver.attach(self.mainloop.loop_(), take)
     }
 }
 
@@ -125,7 +136,7 @@ struct Status {
     streaming: Cell<bool>,
     failed: Cell<bool>,
     agreed: Cell<Option<Agreed>>,
-    /// The app has not been sent the window as it is now.
+    /// The app has not been sent the picture as it is now.
     outdated: Cell<bool>,
     allocator: Option<FrameAllocator>,
     /// The app wants to know where the pointer is, to draw it itself.
@@ -148,10 +159,10 @@ impl Status {
             size = ?agreed.size,
             in_vram = agreed.in_vram,
             interval = ?agreed.interval,
-            "an app takes the shared window"
+            "an app takes what is shared"
         );
         self.agreed.set(Some(agreed));
-        let buffers = serialize(window_buffers(agreed).context("the window is too large")?)?;
+        let buffers = serialize(stream_buffers(agreed).context("the picture is too large")?)?;
         let header = serialize(meta(
             sys::SPA_META_Header,
             size_of::<sys::spa_meta_header>().try_into()?,
@@ -183,14 +194,14 @@ impl Status {
 
     fn check(&self, result: Result<()>) {
         if let Err(err) = result {
-            warn!(error = %format!("{err:#}"), "cannot share the window with an app");
+            warn!(error = %format!("{err:#}"), "cannot share with an app");
             self.failed.set(true);
         }
     }
 }
 
-/// The stream of one window.
-pub(crate) struct WindowStream {
+/// The stream of one window or screen.
+pub(crate) struct ShareStream {
     _listener: StreamListener<()>,
     stream: StreamRc,
     status: Rc<Status>,
@@ -231,17 +242,19 @@ impl Unsent {
     }
 }
 
-impl WindowStream {
-    /// With pictures in VRAM for the apps that take such, if there is an `allocator`.
+impl ShareStream {
+    /// With pictures in VRAM for the apps that take such, if there is an `allocator`. Every program
+    /// can read the `name` of the node.
     pub(crate) fn new(
         pipewire: &PipeWire,
+        name: &str,
         size: (u32, u32),
         allocator: Option<FrameAllocator>,
         with_pointer: bool,
     ) -> Result<Self> {
-        let properties = properties! { *pw::keys::NODE_NAME => NODE_NAME };
-        let stream = StreamRc::new(pipewire.core.clone(), NODE_NAME, properties)
-            .context("PipeWire stream")?;
+        let properties = properties! { *pw::keys::NODE_NAME => name };
+        let stream =
+            StreamRc::new(pipewire.core.clone(), name, properties).context("PipeWire stream")?;
         let status = Rc::new(Status {
             ready: Cell::default(),
             streaming: Cell::default(),
@@ -259,7 +272,7 @@ impl WindowStream {
         let listener = stream
             .add_local_listener::<()>()
             .state_changed(move |_, (), _, state| {
-                debug!(?state, "shared window");
+                debug!(?state, "shared stream");
                 on_state.streaming.set(state == StreamState::Streaming);
                 match state {
                     StreamState::Paused => on_state.ready.set(true),
@@ -310,7 +323,7 @@ impl WindowStream {
     ) -> Result<()> {
         let in_vram = self.status.allocator.is_some().then_some(true);
         let formats = in_vram.into_iter().chain([false]);
-        let formats = formats.map(|in_vram| serialize(window_format(self.offered, in_vram)));
+        let formats = formats.map(|in_vram| serialize(picture_format(self.offered, in_vram)));
         let formats = formats.collect::<Result<Vec<_>>>()?;
         let mut pods: Vec<&Pod> = formats.iter().filter_map(|f| Pod::from_bytes(f)).collect();
         Ok(to(&self.stream, &mut pods)?)
@@ -331,7 +344,7 @@ impl WindowStream {
         self.status.failed.get()
     }
 
-    /// The window looks different now.
+    /// What is shared looks different now.
     pub(crate) fn outdate(&self) {
         self.status.outdated.set(true);
     }
@@ -352,7 +365,7 @@ impl WindowStream {
         self.status.streaming.get() && may_differ && is_due
     }
 
-    /// If the window looks different, send a picture of `size`, which `draw` puts where it is told,
+    /// If it looks different, send a picture of `size`, which `draw` puts where it is told,
     /// or starts to: then it returns what is readable once that is done. If only the `pointer` has
     /// changed, send that. What cannot be sent now is so later.
     pub(crate) fn show(
@@ -363,7 +376,7 @@ impl WindowStream {
         draw: impl FnOnce(Target<'_>) -> Result<Option<OwnedFd>>,
     ) -> Result<Option<Drawing>> {
         if self.offered != size {
-            debug!(?size, "shared window changes its size");
+            debug!(?size, "what is shared changes its size");
             self.offered = size;
             self.offer(|stream, formats| stream.update_params(formats))?;
         }
@@ -413,7 +426,7 @@ impl WindowStream {
         buffer.set_time(self.pictures);
         self.status.outdated.set(false);
         let took_us = now.elapsed().as_micros();
-        debug!(took_us, ?size, "picture of a shared window");
+        debug!(took_us, ?size, "picture of what is shared");
 
         let Some(done) = done else {
             queue(&self.stream, buffer);
@@ -430,9 +443,9 @@ impl WindowStream {
     }
 }
 
-impl Drop for WindowStream {
+impl Drop for ShareStream {
     fn drop(&mut self) {
-        info!(pictures = self.pictures, "no longer sharing a window");
+        info!(pictures = self.pictures, "no longer sharing");
     }
 }
 
@@ -455,7 +468,7 @@ fn queue(stream: &Stream, buffer: Buffer) {
     unsafe { stream.queue_raw_buffer(buffer.as_ptr()) };
 }
 
-fn window_format((width, height): (u32, u32), in_vram: bool) -> Object {
+fn picture_format((width, height): (u32, u32), in_vram: bool) -> Object {
     let rate = |num| Fraction { num, denom: 1 };
     let mut format = object!(
         SpaTypes::ObjectParamFormat,
@@ -468,7 +481,7 @@ fn window_format((width, height): (u32, u32), in_vram: bool) -> Object {
             Rectangle,
             Rectangle { width, height }
         ),
-        // Pictures come when the window changes.
+        // Pictures come when something changes.
         property!(FormatProperties::VideoFramerate, Fraction, rate(0)),
         property!(
             FormatProperties::VideoMaxFramerate,
@@ -512,7 +525,7 @@ fn agreed_on(param: &Pod) -> Option<Agreed> {
 }
 
 /// `None` if a picture would be too large.
-fn window_buffers(agreed: Agreed) -> Option<Object> {
+fn stream_buffers(agreed: Agreed) -> Option<Object> {
     let (width, height) = agreed.size;
     let stride = i32::try_from(width.checked_mul(BYTES_PER_PIXEL)?).ok()?;
     let size = stride.checked_mul(i32::try_from(height).ok()?)?;

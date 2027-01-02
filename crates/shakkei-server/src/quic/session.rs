@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use crate::camera::VirtualCameras;
 use crate::compositor::{CompositorCommand, CompositorEvent};
 use crate::resync::{Resync, Step};
+use crate::screen::Screens;
 
 use super::accept::Shared;
 use super::camera::receive_camera;
@@ -22,6 +23,7 @@ use super::credentials::peer_cert_fingerprint;
 use super::display::take_over_display;
 use super::forward::EventForwarder;
 use super::inbox::{spawn_notification_reporter, Inbox};
+use super::screen::receive_screen;
 use super::sound::{receive_microphone, start_audio_bridge};
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
@@ -142,10 +144,12 @@ pub(super) async fn run_display_session(
         shared.desktop.attach(out_tx.clone(), Arc::new(tokens))
     };
     let camera_link = shared.cameras.attach(out_tx.clone());
+    let screen_link = shared.screens.attach(out_tx.clone());
     let uni_streams = spawn_uni_stream_acceptor(
         conn.clone(),
         enable_audio_bridge,
         shared.cameras.clone(),
+        shared.screens.clone(),
         out_tx.clone(),
     );
     let (notification_tx, notification_task) =
@@ -173,6 +177,7 @@ pub(super) async fn run_display_session(
         notification_tx,
         desktop_link,
         camera_link,
+        screen_link,
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
@@ -254,17 +259,19 @@ pub(super) async fn run_display_session(
     loop_res
 }
 
-/// Accept the client's streams, its microphone and its cameras, and serve each in a task of its
-/// own until the connection closes.
+/// Accept the client's streams, its microphone, cameras and screens, and serve each in a task of
+/// its own until the connection closes.
 fn spawn_uni_stream_acceptor(
     conn: quinn::Connection,
     enable_audio_bridge: bool,
     cameras: VirtualCameras,
+    screens: Screens,
     to_client: mpsc::UnboundedSender<ControlMessage>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(mut stream) = conn.accept_uni().await {
             let (cameras, to_client) = (cameras.clone(), to_client.clone());
+            let screens = screens.clone();
             tokio::spawn(async move {
                 match read_stream_header(&mut stream).await {
                     Ok(StreamHeader::AudioCapture) if enable_audio_bridge => {
@@ -273,6 +280,7 @@ fn spawn_uni_stream_acceptor(
                     Ok(StreamHeader::Camera { id, mode }) => {
                         receive_camera(stream, id, mode, cameras, to_client).await;
                     }
+                    Ok(StreamHeader::Screen { id }) => receive_screen(stream, id, screens).await,
                     Ok(other) => warn!(?other, "unexpected uni stream from client"),
                     Err(err) => warn!(error = %err, "failed to read client uni stream header"),
                 }

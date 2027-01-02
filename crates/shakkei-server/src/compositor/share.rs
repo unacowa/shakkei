@@ -30,11 +30,14 @@ use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
 use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
-use crate::share::{Drawing, PipeWire, Pointer, PointerImage, SharedPicture, Target, WindowStream};
+use crate::share::{Drawing, PipeWire, Pointer, PointerImage, ShareStream, SharedPicture, Target};
 use crate::windows::{Event, Frame, Ledger};
 
 use super::run::FRAME_INTERVAL;
 use super::AppState;
+
+/// Names the nodes. Not after the windows: every program can read it.
+const NODE_NAME: &str = "shakkei-shared-window";
 
 /// The windows that are shared now.
 #[derive(Default)]
@@ -48,7 +51,7 @@ pub(super) struct Shares {
 
 struct Share {
     window_id: WindowId,
-    stream: WindowStream,
+    stream: ShareStream,
     uploads: Uploads,
     /// Who waits for the stream to be there.
     started: Option<oneshot::Sender<Node>>,
@@ -159,7 +162,7 @@ impl AppState {
         };
         let importer = self.gpu.importer.as_ref();
         let allocator = importer.and_then(GpuImporter::frame_allocator);
-        let stream = WindowStream::new(&pipewire, size, allocator, with_pointer);
+        let stream = ShareStream::new(&pipewire, NODE_NAME, size, allocator, with_pointer);
         self.shares.pipewire = Some(pipewire);
         self.shares.active.push(Share {
             window_id,

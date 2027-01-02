@@ -15,6 +15,7 @@ use tracing::debug;
 
 use crate::camera::CameraLink;
 use crate::compositor::{CommandSender, CompositorCommand};
+use crate::screen::ScreenLink;
 
 use super::forward::EventForwarder;
 use super::messages::command_of;
@@ -35,6 +36,7 @@ pub(super) struct Inbox {
     notification_tx: mpsc::UnboundedSender<ControlMessage>,
     desktop_link: shakkei_desktop::ClientLink,
     camera_link: CameraLink,
+    screen_link: ScreenLink,
 }
 
 impl Inbox {
@@ -50,6 +52,7 @@ impl Inbox {
         notification_tx: mpsc::UnboundedSender<ControlMessage>,
         desktop_link: shakkei_desktop::ClientLink,
         camera_link: CameraLink,
+        screen_link: ScreenLink,
     ) -> Self {
         Self {
             conn,
@@ -63,6 +66,7 @@ impl Inbox {
             notification_tx,
             desktop_link,
             camera_link,
+            screen_link,
         }
     }
 
@@ -186,6 +190,7 @@ impl Inbox {
             }
             message @ (M::Tray(_) | M::Media(_)) => self.desktop_link.client_sent(message),
             M::Camera(message) => self.camera_link.client_sent(message),
+            M::Screen(message) => self.screen_link.client_sent(&message),
             // Finding them blocks, so it is done off the session's loop.
             M::ListApps => {
                 let out_tx = self.out_tx.clone();

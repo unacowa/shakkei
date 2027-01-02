@@ -15,6 +15,7 @@ pub mod login_session;
 pub mod media;
 pub mod quic;
 mod resync;
+mod screen;
 pub mod session;
 mod share;
 pub mod shell_env;
