@@ -34,6 +34,44 @@ pub(super) fn decode_solid_tile(
     Ok(())
 }
 
+/// The pixels of a tile, row by row, and those of the rows below it.
+fn tile_rows(
+    bgra: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+) -> impl Iterator<Item = &mut [[u8; 4]]> {
+    let (stride, x0) = (fb_w as usize, x0 as usize);
+    let pixels = bgra.as_chunks_mut::<4>().0;
+    pixels[y0 as usize * stride..]
+        .chunks_mut(stride)
+        .map(move |row| &mut row[x0..x0 + tw as usize])
+}
+
+/// The indices of one row of pixels, of 1, 2 or 4 `bits`, packed as `diff` from the row above,
+/// which is in `packed`.
+fn unpack_row(packed: &mut [u8; 32], diff: &[u8], bits: usize) -> [u8; 64] {
+    fn unpack<const N: usize>(packed: &[u8; 32], out: &mut [u8; 64]) {
+        let bits = 8 / N;
+        for (out, &byte) in out.as_chunks_mut::<N>().0.iter_mut().zip(packed) {
+            for (i, out) in out.iter_mut().enumerate() {
+                *out = (byte >> (i * bits)) & ((1 << bits) - 1);
+            }
+        }
+    }
+    for (packed, diff) in packed.iter_mut().zip(diff) {
+        *packed ^= diff;
+    }
+    let mut out = [0; 64];
+    match bits {
+        1 => unpack::<8>(packed, &mut out),
+        2 => unpack::<4>(packed, &mut out),
+        _ => unpack::<2>(packed, &mut out),
+    }
+    out
+}
+
 pub(super) fn decode_palette_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -125,23 +163,30 @@ pub(super) fn decode_palette_tile(
         bail!("unexpected EOF reading MODE_PALETTE index plane");
     }
 
-    let stride = fb_w as usize * 4;
-    let idx_mask = ((1u32 << bits_per_idx) - 1) as u8;
-    let mut cur_packed = [0u8; 32];
-    for py in 0..(th as usize) {
-        for b_idx in 0..row_packed_bytes {
-            cur_packed[b_idx] ^= raw[*pos + b_idx];
+    let plane = &raw[*pos..*pos + plane_bytes];
+    *pos += plane_bytes;
+    let rows = tile_rows(bgra_mut, fb_w, x0, y0, tw);
+    let colors = palette.map(u32::to_le_bytes);
+    let mut packed = [0u8; 32];
+    for (row, diff) in rows.zip(plane.chunks_exact(row_packed_bytes)) {
+        let indices = unpack_row(&mut packed, diff, bits_per_idx);
+        let indices = &indices[..row.len()];
+        let all_valid = indices
+            .iter()
+            .fold(true, |ok, &i| ok & (usize::from(i) < pal_len));
+        let valid = if all_valid {
+            row.len()
+        } else {
+            indices
+                .iter()
+                .take_while(|&&i| usize::from(i) < pal_len)
+                .count()
+        };
+        for (px, &i) in row.iter_mut().zip(&indices[..valid]) {
+            *px = colors[usize::from(i & 15)];
         }
-        *pos += row_packed_bytes;
-        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        for px in 0..(tw as usize) {
-            let bit_pos = px * bits_per_idx;
-            let idx = ((cur_packed[bit_pos >> 3] >> (bit_pos & 7)) & idx_mask) as usize;
-            if idx >= pal_len {
-                bail!("MODE_PALETTE pixel index {idx} out of range {pal_len}");
-            }
-            let p = row_off + px * 4;
-            bgra_mut[p..p + 4].copy_from_slice(&palette[idx].to_le_bytes());
+        if let Some(idx) = indices.get(valid) {
+            bail!("MODE_PALETTE pixel index {idx} out of range {pal_len}");
         }
     }
 
@@ -210,18 +255,15 @@ pub(super) fn decode_text_ramp_tile(
     }
 
     let lut = eval_text_ramp_lut(c_bg, c_fg);
-    let stride = fb_w as usize * 4;
-    let mut cur_packed = [0u8; 32];
-    for py in 0..(th as usize) {
-        for b_idx in 0..row_packed_bytes {
-            cur_packed[b_idx] ^= raw[*pos + b_idx];
-        }
-        *pos += row_packed_bytes;
-        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        for px in 0..(tw as usize) {
-            let t = ((cur_packed[px >> 1] >> ((px & 1) * 4)) & 0x0F) as usize;
-            let p = row_off + px * 4;
-            bgra_mut[p..p + 4].copy_from_slice(&lut[t].to_le_bytes());
+    let plane = &raw[*pos..*pos + plane_bytes];
+    *pos += plane_bytes;
+    let rows = tile_rows(bgra_mut, fb_w, x0, y0, tw);
+    let colors = lut.map(u32::to_le_bytes);
+    let mut packed = [0u8; 32];
+    for (row, diff) in rows.zip(plane.chunks_exact(row_packed_bytes)) {
+        let indices = unpack_row(&mut packed, diff, 4);
+        for (px, &i) in row.iter_mut().zip(&indices) {
+            *px = colors[usize::from(i & 15)];
         }
     }
 
