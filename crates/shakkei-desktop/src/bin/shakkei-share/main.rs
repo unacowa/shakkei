@@ -34,9 +34,13 @@ fn main() -> Result<()> {
         .first()
         .is_some_and(|name| name.starts_with("ja"));
     match question {
-        Question::Pick { app_id, windows } => {
-            if let Some(id) = pick::ask(&app_id, &windows, japanese) {
-                println!("{id}");
+        Question::Pick {
+            app_id,
+            windows,
+            with_screen,
+        } => {
+            if let Some(picked) = pick::ask(&app_id, &windows, with_screen, japanese) {
+                println!("{}", serde_json::to_string(&picked)?);
             }
             Ok(())
         }

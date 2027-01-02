@@ -48,6 +48,8 @@ pub(crate) struct Screens(Arc<Mutex<State>>);
 struct State {
     /// Where messages for the connected client go.
     client: Option<mpsc::UnboundedSender<ControlMessage>>,
+    /// The client has a screen to ask for.
+    available: bool,
     /// How many clients have connected.
     connections: u64,
     last_id: u64,
@@ -114,6 +116,7 @@ impl State {
 
     fn detach(&mut self) {
         self.client = None;
+        self.available = false;
         // The question went with the client.
         self.shares.retain(|_, share| share.pictures.is_some());
     }
@@ -131,6 +134,10 @@ impl State {
 impl Screens {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn are_available(&self) -> bool {
+        self.state().available
     }
 
     /// Ask the client to share a screen. Needs a Tokio runtime.
@@ -188,8 +195,10 @@ pub(crate) struct ScreenLink {
 
 impl ScreenLink {
     pub(crate) fn client_sent(&self, message: &ScreenMessage) {
-        if let ScreenMessage::Ended { id } = message {
-            self.screens.state().ended(*id);
+        match message {
+            ScreenMessage::Available(available) => self.screens.state().available = *available,
+            ScreenMessage::Ended { id } => self.screens.state().ended(*id),
+            _ => {}
         }
     }
 }
@@ -387,6 +396,19 @@ mod tests {
         begin(&mut state, id);
         state.ended(id);
         assert!(*app.ended.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_screen_is_there_once_the_client_says_so_and_goes_with_it() {
+        let screens = Screens::default();
+        let link = screens.attach(mpsc::unbounded_channel().0);
+        assert!(!screens.are_available());
+        link.client_sent(&ScreenMessage::Available(true));
+        assert!(screens.are_available());
+        drop(link);
+        assert!(!screens.are_available());
+        let _link = screens.attach(mpsc::unbounded_channel().0);
+        assert!(!screens.are_available());
     }
 
     #[test]

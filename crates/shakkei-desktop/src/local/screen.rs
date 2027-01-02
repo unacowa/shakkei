@@ -7,6 +7,7 @@ use std::os::fd::OwnedFd;
 
 use anyhow::{bail, Context, Result};
 use futures_util::{stream, Stream, StreamExt};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::Proxy;
 
@@ -14,6 +15,7 @@ use crate::dbus::OwnConnection;
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SCREEN_CAST: &str = "org.freedesktop.portal.ScreenCast";
 /// Of `types`.
 const MONITOR: u32 = 1;
 /// Of `cursor_mode`: the pointer is not shown, or is part of the picture.
@@ -39,6 +41,19 @@ impl ScreenPortal {
         Ok(Self(bus.context("no session bus")?))
     }
 
+    /// Whether this computer's desktop can share a screen.
+    pub async fn has_screens(&self) -> Result<bool> {
+        let portal = zbus::proxy::Builder::<Proxy<'_>>::new(&self.0.conn)
+            .destination(PORTAL)?
+            .path(PORTAL_PATH)?
+            .interface(SCREEN_CAST)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        let types: u32 = portal.get_property("AvailableSourceTypes").await?;
+        Ok(types & MONITOR != 0)
+    }
+
     /// Let the user pick a screen; `None` if they refuse. The stream has something
     /// once the share has ended. Both the question and the share end with [`Self::close`].
     pub async fn ask(
@@ -46,8 +61,7 @@ impl ScreenPortal {
         with_pointer: bool,
     ) -> Result<Option<(SharedScreen, impl Stream<Item = ()>)>> {
         let conn = &self.0.conn;
-        let portal = "org.freedesktop.portal.ScreenCast";
-        let portal = Proxy::new(conn, PORTAL, PORTAL_PATH, portal).await?;
+        let portal = Proxy::new(conn, PORTAL, PORTAL_PATH, SCREEN_CAST).await?;
 
         let options = HashMap::from([("session_handle_token", Value::from("shakkei"))]);
         let call = |options| async { portal.call("CreateSession", &(options,)).await };

@@ -3,7 +3,8 @@
 //! gets a `PipeWire` stream of it. As long as that is there, `shakkei-share` shows that it is, and
 //! lets the user end it.
 //!
-//! An app that asks for a whole screen gets that of the client, as the session has none. There
+//! An app that asks for a whole screen gets that of the client, as the session has none. If a
+//! window will do as well, `shakkei-share` offers both. There
 //! the client's own desktop asks the user, shows that the screen is shared, and ends it.
 //!
 //! What the windows are, and the streams of them, is the business of whoever takes the
@@ -81,16 +82,26 @@ pub struct Window {
 /// What [`PROGRAM`] is there for: the first line of its standard input, as JSON.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Question {
-    /// Which window? It writes the id of the one the user picked, or nothing. After the question
-    /// come [`WindowPicture`]s, for as long as it takes to make them.
+    /// Which window? It writes what the user [`Picked`] as JSON, or nothing. After the question come
+    /// [`WindowPicture`]s, for as long as it takes to make them.
     Pick {
         /// Who asks, empty if unknown.
         app_id: String,
         windows: Vec<Window>,
+        /// The user may pick the client's screen instead.
+        with_screen: bool,
     },
     /// Show that this window is shared. It ends when the user ends the share, or when its
     /// standard input does, as the share is over.
     Sharing { title: String },
+}
+
+/// The answer to [`Question::Pick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Picked {
+    Window(WindowId),
+    /// The client's. Its desktop asks which one.
+    Screen,
 }
 
 /// What a window looks like, small.
@@ -173,6 +184,13 @@ pub struct ScreenRequest {
     pub ended: watch::Sender<bool>,
 }
 
+/// The screens of the client.
+struct Screens {
+    /// Whether there are any to share now.
+    there: Box<dyn Fn() -> bool + Send + Sync>,
+    ask: Box<dyn Fn(ScreenRequest) + Send + Sync>,
+}
+
 /// The answers to [`Request`]s, and how to start a program in the session.
 struct Windows {
     ask: Box<dyn Fn(Request) + Send + Sync>,
@@ -187,7 +205,7 @@ pub struct ScreenShare(Arc<Inner>);
 struct Inner {
     state: Mutex<State>,
     windows: OnceLock<Windows>,
-    ask_for_screen: OnceLock<Box<dyn Fn(ScreenRequest) + Send + Sync>>,
+    screens: OnceLock<Screens>,
 }
 
 #[derive(Default)]
@@ -219,17 +237,12 @@ enum Stage {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Source {
-    #[default]
-    Window,
-    Screen,
-}
-
 /// What an app asked for with `SelectSources`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Selection {
-    source: Source,
+    /// Windows will do, or screens, or either.
+    windows: bool,
+    screens: bool,
     with_pointer: bool,
     persist: bool,
     /// The [`Grant::token`] it brought.
@@ -249,6 +262,15 @@ enum Shared {
     /// It stays open as long as this is there. To ask the client's desktop again would be to ask
     /// the user again.
     Screen(Stream),
+}
+
+impl Shared {
+    fn source_type(&self) -> u32 {
+        match self {
+            Self::Window(_) => SOURCE_WINDOW,
+            Self::Screen(_) => SOURCE_MONITOR,
+        }
+    }
 }
 
 /// A stream that is there.
@@ -396,9 +418,22 @@ impl ScreenShare {
         let _ = self.0.windows.set(Windows { ask, session_env });
     }
 
-    /// Who answers [`ScreenRequest`]s from now on. Before this every one is refused.
-    pub fn connect_screen(&self, ask: impl Fn(ScreenRequest) + Send + Sync + 'static) {
-        let _ = self.0.ask_for_screen.set(Box::new(ask));
+    /// Who answers [`ScreenRequest`]s from now on, and whether there is a screen to ask for.
+    /// Before this every one is refused.
+    pub fn connect_screen(
+        &self,
+        there: impl Fn() -> bool + Send + Sync + 'static,
+        ask: impl Fn(ScreenRequest) + Send + Sync + 'static,
+    ) {
+        let (there, ask) = (Box::new(there), Box::new(ask));
+        let _ = self.0.screens.set(Screens { there, ask });
+    }
+
+    fn has_screen(&self) -> bool {
+        self.0
+            .screens
+            .get()
+            .is_some_and(|screens| (screens.there)())
     }
 
     pub(crate) fn attach(&self, generation: u64) {
@@ -485,13 +520,19 @@ impl ScreenShare {
         start(self.program()?, &Question::Sharing { title }).await
     }
 
-    /// Let the user pick a window for the app `app_id`. Dropping this takes the question back.
-    async fn pick_window(&self, app_id: String) -> Result<Option<WindowId>> {
+    /// Let the user pick a window for the app `app_id`, or the client's screen. Dropping this takes
+    /// the question back.
+    async fn pick(&self, app_id: String, with_screen: bool) -> Result<Option<Picked>> {
         let windows = self.windows().await?;
         let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
         let mut command = self.program()?;
         command.stdout(Stdio::piped()).kill_on_drop(true);
-        let (picker, mut input) = start(command, &Question::Pick { app_id, windows }).await?;
+        let question = Question::Pick {
+            app_id,
+            windows,
+            with_screen,
+        };
+        let (picker, mut input) = start(command, &question).await?;
         // The user need not wait for them.
         let (pictures, mut made) = mpsc::unbounded_channel();
         if let Some(windows) = self.0.windows.get() {
@@ -508,30 +549,15 @@ impl ScreenShare {
             answer = &mut answer => answer,
             _ = show => answer.await,
         };
-        let answer = answer?.stdout;
-        let picked = String::from_utf8_lossy(&answer).trim().parse().ok();
-        Ok(picked.filter(|id| ids.contains(id)))
+        let picked = serde_json::from_slice(&answer?.stdout).ok();
+        Ok(picked.filter(|picked| match picked {
+            Picked::Window(id) => ids.contains(id),
+            Picked::Screen => with_screen,
+        }))
     }
 
-    /// Share a window: the one the user chose before, or the one to choose now. An error is the
-    /// portal's response.
-    async fn open_window(
-        &self,
-        app_id: String,
-        with_pointer: bool,
-        chosen: Option<WindowId>,
-    ) -> Result<Opened, u32> {
-        let picked = match chosen {
-            Some(window_id) => Some(window_id),
-            None => self.pick_window(app_id).await.map_err(|err| {
-                warn!(error = %format!("{err:#}"), "cannot ask which window to share");
-                FAILED
-            })?,
-        };
-        let Some(window_id) = picked else {
-            info!("the user shares no window");
-            return Err(CANCELLED);
-        };
+    /// Share a window. An error is the portal's response.
+    async fn open_window(&self, window_id: WindowId, with_pointer: bool) -> Result<Opened, u32> {
         let (ended, gone) = watch::channel(false);
         let start = |started| Request::Start {
             window_id,
@@ -562,8 +588,8 @@ impl ScreenShare {
             None => {
                 let (started, node) = oneshot::channel();
                 let (ended, gone) = watch::channel(false);
-                let ask = self.0.ask_for_screen.get().ok_or(FAILED)?;
-                ask(ScreenRequest {
+                let screens = self.0.screens.get().ok_or(FAILED)?;
+                (screens.ask)(ScreenRequest {
                     with_pointer,
                     started,
                     ended,
@@ -583,6 +609,42 @@ impl ScreenShare {
         })
     }
 
+    /// Share what the user chose `before`, or what they choose now.
+    async fn open(
+        &self,
+        app_id: String,
+        selection: &Selection,
+        before: Option<Shared>,
+    ) -> Result<Opened, u32> {
+        let with_pointer = selection.with_pointer;
+        match before {
+            Some(Shared::Window(window_id)) if selection.windows => {
+                return self.open_window(window_id, with_pointer).await;
+            }
+            Some(Shared::Screen(stream)) if selection.screens => {
+                return self.open_screen(with_pointer, Some(stream)).await;
+            }
+            _ => {}
+        }
+        let picked = if selection.windows {
+            let with_screen = selection.screens && self.has_screen();
+            let picked = self.pick(app_id, with_screen).await.map_err(|err| {
+                warn!(error = %format!("{err:#}"), "cannot ask what to share");
+                FAILED
+            })?;
+            picked.ok_or_else(|| {
+                info!("the user shares nothing");
+                CANCELLED
+            })?
+        } else {
+            Picked::Screen
+        };
+        match picked {
+            Picked::Window(window_id) => self.open_window(window_id, with_pointer).await,
+            Picked::Screen => self.open_screen(with_pointer, None).await,
+        }
+    }
+
     /// Start to share for session `path`, tell `reply`, and stay until the share ends.
     async fn run(
         self,
@@ -595,18 +657,7 @@ impl ScreenShare {
         let token = selection.token.as_deref();
         let before = token.and_then(|token| self.state().restore(token, Instant::now()));
         let restored = before.is_some();
-        let with_pointer = selection.with_pointer;
-        let opened = match (selection.source, before) {
-            (Source::Window, Some(Shared::Window(window_id))) => {
-                self.open_window(app_id, with_pointer, Some(window_id))
-                    .await
-            }
-            (Source::Window, _) => self.open_window(app_id, with_pointer, None).await,
-            (Source::Screen, Some(Shared::Screen(stream))) => {
-                self.open_screen(with_pointer, Some(stream)).await
-            }
-            (Source::Screen, _) => self.open_screen(with_pointer, None).await,
-        };
+        let opened = self.open(app_id, &selection, before).await;
         let Opened { what, stream, sign } = match opened {
             Ok(opened) => opened,
             Err(response) => {
@@ -615,6 +666,7 @@ impl ScreenShare {
             }
         };
         let Stream { node, mut gone } = stream;
+        let source_type = what.source_type();
         let token = selection.persist.then(new_token).flatten();
         let token_to_tell = token.clone();
         let grant = token.map(|token| Grant { token, what });
@@ -622,13 +674,13 @@ impl ScreenShare {
             return;
         }
         info!(
-            what = ?selection.source,
+            source_type,
             width = node.width,
             height = node.height,
             restored,
             "sharing"
         );
-        let _ = reply.send(Ok(started(node, selection.source, token_to_tell)));
+        let _ = reply.send(Ok(started(node, source_type, token_to_tell)));
 
         let (mut sign, _input) = sign.unzip();
         let sign_ended = async {
@@ -687,17 +739,13 @@ fn program_path() -> Option<PathBuf> {
 fn selection(options: &HashMap<String, OwnedValue>) -> Option<Selection> {
     let number = |key| options.get(key).and_then(|v| u32::try_from(v).ok());
     let types = number("types").unwrap_or(SOURCE_MONITOR);
-    let source = if types & SOURCE_WINDOW != 0 {
-        // Also if the app would take either: a window shows less, and there is one question to
-        // answer instead of one for the kind and one for what of it.
-        Source::Window
-    } else if types & SOURCE_MONITOR != 0 {
-        Source::Screen
-    } else {
+    let (windows, screens) = (types & SOURCE_WINDOW != 0, types & SOURCE_MONITOR != 0);
+    if !windows && !screens {
         return None;
-    };
+    }
     Some(Selection {
-        source,
+        windows,
+        screens,
         with_pointer: number("cursor_mode") == Some(CURSOR_METADATA),
         persist: number("persist_mode").unwrap_or_default() >= PERSIST_WHILE_RUNNING,
         token: options.get("restore_data").and_then(restore_token),
@@ -721,14 +769,10 @@ fn restore_token(data: &OwnedValue) -> Option<String> {
 type Results = HashMap<&'static str, Value<'static>>;
 
 /// The results of a `Start` that succeeded. With `token` the app can go on with the share later.
-fn started(node: Node, source: Source, token: Option<String>) -> Results {
-    let source = match source {
-        Source::Window => SOURCE_WINDOW,
-        Source::Screen => SOURCE_MONITOR,
-    };
+fn started(node: Node, source_type: u32, token: Option<String>) -> Results {
     let mut stream = HashMap::from([
         ("size", Value::from((node.width, node.height))),
-        ("source_type", Value::from(source)),
+        ("source_type", Value::from(source_type)),
     ]);
     if let Some(serial) = node.serial {
         stream.insert("pipewire-serial", Value::from(serial));
@@ -1030,13 +1074,13 @@ mod tests {
     }
 
     #[test]
-    fn an_app_gets_the_kind_it_asked_for_and_of_both_a_window() {
-        let source = |list: &[_]| selection(&options(list)).map(|s| s.source);
-        let types = |types: u32| source(&[("types", types.into())]);
-        assert_eq!(source(&[]), Some(Source::Screen), "the portal's default");
-        assert_eq!(types(SOURCE_MONITOR), Some(Source::Screen));
-        assert_eq!(types(SOURCE_WINDOW), Some(Source::Window));
-        assert_eq!(types(SOURCE_MONITOR | SOURCE_WINDOW), Some(Source::Window));
+    fn an_app_gets_the_kinds_it_asked_for() {
+        let kinds = |list: &[_]| selection(&options(list)).map(|s| (s.windows, s.screens));
+        let types = |types: u32| kinds(&[("types", types.into())]);
+        assert_eq!(kinds(&[]), Some((false, true)), "the portal's default");
+        assert_eq!(types(SOURCE_MONITOR), Some((false, true)));
+        assert_eq!(types(SOURCE_WINDOW), Some((true, false)));
+        assert_eq!(types(SOURCE_MONITOR | SOURCE_WINDOW), Some((true, true)));
         assert_eq!(types(4), None, "a virtual screen");
     }
 
@@ -1073,6 +1117,34 @@ mod tests {
         assert!(ended.is_closed());
     }
 
+    #[tokio::test]
+    async fn a_screen_that_is_still_open_serves_an_app_that_takes_either() {
+        let share = ScreenShare::default();
+        assert!(!share.has_screen());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asks = Arc::clone(&asked);
+        share.connect_screen(|| true, move |request| asks.lock().unwrap().push(request));
+        assert!(share.has_screen());
+        let node = Node {
+            id: 5,
+            serial: None,
+            width: 7,
+            height: 8,
+        };
+        let (_ended, gone) = watch::channel(false);
+        let before = Some(Shared::Screen(Stream { node, gone }));
+        let either = Selection {
+            windows: true,
+            screens: true,
+            ..Selection::default()
+        };
+        let opened = share.open(String::new(), &either, before).await;
+        let opened = opened.ok().unwrap();
+        assert_eq!(opened.stream.node, node);
+        assert_eq!(opened.what.source_type(), SOURCE_MONITOR);
+        assert!(asked.lock().unwrap().is_empty(), "asked again");
+    }
+
     #[test]
     fn pictures_follow_the_question() {
         let picture = |id, width: u32, height: u32| WindowPicture {
@@ -1104,7 +1176,7 @@ mod tests {
             width: 7,
             height: 8,
         };
-        let mut results = started(node, Source::Window, Some("token".into()));
+        let mut results = started(node, SOURCE_WINDOW, Some("token".into()));
         // Not for longer than the app runs, even if it asked for that.
         assert_eq!(results["persist_mode"], Value::from(1u32));
         let data = results.remove("restore_data").unwrap();
@@ -1115,14 +1187,15 @@ mod tests {
             ("restore_data", data),
         ];
         let expected = Selection {
-            source: Source::Window,
+            windows: true,
+            screens: false,
             with_pointer: true,
             persist: true,
             token: Some("token".into()),
         };
         assert_eq!(selection(&options(&again)), Some(expected));
 
-        let results = started(node, Source::Screen, None);
+        let results = started(node, SOURCE_MONITOR, None);
         assert_eq!(results["persist_mode"], Value::from(0u32));
         assert!(!results.contains_key("restore_data"));
         for (vendor, version) in [("KDE", 1u32), (RESTORE_VENDOR, 2)] {

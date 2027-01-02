@@ -1,4 +1,4 @@
-//! Asks the user which window to share.
+//! Asks the user which window to share, or the whole screen.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, pango};
-use shakkei_desktop::share::{Window, WindowPicture};
+use shakkei_desktop::share::{Picked, Window, WindowPicture};
 use shakkei_proto::WindowId;
 use tokio::sync::mpsc;
 
@@ -20,6 +20,11 @@ struct Texts {
     title: &'static str,
     /// Before and after the name of the app that asks.
     asks: (&'static str, &'static str),
+    /// The same two if the screen is there to pick as well.
+    title_either: &'static str,
+    asks_either: (&'static str, &'static str),
+    /// The name of the client's screen, and what it means to pick it.
+    screen: (&'static str, &'static str),
     unknown_app: &'static str,
     no_windows: &'static str,
     cancel: &'static str,
@@ -29,6 +34,12 @@ struct Texts {
 const ENGLISH: Texts = Texts {
     title: "Share a Window",
     asks: ("Choose the window to show in ", "."),
+    title_either: "Share a Window or the Screen",
+    asks_either: ("Choose what to show in ", "."),
+    screen: (
+        "Whole screen of this computer",
+        "Everything on the screen in front of you",
+    ),
     unknown_app: "an app of unknown name",
     no_windows: "No window is open.",
     cancel: "Cancel",
@@ -38,6 +49,12 @@ const ENGLISH: Texts = Texts {
 const JAPANESE: Texts = Texts {
     title: "ウィンドウの共有",
     asks: ("", "に見せるウィンドウを選んでください。"),
+    title_either: "ウィンドウか画面の共有",
+    asks_either: ("", "に見せるものを選んでください。"),
+    screen: (
+        "手元のパソコンの画面全体",
+        "目の前の画面に映るものがすべて見えます。",
+    ),
     unknown_app: "名前の分からないアプリ",
     no_windows: "開いているウィンドウがありません。",
     cancel: "キャンセル",
@@ -45,15 +62,25 @@ const JAPANESE: Texts = Texts {
 };
 
 /// Ask, for the app `app_id`, until the user has decided.
-pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<WindowId> {
+pub(crate) fn ask(
+    app_id: &str,
+    windows: &[Window],
+    with_screen: bool,
+    japanese: bool,
+) -> Option<Picked> {
     let texts = if japanese { &JAPANESE } else { &ENGLISH };
+    let (title, asks) = if with_screen {
+        (texts.title_either, texts.asks_either)
+    } else {
+        (texts.title, texts.asks)
+    };
     let apps = gio::AppInfo::all();
 
     let asking = app_info(&apps, app_id).map(|app| app.display_name().to_string());
     let asking = asking.or_else(|| Some(app_id.to_owned()).filter(|id| !id.is_empty()));
     let asking = asking.as_deref().unwrap_or(texts.unknown_app);
     let heading = gtk4::Label::builder()
-        .label(format!("{}{asking}{}", texts.asks.0, texts.asks.1))
+        .label(format!("{}{asking}{}", asks.0, asks.1))
         .wrap(true)
         .xalign(0.0)
         .build();
@@ -64,10 +91,18 @@ pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<Wi
         .css_classes(["boxed-list"])
         .build();
     list.set_placeholder(Some(&gtk4::Label::new(Some(texts.no_windows))));
+    let mut choices = Vec::new();
+    if with_screen {
+        let icon = gtk4::Image::from_icon_name("video-display");
+        let (name, meaning) = texts.screen;
+        list.append(&row(&picture_area(), &icon, name, meaning));
+        choices.push(Picked::Screen);
+    }
     let mut pictures = HashMap::new();
     for window in windows {
         let picture = picture_area();
-        list.append(&row(window, &picture, &apps));
+        list.append(&window_row(window, &picture, &apps));
+        choices.push(Picked::Window(window.id));
         pictures.insert(window.id, picture);
     }
     fill(pictures);
@@ -91,7 +126,7 @@ pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<Wi
     header.pack_start(&cancel);
     header.pack_end(&share);
     let dialog = gtk4::Window::builder()
-        .title(texts.title)
+        .title(title)
         .titlebar(&header)
         .child(&content)
         .default_width(560)
@@ -100,12 +135,11 @@ pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<Wi
 
     let main_loop = glib::MainLoop::new(None, false);
     let picked = Rc::new(Cell::new(None));
-    let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
     let pick = {
         let (picked, dialog) = (Rc::clone(&picked), dialog.clone());
         move |row: Option<gtk4::ListBoxRow>| {
             let index = row.and_then(|row| usize::try_from(row.index()).ok());
-            picked.set(index.and_then(|index| ids.get(index).copied()));
+            picked.set(index.and_then(|index| choices.get(index).copied()));
             dialog.close();
         }
     };
@@ -194,14 +228,18 @@ fn fill(pictures: HashMap<WindowId, gtk4::Picture>) {
     });
 }
 
-fn row(window: &Window, picture: &gtk4::Picture, apps: &[gio::AppInfo]) -> gtk4::Box {
+fn window_row(window: &Window, picture: &gtk4::Picture, apps: &[gio::AppInfo]) -> gtk4::Box {
     let app = app_info(apps, &window.app_id);
     let icon = match app.and_then(AppInfoExt::icon) {
         Some(icon) => gtk4::Image::from_gicon(&icon),
         None => gtk4::Image::from_icon_name("application-x-executable"),
     };
-    icon.set_pixel_size(ICON_SIZE);
     let name = app.map_or_else(|| window.app_id.clone(), |app| app.display_name().into());
+    row(picture, &icon, &window.title, &name)
+}
+
+fn row(picture: &gtk4::Picture, icon: &gtk4::Image, title: &str, detail: &str) -> gtk4::Box {
+    icon.set_pixel_size(ICON_SIZE);
     let label = |text: &str| {
         gtk4::Label::builder()
             .label(text)
@@ -211,10 +249,10 @@ fn row(window: &Window, picture: &gtk4::Picture, apps: &[gio::AppInfo]) -> gtk4:
     };
     let names = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     names.set_valign(gtk4::Align::Center);
-    names.append(&label(&window.title));
-    let name = label(&name);
-    name.add_css_class("dim-label");
-    names.append(&name);
+    names.append(&label(title));
+    let detail = label(detail);
+    detail.add_css_class("dim-label");
+    names.append(&detail);
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, MARGIN);
     row.set_margin_top(MARGIN / 2);
@@ -222,7 +260,7 @@ fn row(window: &Window, picture: &gtk4::Picture, apps: &[gio::AppInfo]) -> gtk4:
     row.set_margin_start(MARGIN / 2);
     row.set_margin_end(MARGIN / 2);
     row.append(picture);
-    row.append(&icon);
+    row.append(icon);
     row.append(&names);
     row
 }

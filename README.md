@@ -188,8 +188,8 @@ org.freedesktop.impl.portal.ScreenCast=shakkei;
 
 An app that asks to share a window gets the one you pick, with its menus and nothing that lies over
 it. Meanwhile there is an icon in the tray; a click on it shows which window it is and a button that
-ends the share. The share goes on while the client is away, and ends with the window. An app that
-asks for either a window or a screen in one question gets a window too.
+ends the share. The share goes on while the client is away, and ends with the window. If the app
+takes a screen as well, and the client has one to share (see below), you can pick that instead.
 
 An app that asks for a whole screen gets one of the client, with everything on it, if the client has
 `share_screen`. The desktop of the client asks which one, shows that it is shared and can end that,

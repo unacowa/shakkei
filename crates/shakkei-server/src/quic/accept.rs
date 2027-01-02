@@ -99,10 +99,11 @@ pub async fn run_server_with_limits(
     });
 
     let screens = Screens::default();
-    let asked = screens.clone();
-    desktop
-        .screen_share
-        .connect_screen(move |request| asked.start(request));
+    let (there, asked) = (screens.clone(), screens.clone());
+    desktop.screen_share.connect_screen(
+        move || there.are_available(),
+        move |request| asked.start(request),
+    );
     let shared = Arc::new(Shared {
         valid_tokens: Arc::clone(&creds.valid_tokens),
         pending_auth: Arc::default(),

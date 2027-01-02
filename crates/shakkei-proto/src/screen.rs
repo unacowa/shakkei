@@ -30,6 +30,8 @@ pub enum ScreenMessage {
     /// Server -> Client: the shares there are, before anything else on a connection. The client
     /// goes on with those it still has, ends its others, and answers [`Self::Ended`] for the rest.
     Current(Vec<u64>),
+    /// Client -> Server: whether there is a screen to ask for. Until it says so, there is none.
+    Available(bool),
     /// Server -> Client: ask the user for a screen and send its pictures on a stream (see
     /// [`crate::StreamHeader::Screen`]).
     Start {
@@ -134,6 +136,7 @@ mod tests {
     async fn messages_and_the_stream_header_round_trip() {
         for message in [
             ScreenMessage::Current(vec![1, u64::MAX]),
+            ScreenMessage::Available(true),
             ScreenMessage::Start {
                 id: 3,
                 with_pointer: true,

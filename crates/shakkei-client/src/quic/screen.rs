@@ -31,6 +31,26 @@ struct Server {
 }
 
 impl Server {
+    /// Say whether the user's desktop can share a screen. It may take a while to start.
+    async fn tell_available(self) {
+        let available = async {
+            let portal = ScreenPortal::connect().await?;
+            let available = portal.has_screens().await;
+            portal.close().await;
+            available
+        };
+        let available = tokio::select! {
+            _ = self.conn.closed() => return,
+            available = available => available,
+        };
+        let available = available.unwrap_or_else(|err| {
+            info!(error = %format!("{err:#}"), "no screen can be shared");
+            false
+        });
+        let message = ScreenMessage::Available(available);
+        let _ = self.messages.send(ControlMessage::Screen(message));
+    }
+
     fn tell_ended(&self, id: u64) {
         let message = ScreenMessage::Ended { id };
         let _ = self.messages.send(ControlMessage::Screen(message));
@@ -145,6 +165,11 @@ impl ScreenLink {
         let mut state = self.0.state();
         match message {
             ScreenMessage::Current(ids) => {
+                if let Some(server) = &state.server {
+                    if config::get().client.share_screen {
+                        tokio::spawn(server.clone().tell_available());
+                    }
+                }
                 state.shares.retain(|id, _| ids.contains(id));
                 for id in ids {
                     if state.shares.contains_key(&id) {
@@ -178,7 +203,7 @@ impl ScreenLink {
                     capture.arrived(pts_ns);
                 }
             }
-            ScreenMessage::Ended { .. } => {}
+            ScreenMessage::Available(_) | ScreenMessage::Ended { .. } => {}
         }
     }
 }
