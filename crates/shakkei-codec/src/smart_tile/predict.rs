@@ -37,17 +37,12 @@ pub(super) fn eval_text_ramp_lut(c_bg: u32, c_fg: u32) -> [u32; 16] {
     lut
 }
 
-/// JPEG-LS / JPEG XL Modular `MED` (Median Edge Detector) causal gradient predictor. In bytes
-/// throughout, for the compiler to do many at once.
+/// JPEG-LS / JPEG XL Modular `MED` (Median Edge Detector) causal gradient predictor: the smaller
+/// of `l` and `t` if `tl` is at least the larger, the larger if `tl` is at most the smaller, and
+/// `l + t - tl` between. In bytes throughout and without a branch, for the compiler to do many at
+/// once.
 #[inline(always)]
 pub(super) fn med_predict(l: u8, t: u8, tl: u8) -> u8 {
     let (min, max) = (l.min(t), l.max(t));
-    if tl >= max {
-        min
-    } else if tl <= min {
-        max
-    } else {
-        // Between `min` and `max`.
-        l.wrapping_add(t).wrapping_sub(tl)
-    }
+    l.wrapping_add(t).wrapping_sub(tl.max(min).min(max))
 }
