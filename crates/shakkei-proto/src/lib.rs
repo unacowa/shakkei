@@ -1174,13 +1174,16 @@ pub async fn write_control_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &ControlMessage,
 ) -> Result<()> {
-    let encoded = postcard::to_allocvec(msg).context("failed to serialize ControlMessage")?;
-    if encoded.len() > MAX_CONTROL_FRAME_BYTES {
-        bail!("control message exceeds max frame size: {}", encoded.len());
+    // In one write, as each one wakes the connection.
+    let mut frame =
+        postcard::to_extend(msg, vec![0u8; 4]).context("failed to serialize ControlMessage")?;
+    let len = frame.len() - 4;
+    if len > MAX_CONTROL_FRAME_BYTES {
+        bail!("control message exceeds max frame size: {len}");
     }
-    let len = u32::try_from(encoded.len()).context("frame length overflow")?;
-    writer.write_u32(len).await?;
-    writer.write_all(&encoded).await?;
+    let len = u32::try_from(len).context("frame length overflow")?;
+    frame[..4].copy_from_slice(&len.to_be_bytes());
+    writer.write_all(&frame).await?;
     Ok(())
 }
 
