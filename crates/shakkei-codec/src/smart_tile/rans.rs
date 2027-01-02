@@ -162,26 +162,16 @@ const fn byte_ctx(b: u8) -> usize {
     }
 }
 
+/// Cumulative frequencies, and reciprocals to divide by.
 fn build_sym_enc_table(freqs: &[u16; 256]) -> [SymEnc; 256] {
-    let mut enc = [SymEnc {
-        x_max: 0,
-        rcp: 0,
-        cmpl_freq: 0,
-        cum: 0,
-    }; 256];
+    let mut enc = [SymEnc::default(); 256];
     let mut cum = 0u32;
-    for s in 0..256 {
-        let f = freqs[s] as u32;
+    for (enc, &f) in enc.iter_mut().zip(freqs) {
+        let f = u32::from(f);
         if f > 0 {
-            let x_max = ((RANS_L >> PROB_BITS) << 16) * f;
-            let rcp = if f == 1 {
-                0
-            } else {
-                (1u128 << 63).div_ceil(f as u128) as u64
-            };
-            enc[s] = SymEnc {
-                x_max,
-                rcp,
+            *enc = SymEnc {
+                x_max: ((RANS_L >> PROB_BITS) << 16) * f,
+                rcp: (1u64 << 63).div_ceil(f.into()),
                 cmpl_freq: (PROB_SCALE as u32) - f,
                 cum,
             };
@@ -189,6 +179,53 @@ fn build_sym_enc_table(freqs: &[u16; 256]) -> [SymEnc; 256] {
         }
     }
     enc
+}
+
+/// The words that the encoder puts out, in the order that the decoder reads them backwards.
+struct WordWriter {
+    words: Vec<u16>,
+    /// The latest ones, gathered here for their number to cost no branch.
+    block: [u16; 256],
+    len: u8,
+}
+
+impl WordWriter {
+    /// For `n` symbols.
+    fn new(n: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(n / 2 + 32),
+            block: [0; 256],
+            len: 0,
+        }
+    }
+
+    /// Encode a symbol. Whether the state needs a word put out first is as good as random.
+    #[inline(always)]
+    fn put(&mut self, state: &mut u32, sym: &SymEnc) {
+        let mut x = *state;
+        let full = x >= sym.x_max;
+        self.block[usize::from(self.len)] = x as u16;
+        self.len += u8::from(full);
+        x >>= u32::from(full) * 16;
+        let q = ((u128::from(x) * u128::from(sym.rcp)) >> 63) as u32;
+        *state = x + q * sym.cmpl_freq + sym.cum;
+    }
+
+    /// Make room for four more.
+    #[inline(always)]
+    fn flush(&mut self) {
+        if self.len >= 252 {
+            self.words
+                .extend_from_slice(&self.block[..usize::from(self.len)]);
+            self.len = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u16> {
+        self.words
+            .extend_from_slice(&self.block[..usize::from(self.len)]);
+        self.words
+    }
 }
 
 fn write_freq_table(freqs: &[u16; 256], active: usize, out: &mut Vec<u8>) {
@@ -298,12 +335,7 @@ fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32)
 
     let mut freqs = [[0u16; 256]; NUM_CTX];
     let mut actives = [0usize; NUM_CTX];
-    let mut encs = [[SymEnc {
-        x_max: 0,
-        rcp: 0,
-        cmpl_freq: 0,
-        cum: 0,
-    }; 256]; NUM_CTX];
+    let mut encs = [[SymEnc::default(); 256]; NUM_CTX];
     for c in 0..NUM_CTX {
         if totals[c] == 0 {
             freqs[c][0] = PROB_SCALE as u16;
@@ -317,28 +349,19 @@ fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32)
     }
 
     let mut states = [RANS_L; 4];
-    let mut words_rev: Vec<u16> = Vec::with_capacity(n / 2 + 32);
+    let mut words = WordWriter::new(n);
 
     for i in (0..n).rev() {
-        let lane = i & 3;
         let ctx = if i == 0 {
             0
         } else {
             byte_ctx(stage_input[i - 1])
         };
-        let se = &encs[ctx][stage_input[i] as usize];
-        let mut x = states[lane];
-        if x >= se.x_max {
-            words_rev.push((x & 0xFFFF) as u16);
-            x >>= 16;
-        }
-        let q = if se.rcp == 0 {
-            x
-        } else {
-            (((x as u128) * (se.rcp as u128)) >> 63) as u32
-        };
-        states[lane] = x + se.cum + q * se.cmpl_freq;
+        let sym = &encs[ctx][stage_input[i] as usize];
+        words.put(&mut states[i & 3], sym);
+        words.flush();
     }
+    let words_rev = words.finish();
 
     let mut out = Vec::with_capacity(9 + 16 + words_rev.len() * 2 + 512);
     out.extend_from_slice(&header_word.to_le_bytes());
@@ -354,7 +377,7 @@ fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32)
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SymEnc {
     x_max: u32,
     rcp: u64,
@@ -450,75 +473,22 @@ fn encode_rans_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> V
         return out;
     }
 
-    // Build cumulative frequency + division-free 63-bit reciprocal table for rANS encode.
-    let mut enc_tab = [SymEnc {
-        x_max: 0,
-        rcp: 0,
-        cmpl_freq: 0,
-        cum: 0,
-    }; 256];
-    let mut cum = 0u32;
-    for s in 0..256 {
-        let f = freqs[s] as u32;
-        if f > 0 {
-            // ceil(2^63 / f) without a software u128 division; 2^63 + f - 1 fits in u64.
-            let rcp = (1u64 << 63).div_ceil(f as u64);
-            enc_tab[s] = SymEnc {
-                x_max: ((RANS_L >> PROB_BITS) << 16) * f,
-                rcp,
-                cmpl_freq: (PROB_SCALE as u32) - f,
-                cum,
-            };
-            cum += f;
-        }
-    }
+    let enc_tab = build_sym_enc_table(&freqs);
 
-    // Emit u16 renormalization words into a backward buffer, then reverse into final payload.
-    let mut words_rev: Vec<u16> = Vec::with_capacity(n / 2 + 16);
+    // Emit u16 renormalization words backward, then reverse them into the final payload.
+    let mut words = WordWriter::new(n);
     let mut states = [RANS_L; 4];
-
-    #[inline(always)]
-    fn put_sym(state: &mut u32, sym: &SymEnc, words_rev: &mut Vec<u16>) {
-        let mut x = *state;
-        if x >= sym.x_max {
-            words_rev.push((x & 0xFFFF) as u16);
-            x >>= 16;
+    let (quads, rest) = stage_input.as_chunks::<4>();
+    for (state, &b) in states.iter_mut().zip(rest).rev() {
+        words.put(state, &enc_tab[usize::from(b)]);
+    }
+    for quad in quads.iter().rev() {
+        words.flush();
+        for (state, &b) in states.iter_mut().zip(quad).rev() {
+            words.put(state, &enc_tab[usize::from(b)]);
         }
-        let q = (((x as u128) * (sym.rcp as u128)) >> 63) as u32;
-        *state = x + q * sym.cmpl_freq + sym.cum;
     }
-
-    let rem = n & 3;
-    let aligned = n - rem;
-    for lane in (0..rem).rev() {
-        let b = stage_input[aligned + lane] as usize;
-        put_sym(&mut states[lane], &enc_tab[b], &mut words_rev);
-    }
-
-    let mut idx = aligned;
-    while idx > 0 {
-        idx -= 4;
-        put_sym(
-            &mut states[3],
-            &enc_tab[stage_input[idx + 3] as usize],
-            &mut words_rev,
-        );
-        put_sym(
-            &mut states[2],
-            &enc_tab[stage_input[idx + 2] as usize],
-            &mut words_rev,
-        );
-        put_sym(
-            &mut states[1],
-            &enc_tab[stage_input[idx + 1] as usize],
-            &mut words_rev,
-        );
-        put_sym(
-            &mut states[0],
-            &enc_tab[stage_input[idx] as usize],
-            &mut words_rev,
-        );
-    }
+    let words_rev = words.finish();
 
     let use_sparse = active <= 127;
     let table_bytes = if use_sparse { 1 + active * 3 } else { 1 + 384 };
