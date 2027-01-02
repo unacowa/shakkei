@@ -214,9 +214,7 @@ pub(super) fn fill_bgra_tile_u32(
     let px_bytes = color.to_le_bytes();
     for py in 0..(th as usize) {
         let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        for px in 0..(tw as usize) {
-            let p = row_off + px * 4;
-            dst_bgra[p..p + 4].copy_from_slice(&px_bytes);
-        }
+        let row = &mut dst_bgra[row_off..row_off + tw as usize * 4];
+        row.as_chunks_mut().0.fill(px_bytes);
     }
 }
