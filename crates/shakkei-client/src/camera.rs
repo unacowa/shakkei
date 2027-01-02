@@ -1,9 +1,9 @@
 //! The cameras of this computer: which there are, and the pictures of one, in H.264.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -22,6 +22,8 @@ use shakkei_proto::camera::{
     Camera, CameraMode, MAX_CAMERAS, MAX_CAMERA_MODES, VIRTUAL_CAMERA_PREFIX,
 };
 use tokio::sync::mpsc;
+
+use crate::newest::Newest;
 
 /// How a camera gives its pictures. Cameras that offer neither, such as the grey ones that
 /// recognise faces, are left out.
@@ -138,7 +140,7 @@ fn read_format(object: &Object) -> Vec<(CameraMode, Format)> {
         .collect()
 }
 
-fn serialize(object: Object) -> Result<Vec<u8>> {
+pub(crate) fn serialize(object: Object) -> Result<Vec<u8>> {
     let written = pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
         &Value::Object(object),
@@ -306,56 +308,11 @@ fn run_watch(
     Ok(())
 }
 
-/// Pictures sent that the server has not confirmed. More wait here, where a newer one can still
-/// take their place, instead of in the network's buffers.
-const MAX_IN_FLIGHT: usize = 4;
-
 /// A picture as the camera gave it.
 struct Raw {
     data: Vec<u8>,
     stride: usize,
     pts_ns: u64,
-}
-
-/// Between the camera's thread and the one that encodes.
-#[derive(Default)]
-struct Slot {
-    newest: Option<Raw>,
-    in_flight: VecDeque<u64>,
-    refresh: bool,
-    closed: bool,
-}
-
-#[derive(Default)]
-struct Shared {
-    slot: Mutex<Slot>,
-    changed: Condvar,
-}
-
-impl Shared {
-    fn change(&self, change: impl FnOnce(&mut Slot)) {
-        change(&mut self.slot.lock().unwrap_or_else(PoisonError::into_inner));
-        self.changed.notify_one();
-    }
-
-    /// The next picture to encode, and whether it must stand on its own. `None` once closed.
-    fn next(&self) -> Option<(Raw, bool)> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if slot.closed {
-                return None;
-            }
-            if slot.in_flight.len() < MAX_IN_FLIGHT {
-                if let Some(raw) = slot.newest.take() {
-                    return Some((raw, std::mem::take(&mut slot.refresh)));
-                }
-            }
-            slot = self
-                .changed
-                .wait(slot)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
 }
 
 /// An encoded picture.
@@ -366,7 +323,7 @@ pub struct CameraPicture {
 
 /// A camera that is open until this is dropped.
 pub struct CameraCapture {
-    shared: Arc<Shared>,
+    shared: Arc<Newest<Raw>>,
     quit_tx: pw::channel::Sender<()>,
 }
 
@@ -391,7 +348,7 @@ impl CameraCapture {
             .find(|(m, _)| **m == mode)
             .with_context(|| format!("the camera has no mode {mode:?}"))?;
         let serial = camera.camera.id;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Newest::default());
         let (quit_tx, quit_rx) = pw::channel::channel();
         // Never holds more than `MAX_IN_FLIGHT`.
         let (pictures_tx, pictures) = mpsc::unbounded_channel();
@@ -425,18 +382,17 @@ impl CameraCapture {
 
     /// The server got the picture of `pts_ns`, and those before it.
     pub fn arrived(&self, pts_ns: u64) {
-        self.shared
-            .change(|slot| slot.in_flight.retain(|&sent| sent > pts_ns));
+        self.shared.arrived(pts_ns);
     }
 
     /// The server could not decode a picture: make the next one stand on its own.
     pub fn refresh(&self) {
-        self.shared.change(|slot| slot.refresh = true);
+        self.shared.refresh();
     }
 }
 
 fn encode(
-    shared: &Shared,
+    shared: &Newest<Raw>,
     format: Format,
     mode: CameraMode,
     pictures: &mpsc::UnboundedSender<CameraPicture>,
@@ -513,11 +469,9 @@ fn capture_format(format: Format, mode: CameraMode) -> Object {
     object
 }
 
-/// Ask for buffers in memory that can be mapped. The kernel's cameras lend theirs as DMA-BUFs.
-fn capture_buffers() -> Object {
-    let types = (1 << spa::sys::SPA_DATA_MemFd)
-        | (1 << spa::sys::SPA_DATA_DmaBuf)
-        | (1 << spa::sys::SPA_DATA_MemPtr);
+/// Ask for buffers in memory of one of the `types`.
+pub(crate) fn mapped_buffers(types: &[u32]) -> Object {
+    let types = types.iter().fold(0, |types, one| types | 1 << one);
     let types = ChoiceValue::Int(Choice(
         ChoiceFlags::empty(),
         ChoiceEnum::Flags {
@@ -536,7 +490,7 @@ fn capture_buffers() -> Object {
 }
 
 fn run_capture(
-    shared: &Arc<Shared>,
+    shared: &Arc<Newest<Raw>>,
     serial: u32,
     format: Format,
     mode: CameraMode,
@@ -564,7 +518,12 @@ fn run_capture(
     )
     .context("PipeWire stream")?;
 
-    let buffers = serialize(capture_buffers())?;
+    let buffers = serialize(mapped_buffers(&[
+        spa::sys::SPA_DATA_MemFd,
+        // The kernel's cameras lend theirs.
+        spa::sys::SPA_DATA_DmaBuf,
+        spa::sys::SPA_DATA_MemPtr,
+    ]))?;
     let quit = mainloop.clone();
     let start = Instant::now();
     let shared = Arc::clone(shared);
@@ -734,36 +693,5 @@ mod tests {
             camera.formats,
             [Format::Jpeg, Format::Yuy2, Format::Jpeg, Format::Yuy2]
         );
-    }
-
-    #[test]
-    fn a_newer_picture_takes_the_place_of_one_that_waits() {
-        let shared = Shared::default();
-        let take = |pts_ns| {
-            shared.change(|slot| {
-                slot.newest = Some(Raw {
-                    data: vec![],
-                    stride: 0,
-                    pts_ns,
-                });
-            });
-        };
-        for pts in 0..MAX_IN_FLIGHT as u64 {
-            take(pts);
-            assert_eq!(shared.next().unwrap().0.pts_ns, pts);
-            shared.change(|slot| slot.in_flight.push_back(pts));
-        }
-        // The network is busy, and pictures go on coming.
-        take(10);
-        take(11);
-        std::thread::scope(|scope| {
-            let next = scope.spawn(|| shared.next().unwrap().0.pts_ns);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(!next.is_finished());
-            shared.change(|slot| slot.in_flight.retain(|&sent| sent > 0));
-            assert_eq!(next.join().unwrap(), 11);
-        });
-        shared.change(|slot| slot.closed = true);
-        assert!(shared.next().is_none());
     }
 }

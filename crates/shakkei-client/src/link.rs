@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::hosts::parse_uri;
-use crate::quic::{self, Connected, OtherVersion, SessionTakenOver};
+use crate::quic::{self, Connected, OtherVersion, Screens, SessionTakenOver};
 use crate::window::{ClientUiEvent, UiSender};
 
 /// With nothing arriving for this long, the link is poor: the server answers this client's
@@ -143,10 +143,11 @@ pub async fn stay_connected(
         Err(err) => return tell(("接続できませんでした", &format!("{err:#}"))).await,
     };
     let mut backoff = RETRY_FIRST;
+    let screens = Screens::default();
     loop {
         let since = Instant::now();
         let watcher = tokio::spawn(watch(connected.0.clone(), ui_tx.clone()));
-        let end = quic::run_session(connected, true, ui_tx.clone(), ctrl_rx).await;
+        let end = quic::run_session(connected, true, ui_tx.clone(), ctrl_rx, &screens).await;
         watcher.abort();
         // A watcher that is just reporting must not do so after `LinkLost`.
         let _ = watcher.await;

@@ -1,9 +1,11 @@
 //! The client's end of the desktop services: shows the session's tray items and media players on
 //! the local session bus as if local apps had them, and holds the session's requests to keep the
-//! screen on. Everything is gone from the local desktop when the connection ends.
+//! screen on. Everything is gone from the local desktop when the connection ends. What needs the
+//! connection only to start, [`screen`], is asked for by itself.
 
 mod inhibit;
 mod media;
+pub mod screen;
 mod tray;
 
 use std::sync::Arc;

@@ -19,6 +19,7 @@ use crate::window::{ActiveCursor, ClientUiEvent, CursorImage, UiSender};
 use super::camera::Cameras;
 use super::connect::{closed_as_superseded, connect_and_auth, Connected, SessionTakenOver};
 use super::offers::spawn_clipboard_applier;
+use super::screen::Screens;
 use super::sound::{play_app_stream, spawn_audio_datagram_reader, AudioSinkMap, Microphone};
 
 /// Connect to the Shakkei server, verify its TLS fingerprint, and run the session loops.
@@ -39,17 +40,26 @@ pub async fn run_client(
         initial_scale,
     )
     .await?;
-    let end = run_session(connected, enable_audio_bridge, ui_tx.clone(), ctrl_rx).await;
+    let screens = Screens::default();
+    let end = run_session(
+        connected,
+        enable_audio_bridge,
+        ui_tx.clone(),
+        ctrl_rx,
+        &screens,
+    )
+    .await;
     let _ = ui_tx.send(ClientUiEvent::Disconnected);
     end
 }
 
-/// Run the session on a connection until it ends.
+/// Run the session on a connection until it ends. The `screens` shared then wait for the next one.
 pub(crate) async fn run_session(
     (conn, mut send, mut recv, _codec): Connected,
     enable_audio_bridge: bool,
     ui_tx: UiSender,
     ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    screens: &Screens,
 ) -> Result<()> {
     // Forget the connection's cancelled and paused files however this returns.
     let _forget_transfers = shakkei_proto::transfers::ConnectionGuard::new(conn.stable_id());
@@ -81,6 +91,7 @@ pub(crate) async fn run_session(
         Arc::new(crate::icon::decode_icon_rgba),
     );
     let mut cameras = Cameras::new(conn.clone(), notify_reply_tx.clone());
+    let screen_link = screens.attach(conn.clone(), notify_reply_tx.clone());
     let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
 
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
@@ -161,6 +172,7 @@ pub(crate) async fn run_session(
                 }
                 ControlMessage::SetMicActive { active } => microphone.set_wanted(active),
                 ControlMessage::Camera(message) => cameras.handle(message),
+                ControlMessage::Screen(message) => screen_link.handle(message),
                 msg => {
                     if let Some(event) = ui_event(msg) {
                         let _ = ui_tx.send(event);
@@ -181,6 +193,7 @@ pub(crate) async fn run_session(
     writer_task.abort();
     drop(microphone);
     drop(cameras);
+    drop(screen_link);
     audio_dgram_task.abort();
     uni_task.abort();
     if taken_over {
