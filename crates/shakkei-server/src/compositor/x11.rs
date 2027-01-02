@@ -232,8 +232,12 @@ impl AppState {
         let told = self.ledger.set_names(window_id, title, app_id);
         self.tell(told);
         let announced = self.ledger.is_announced(window_id);
+        let is_new = self
+            .buffers
+            .pending_damage(&wl_surface.id())
+            .is_some_and(|damage| self.is_changed_in(window_id, &new_frame, damage));
         let prev = self.ledger.frame(window_id);
-        if announced && prev == Some(&new_frame) {
+        if announced && !is_new && prev == Some(&new_frame) {
             return;
         }
         let same_layout = prev.is_some_and(|prev| {
@@ -255,7 +259,10 @@ impl AppState {
             self.ledger.replace_pixels(window_id, new_frame.pixels);
             return;
         }
-        let events = self.ledger.commit(window_id, new_frame, damage);
+        // Compared above if it was announced.
+        let events = self
+            .ledger
+            .commit(window_id, new_frame, damage, is_new || announced);
         self.tell(events);
         if !announced {
             self.resync_dialogs();

@@ -560,7 +560,7 @@ mod tests {
         let mut ledger = Ledger::default();
         for (id, colour) in [(WINDOW, BLUE), (OTHER, RED)] {
             ledger.add_toplevel(id, false);
-            ledger.commit(id, frame(colour, (4, 3), scale), FrameDamage::Full);
+            ledger.commit(id, frame(colour, (4, 3), scale), FrameDamage::Full, false);
         }
         ledger
     }

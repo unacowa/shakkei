@@ -50,6 +50,13 @@ pub(super) struct Buffers {
     shm_uploads: HashMap<ObjectId, ShmUpload>,
 }
 
+impl Buffers {
+    /// What [`AppState::take_surface_damage`] would take, if anything was reported.
+    pub(super) fn pending_damage(&self, id: &ObjectId) -> Option<&FrameDamage> {
+        self.damage.get(id).map(|state| &state.pending)
+    }
+}
+
 /// Damage a surface's clients reported since its frame was last composited.
 #[derive(Default)]
 pub(super) struct SurfaceDamageState {

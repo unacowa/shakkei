@@ -320,12 +320,14 @@ impl<P: Clone + PartialEq> Ledger<P> {
         }
     }
 
-    /// A new picture of toplevel `id`. The first one announces the window.
+    /// A new picture of toplevel `id`. The first one announces the window. One like the last is
+    /// left out; it is not compared if it `is_new`, which reads all of both at worst.
     pub(crate) fn commit(
         &mut self,
         id: WindowId,
         frame: Frame<P>,
         damage: FrameDamage,
+        is_new: bool,
     ) -> Vec<Event<P>> {
         let mut events = Vec::new();
         let Some(entry) = self.entries.get_mut(&id) else {
@@ -334,7 +336,7 @@ impl<P: Clone + PartialEq> Ledger<P> {
         let Kind::Toplevel(toplevel) = &mut entry.kind else {
             return events;
         };
-        if entry.frame.as_ref() == Some(&frame) {
+        if !is_new && entry.frame.as_ref() == Some(&frame) {
             return events;
         }
         let (width, height) = (frame.geometry.width, frame.geometry.height);
@@ -487,7 +489,7 @@ mod tests {
     }
 
     fn commit(ledger: &mut Ledger<u32>, id: WindowId, pixels: u32) -> Events {
-        ledger.commit(id, frame(pixels, 80, 60), FrameDamage::Full)
+        ledger.commit(id, frame(pixels, 80, 60), FrameDamage::Full, false)
     }
 
     fn kinds(events: &Events) -> Vec<&'static str> {
@@ -639,7 +641,7 @@ mod tests {
         );
         assert_eq!(kinds(&commit(&mut ledger, 1, 7)), [] as [&str; 0]);
         assert_eq!(kinds(&commit(&mut ledger, 1, 8)), ["frame"]);
-        let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full);
+        let resized = ledger.commit(1, frame(9, 90, 60), FrameDamage::Full, false);
         assert_eq!(kinds(&resized), ["frame"]);
         assert_eq!(kinds(&ledger.snapshot()), ["created", "frame", "parent"]);
     }
@@ -864,7 +866,7 @@ mod tests {
             }
             5..=7 => {
                 let frame = frame(step, 10 + small(random), 10);
-                ledger.commit(id, frame, FrameDamage::Full)
+                ledger.commit(id, frame, FrameDamage::Full, false)
             }
             8 | 9 => ledger.commit_popup(popup, frame(step, 5 + small(random), 5)),
             10 => {

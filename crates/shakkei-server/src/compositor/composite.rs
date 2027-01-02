@@ -422,12 +422,26 @@ impl AppState {
             self.ledger.set_names(window_id, title, app_id);
         }
         let frame = layout.frame(composite);
-        let events = self.ledger.commit(window_id, frame, damage);
+        let is_new = self.is_changed_in(window_id, &frame, &damage);
+        let events = self.ledger.commit(window_id, frame, damage, is_new);
         self.tell(events);
         if !announced && self.ledger.is_announced(window_id) {
             // Its own relationship, and those of the dialogs that waited for it.
             self.resync_dialogs();
         }
+    }
+
+    /// Whether `frame` differs from the last one of the window inside `damage`.
+    pub(super) fn is_changed_in(
+        &self,
+        window_id: WindowId,
+        frame: &CachedFrame,
+        damage: &FrameDamage,
+    ) -> bool {
+        let size = (frame.width, frame.height);
+        self.ledger
+            .frame(window_id)
+            .is_some_and(|last| frame.pixels.differs_in(&last.pixels, size, damage))
     }
 
     /// What changed of the picture of `layout` since the last one: the surfaces' own damage

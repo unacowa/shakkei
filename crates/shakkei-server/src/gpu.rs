@@ -349,6 +349,32 @@ impl PartialEq for FramePixels {
 impl Eq for FramePixels {}
 
 impl FramePixels {
+    /// Whether frames of `width`x`height` on the CPU differ inside `damage`. Finds most new
+    /// frames different at once, where `==` reads on until the first difference. `false` says
+    /// nothing.
+    pub(crate) fn differs_in(
+        &self,
+        other: &Self,
+        (width, height): (u32, u32),
+        damage: &FrameDamage,
+    ) -> bool {
+        let (Self::Cpu(a), Self::Cpu(b)) = (self, other) else {
+            return false;
+        };
+        let stride = width as usize * 4;
+        if a.len() != b.len() || a.len() != stride * height as usize {
+            return false;
+        }
+        let rects = damage.clipped_rects(width, height).unwrap_or_default();
+        rects.into_iter().any(|(x, y, w, h)| {
+            (y..y + h).any(|row| {
+                let at = row as usize * stride + x as usize * 4;
+                let row = at..at + w as usize * 4;
+                a[row.clone()] != b[row]
+            })
+        })
+    }
+
     /// Materialize CPU `BGRA` bytes on demand (zero-cost clone for `Cpu`; GPU staging readback for
     /// cold paths like popups, cursors, `Lz4Delta`, or multi-subsurface trees).
     pub fn to_cpu_bgra(&self) -> Arc<Vec<u8>> {
@@ -1687,6 +1713,30 @@ mod tests {
     use smithay::backend::renderer::sync::Fence as _;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
+
+    #[test]
+    fn frames_that_differ_in_the_damage_are_told_apart() {
+        let size = (20, 10);
+        let cpu = |changed: Option<(usize, usize)>| {
+            let mut bytes = vec![7u8; 20 * 10 * 4];
+            if let Some((x, y)) = changed {
+                bytes[(y * 20 + x) * 4 + 3] = 8;
+            }
+            FramePixels::Cpu(Arc::new(bytes))
+        };
+        let damage = |x, y, w, h| {
+            let rect = Rectangle::new((x, y).into(), (w, h).into());
+            FrameDamage::Rects(vec![rect])
+        };
+        let (old, new) = (cpu(None), cpu(Some((19, 9))));
+        assert!(new.differs_in(&old, size, &damage(15, 5, 50, 50)));
+        // All of these leave the question to `==`.
+        assert!(!new.differs_in(&old, size, &damage(0, 0, 19, 10)));
+        assert!(!new.differs_in(&old, size, &FrameDamage::Full));
+        assert!(!new.differs_in(&old, size, &FrameDamage::empty()));
+        assert!(!new.differs_in(&old, (20, 11), &damage(0, 0, 20, 11)));
+        assert!(!cpu(None).differs_in(&old, size, &damage(0, 0, 20, 10)));
+    }
 
     fn wait_readback_ready(gpu: &mut GpuImporter, rb: Readback) -> Result<ImportedFrame> {
         match rb {
