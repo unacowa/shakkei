@@ -21,13 +21,14 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use calloop::generic::Generic;
 use calloop::{Interest, Mode, PostAction};
-use shakkei_desktop::share::{Node, Request, Window};
+use shakkei_desktop::share::{Node, Request, Window, WindowPicture};
 use shakkei_proto::WindowId;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Physical, Point, Rectangle};
 use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
+use crate::downscale::BoxDownscaler;
 use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
 use crate::share::{Drawing, PipeWire, Pointer, PointerImage, SharedPicture, Target, WindowStream};
 use crate::windows::{Event, Frame, Ledger};
@@ -111,6 +112,24 @@ impl AppState {
                 let mut windows: Vec<_> = self.list_windows().into_iter().map(window).collect();
                 windows.sort_by_key(|window| window.id);
                 let _ = reply.send(windows);
+            }
+            Request::Pictures { pictures } => {
+                let windows = self.list_windows().into_iter();
+                let look = |id| Some((id, self.shared_picture(id)?));
+                let looks: Vec<_> = windows.filter_map(|window| look(window.id)).collect();
+                // Each takes some milliseconds, which the compositor does not have.
+                let make = move || {
+                    for (id, picture) in looks {
+                        let small = picture.small(id, WindowPicture::MAX);
+                        if small.is_some_and(|small| pictures.send(small).is_err()) {
+                            return;
+                        }
+                    }
+                };
+                let thread = std::thread::Builder::new().name("window-pictures".to_owned());
+                if let Err(err) = thread.spawn(make) {
+                    warn!(error = %err, "no pictures of the windows to pick from");
+                }
             }
             Request::Start {
                 window_id,
@@ -374,6 +393,30 @@ impl Picture<FramePixels> {
         Ok(done.into())
     }
 
+    /// It for the user to pick window `id` by, no larger than `max`.
+    fn small(&self, id: WindowId, max: (u32, u32)) -> Option<WindowPicture> {
+        let (width, height) = self.size;
+        let mut bgra = vec![0; usize::try_from(width.checked_mul(height)?.checked_mul(4)?).ok()?];
+        self.draw(&mut bgra);
+        let by = |side: u32, max: u32| f64::from(max) / f64::from(side);
+        let by = by(width, max.0).min(by(height, max.1)).min(1.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "between 1 and the side itself"
+        )]
+        let side = |side: u32, max: u32| ((f64::from(side) * by).round() as u32).clamp(1, max);
+        let to = (side(width, max.0), side(height, max.1));
+        let mut small = vec![0; (to.0 * to.1 * 4) as usize];
+        BoxDownscaler::default().downscale(&bgra, self.size, &mut small, to);
+        Some(WindowPicture {
+            id,
+            width: to.0,
+            height: to.1,
+            bgra: small,
+        })
+    }
+
     /// Draw it into `memory`, rows of BGRx. What no layer covers is black.
     #[expect(clippy::cast_sign_loss, reason = "a size is not negative")]
     fn draw(&self, memory: &mut [u8]) {
@@ -578,6 +621,21 @@ mod tests {
         ledger.add_popup(MENU, WINDOW, (0, 0));
         ledger.commit_popup(MENU, frame(GREEN, (4, 3), 1));
         assert_eq!(drawn(&ledger, |_, _| true), vec![vec![GREEN; 8]; 6]);
+    }
+
+    #[test]
+    fn a_small_picture_keeps_its_shape() {
+        let picture = Picture::of(&ledger(2), WINDOW, |_, _| true).unwrap();
+        for (max, size) in [
+            ((8, 8), (8, 6)),
+            ((4, 9), (4, 3)),
+            ((99, 2), (3, 2)),
+            ((1, 1), (1, 1)),
+        ] {
+            let small = picture.small(WINDOW, max).unwrap();
+            assert_eq!((small.width, small.height), size);
+            assert_eq!(small.bgra, BLUE.repeat((size.0 * size.1) as usize));
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@
 )]
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use shakkei_proto::WindowId;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Structure, Value};
@@ -77,7 +78,8 @@ pub struct Window {
 /// What [`PROGRAM`] is there for: the first line of its standard input, as JSON.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Question {
-    /// Which window? It writes the id of the one the user picked, or nothing.
+    /// Which window? It writes the id of the one the user picked, or nothing. After the question
+    /// come [`WindowPicture`]s, for as long as it takes to make them.
     Pick {
         /// Who asks, empty if unknown.
         app_id: String,
@@ -86,6 +88,43 @@ pub enum Question {
     /// Show that this window is shared. It ends when the user ends the share, or when its
     /// standard input does, as the share is over.
     Sharing { title: String },
+}
+
+/// What a window looks like, small.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPicture {
+    pub id: WindowId,
+    pub width: u32,
+    pub height: u32,
+    /// Rows without gaps, with premultiplied alpha. Comes after a line with the rest.
+    #[serde(skip)]
+    pub bgra: Vec<u8>,
+}
+
+impl WindowPicture {
+    /// The sides of the largest that is made.
+    pub const MAX: (u32, u32) = (256, 144);
+
+    fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(self)?;
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&self.bgra);
+        Ok(bytes)
+    }
+
+    /// The next one, until the input ends.
+    pub fn read(input: &mut impl BufRead) -> Option<Self> {
+        let mut line = String::new();
+        input.read_line(&mut line).ok()?;
+        let mut picture: Self = serde_json::from_str(&line).ok()?;
+        let (width, height) = (picture.width, picture.height);
+        if width > Self::MAX.0 || height > Self::MAX.1 {
+            return None;
+        }
+        picture.bgra = vec![0; usize::try_from(width * height * 4).ok()?];
+        input.read_exact(&mut picture.bgra).ok()?;
+        Some(picture)
+    }
 }
 
 /// A `PipeWire` stream that apps can connect to.
@@ -102,6 +141,10 @@ pub struct Node {
 pub enum Request {
     Windows {
         reply: oneshot::Sender<Vec<Window>>,
+    },
+    /// What the windows look like, one after the other, until nobody listens any more.
+    Pictures {
+        pictures: mpsc::UnboundedSender<WindowPicture>,
     },
     /// Make a stream of a window, and drop `started` if that fails.
     Start {
@@ -383,9 +426,24 @@ impl ScreenShare {
         let ids: Vec<WindowId> = windows.iter().map(|w| w.id).collect();
         let mut command = self.program()?;
         command.stdout(Stdio::piped()).kill_on_drop(true);
-        let (picker, stdin) = start(command, &Question::Pick { app_id, windows }).await?;
-        drop(stdin);
-        let answer = picker.wait_with_output().await?.stdout;
+        let (picker, mut input) = start(command, &Question::Pick { app_id, windows }).await?;
+        // The user need not wait for them.
+        let (pictures, mut made) = mpsc::unbounded_channel();
+        if let Some(windows) = self.0.windows.get() {
+            (windows.ask)(Request::Pictures { pictures });
+        }
+        let show = async move {
+            while let Some(picture) = made.recv().await {
+                input.write_all(&picture.to_bytes()?).await?;
+            }
+            anyhow::Ok(())
+        };
+        let mut answer = std::pin::pin!(picker.wait_with_output());
+        let answer = tokio::select! {
+            answer = &mut answer => answer,
+            _ = show => answer.await,
+        };
+        let answer = answer?.stdout;
         let picked = String::from_utf8_lossy(&answer).trim().parse().ok();
         Ok(picked.filter(|id| ids.contains(id)))
     }
@@ -829,6 +887,29 @@ mod tests {
         assert_eq!(types(SOURCE_WINDOW), Some(Selection::default()));
         let either = types(SOURCE_MONITOR | SOURCE_WINDOW);
         assert_eq!(either, Some(Selection::default()));
+    }
+
+    #[test]
+    fn pictures_follow_the_question() {
+        let picture = |id, width: u32, height: u32| WindowPicture {
+            id,
+            width,
+            height,
+            // Line ends among the pixels are no line ends.
+            bgra: vec![b'\n'; (width * height * 4) as usize],
+        };
+        let sent = [picture(1, 3, 2), picture(2, 1, 1)];
+        let bytes: Vec<u8> = sent.iter().flat_map(|p| p.to_bytes().unwrap()).collect();
+        let mut input = bytes.as_slice();
+        let read = std::iter::from_fn(|| WindowPicture::read(&mut input));
+        assert_eq!(read.collect::<Vec<_>>(), sent);
+        // One that is cut off is none.
+        assert_eq!(
+            WindowPicture::read(&mut &bytes[..bytes.len() - 1][..40]),
+            None
+        );
+        let large = picture(3, WindowPicture::MAX.0 + 1, 1).to_bytes().unwrap();
+        assert_eq!(WindowPicture::read(&mut large.as_slice()), None);
     }
 
     #[test]

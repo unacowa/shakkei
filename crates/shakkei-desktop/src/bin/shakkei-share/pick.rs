@@ -1,16 +1,20 @@
 //! Asks the user which window to share.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, glib, pango};
-use shakkei_desktop::share::Window;
+use gtk4::{gdk, gio, glib, graphene, pango};
+use shakkei_desktop::share::{Window, WindowPicture};
 use shakkei_proto::WindowId;
+use tokio::sync::mpsc;
 
 use crate::MARGIN;
 
 const ICON_SIZE: i32 = 32;
+/// Of a [`WindowPicture`] per logical one, so that it is sharp on most screens.
+const PIXELS: u32 = 2;
 
 struct Texts {
     title: &'static str,
@@ -60,9 +64,13 @@ pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<Wi
         .css_classes(["boxed-list"])
         .build();
     list.set_placeholder(Some(&gtk4::Label::new(Some(texts.no_windows))));
+    let mut pictures = HashMap::new();
     for window in windows {
-        list.append(&row(window, &apps));
+        let picture = picture_area();
+        list.append(&row(window, &picture, &apps));
+        pictures.insert(window.id, picture);
     }
+    fill(pictures);
     let scrolled = gtk4::ScrolledWindow::builder()
         .child(&list)
         .vexpand(true)
@@ -86,8 +94,8 @@ pub(crate) fn ask(app_id: &str, windows: &[Window], japanese: bool) -> Option<Wi
         .title(texts.title)
         .titlebar(&header)
         .child(&content)
-        .default_width(480)
-        .default_height(420)
+        .default_width(560)
+        .default_height(480)
         .build();
 
     let main_loop = glib::MainLoop::new(None, false);
@@ -141,7 +149,52 @@ fn app_info<'a>(apps: &'a [gio::AppInfo], app_id: &str) -> Option<&'a gio::AppIn
         .find(|app| app.id().is_some_and(|id| id.eq_ignore_ascii_case(&file)))
 }
 
-fn row(window: &Window, apps: &[gio::AppInfo]) -> gtk4::Box {
+/// Room for a [`WindowPicture`], so that nothing moves when that comes.
+fn picture_area() -> gtk4::Picture {
+    let (width, height) = WindowPicture::MAX;
+    let logical = |side: u32| i32::try_from(side / PIXELS).unwrap_or_default();
+    gtk4::Picture::builder()
+        .content_fit(gtk4::ContentFit::ScaleDown)
+        .width_request(logical(width))
+        .height_request(logical(height))
+        .build()
+}
+
+/// Show what the windows look like, which comes on standard input.
+fn fill(pictures: HashMap<WindowId, gtk4::Picture>) {
+    let (sender, mut made) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        while let Some(picture) = WindowPicture::read(&mut input) {
+            if sender.send(picture).is_err() {
+                return;
+            }
+        }
+    });
+    glib::spawn_future_local(async move {
+        while let Some(made) = made.recv().await {
+            let sides = (i32::try_from(made.width), i32::try_from(made.height));
+            let (Some(area), (Ok(width), Ok(height))) = (pictures.get(&made.id), sides) else {
+                continue;
+            };
+            let texture = gdk::MemoryTexture::new(
+                width,
+                height,
+                gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &glib::Bytes::from_owned(made.bgra),
+                made.width as usize * 4,
+            );
+            let logical = |side: u32| (side / PIXELS).max(1) as f32;
+            let size = graphene::Size::new(logical(made.width), logical(made.height));
+            let snapshot = gtk4::Snapshot::new();
+            let place = graphene::Rect::new(0.0, 0.0, size.width(), size.height());
+            snapshot.append_texture(&texture, &place);
+            area.set_paintable(snapshot.to_paintable(Some(&size)).as_ref());
+        }
+    });
+}
+
+fn row(window: &Window, picture: &gtk4::Picture, apps: &[gio::AppInfo]) -> gtk4::Box {
     let app = app_info(apps, &window.app_id);
     let icon = match app.and_then(AppInfoExt::icon) {
         Some(icon) => gtk4::Image::from_gicon(&icon),
@@ -157,6 +210,7 @@ fn row(window: &Window, apps: &[gio::AppInfo]) -> gtk4::Box {
             .build()
     };
     let names = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    names.set_valign(gtk4::Align::Center);
     names.append(&label(&window.title));
     let name = label(&name);
     name.add_css_class("dim-label");
@@ -167,6 +221,7 @@ fn row(window: &Window, apps: &[gio::AppInfo]) -> gtk4::Box {
     row.set_margin_bottom(MARGIN / 2);
     row.set_margin_start(MARGIN / 2);
     row.set_margin_end(MARGIN / 2);
+    row.append(picture);
     row.append(&icon);
     row.append(&names);
     row
