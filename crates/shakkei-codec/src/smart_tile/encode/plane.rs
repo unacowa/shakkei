@@ -14,6 +14,7 @@ use crate::smart_tile::loop_filter::{
 };
 use crate::smart_tile::predict::fill_planar_pred_64;
 use crate::smart_tile::quant::{quantize_div, quantize_div_deadzone};
+use crate::smart_tile::simd::{self, try_avx2};
 
 /// Write a quantized signed coefficient using 1 byte for `[-127, 127]` or 3 bytes (`0x80` + i16 LE).
 #[inline]
@@ -33,35 +34,48 @@ fn encode_rle_block(q_block: &[i32; 64], prev_dc: &mut i32, out: &mut Vec<u8>) {
     write_coeff(out, dc - *prev_dc);
     *prev_dc = dc;
 
-    let mut last_nz = 0usize;
-    for zi in (1..64).rev() {
-        if q_block[ZIGZAG[zi]] != 0 {
-            last_nz = zi;
-            break;
-        }
-    }
-    if last_nz == 0 {
-        out.push(0); // EOB immediately
-        return;
-    }
+    let flags = q_block.map(|v| u8::from(v != 0));
+    let nonzero = flags.as_chunks::<8>().0.iter().rev().fold(0, |mask, &f| {
+        // Gathers the lowest bit of each byte in the highest one.
+        mask << 8 | u64::from_le_bytes(f).wrapping_mul(0x0102_0408_1020_4080) >> 56
+    });
+    write_runs(nonzero, |i| q_block[i], out);
+}
 
-    let mut zeros = 0u8;
-    for zi in 1..=last_nz {
-        let v = q_block[ZIGZAG[zi]];
-        if v == 0 {
-            zeros += 1;
-        } else {
-            // Token byte: bit 7 = 0 means (run + 1) followed by coeff; 0 = EOB.
-            // Since last_nz <= 63, zeros <= 62, so (zeros + 1) is always in 1..=63.
-            out.push(zeros + 1);
-            write_coeff(out, v);
-            zeros = 0;
-        }
+/// Write the AC coefficients of a block: for each of those that are not zero its distance from
+/// the one before, in zigzag order, and its value. The end is marked unless the last one is
+/// there. Bit `i` of `nonzero` tells whether coefficient `i`, in natural order, is not zero.
+#[inline(always)]
+fn write_runs(nonzero: u64, value: impl Fn(usize) -> i32, out: &mut Vec<u8>) {
+    let mut ac = nonzero & !1;
+    let mut zigzag = 0u64;
+    while ac != 0 {
+        zigzag |= 1 << UNZIGZAG[ac.trailing_zeros() as usize];
+        ac &= ac - 1;
     }
-    if last_nz < 63 {
+    let mut last = 0;
+    while zigzag != 0 {
+        let at = zigzag.trailing_zeros();
+        zigzag &= zigzag - 1;
+        out.push((at - last) as u8);
+        write_coeff(out, value(ZIGZAG[at as usize]));
+        last = at;
+    }
+    if last < 63 {
         out.push(0); // EOB
     }
 }
+
+/// Where in zigzag order each coefficient of an 8x8 block is.
+const UNZIGZAG: [u8; 64] = {
+    let mut table = [0; 64];
+    let mut at = 0;
+    while at < 64 {
+        table[ZIGZAG[at]] = at as u8;
+        at += 1;
+    }
+    table
+};
 
 /// Encode a 64x64 non-SCC luma plane using `TX_16x16` (4x4 grid of 16x16 integer DCT blocks
 /// with a 16-bit CBP bitmask) and reconstruct into `recon_plane` bit-identically.
@@ -570,10 +584,15 @@ pub(crate) fn encode_plane_qblocks(
     }
 }
 
+/// For each block of 64 coefficients, two in each word, which of them are not zero.
+pub(crate) fn nonzero_packed(blocks: &[[i32; 32]], masks: &mut [u64]) {
+    try_avx2!(nonzero_packed(blocks, masks));
+    simd::nonzero_packed_scalar(blocks, masks);
+}
+
 /// Like [`encode_plane_qblocks`], but reads blocks straight from the GPU's packed layout (32 words
 /// per block, two `i16` coefficients per word in natural order) and emits identical bytes.
-/// Fuses `cbp`/`ac_bits` detection into one scan and runs forward zigzag RLE directly on the packed
-/// words without unpacking into `[i32; 64]` or doing a reverse `last_nz` scan.
+/// Finds the coefficients that are not zero in one scan, and visits only those.
 pub(crate) fn encode_plane_packed(
     words: &[i32],
     blocks_x: usize,
@@ -581,45 +600,20 @@ pub(crate) fn encode_plane_packed(
     out: &mut Vec<u8>,
 ) {
     #[inline(always)]
-    fn write_rle_packed(blk: &[i32], dc: i32, prev_dc: &mut i32, out: &mut Vec<u8>) {
+    fn write_rle_packed(blk: &[i32], nonzero: u64, dc: i32, prev_dc: &mut i32, out: &mut Vec<u8>) {
         out.reserve(256);
         write_coeff(out, dc - *prev_dc);
         *prev_dc = dc;
-        let mut zeros = 0u8;
-        for &z_u8 in &ZIGZAG[1..64] {
-            let z = z_u8;
-            let w = blk[z >> 1] as u32;
-            let v = ((w >> ((z & 1) << 4)) as u16) as i16 as i32;
-            if v == 0 {
-                zeros += 1;
-            } else {
-                out.push(zeros + 1);
-                write_coeff(out, v);
-                zeros = 0;
-            }
-        }
-        if zeros > 0 {
-            out.push(0); // EOB
-        }
+        let value = |i: usize| i32::from((blk[i >> 1] as u32 >> ((i & 1) << 4)) as i16);
+        write_runs(nonzero, value, out);
     }
 
     let count = blocks_x * blocks_y;
     let mut cbp = 0u64;
-    let mut ac_mask = 0u64;
-    for i in 0..count {
-        let blk = &words[i * 32..i * 32 + 32];
-        let w0 = blk[0] as u32;
-        let mut ac = w0 >> 16;
-        for &w in &blk[1..32] {
-            ac |= w as u32;
-        }
-        if (w0 | ac) != 0 {
-            let bit = 1u64 << i;
-            cbp |= bit;
-            if ac != 0 {
-                ac_mask |= bit;
-            }
-        }
+    let mut nonzero = [0u64; 64];
+    nonzero_packed(words[..count * 32].as_chunks().0, &mut nonzero);
+    for (i, &nonzero) in nonzero.iter().enumerate() {
+        cbp |= u64::from(nonzero != 0) << i;
     }
     if cbp == 0 {
         out.push(PLANE_MODE_ZERO);
@@ -638,12 +632,12 @@ pub(crate) fn encode_plane_packed(
             rem &= !bit;
             let blk = &words[i * 32..i * 32 + 32];
             let dc = (blk[0] as u32 & 0xFFFF) as u16 as i16 as i32;
-            if (ac_mask & bit) == 0 {
+            if nonzero[i] & !1 == 0 {
                 write_coeff(out, dc - prev_dc);
                 prev_dc = dc;
                 out.push(0);
             } else {
-                write_rle_packed(blk, dc, &mut prev_dc, out);
+                write_rle_packed(blk, nonzero[i], dc, &mut prev_dc, out);
             }
         }
         return;
@@ -671,12 +665,12 @@ pub(crate) fn encode_plane_packed(
             &mut prev_dc
         };
         let blk = &words[i * 32..i * 32 + 32];
-        if (ac_mask & (1u64 << i)) == 0 {
+        if nonzero[i] & !1 == 0 {
             write_coeff(out, dc - *pred);
             *pred = dc;
             out.push(0); // EOB immediately
         } else {
-            write_rle_packed(blk, dc, pred, out);
+            write_rle_packed(blk, nonzero[i], dc, pred, out);
         }
     }
 }

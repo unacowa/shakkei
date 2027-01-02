@@ -119,6 +119,15 @@ pub(crate) fn idct_8x8_scalar(coeffs: &[i32; 64]) -> [i32; 64] {
     out
 }
 
+pub(crate) fn nonzero_packed_scalar(blocks: &[[i32; 32]], masks: &mut [u64]) {
+    for (blk, mask) in blocks.iter().zip(masks) {
+        *mask = 0;
+        for (i, &w) in blk.iter().enumerate() {
+            *mask |= (u64::from(w as u16 != 0) | u64::from(w >> 16 != 0) << 1) << (i * 2);
+        }
+    }
+}
+
 pub(crate) fn bgra_tile_to_ycbcr420_scalar(
     bgra: &[u8],
     fb_w: u32,

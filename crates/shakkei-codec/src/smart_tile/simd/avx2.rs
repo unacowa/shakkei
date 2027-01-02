@@ -1492,6 +1492,20 @@ pub(crate) fn count_identical_pixels(
 }
 
 #[target_feature(enable = "avx2")]
+pub(crate) fn nonzero_packed(blocks: &[[i32; 32]], masks: &mut [u64]) {
+    for (blk, mask) in blocks.iter().zip(masks) {
+        let half = |at: usize| {
+            let zero = _mm256_setzero_si256();
+            let a = _mm256_cmpeq_epi16(load(blk, at), zero);
+            let b = _mm256_cmpeq_epi16(load(blk, at + 8), zero);
+            let zeros = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi16(a, b));
+            u64::from(!_mm256_movemask_epi8(zeros) as u32)
+        };
+        *mask = half(0) | half(16) << 32;
+    }
+}
+
+#[target_feature(enable = "avx2")]
 pub(crate) fn xor_encode_row(ref_row: &mut [u8], cur_row: &[u8], out: &mut Vec<u8>) {
     xor_encode_row_scalar(ref_row, cur_row, out);
 }

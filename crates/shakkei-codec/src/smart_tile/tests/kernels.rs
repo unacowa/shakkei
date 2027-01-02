@@ -17,6 +17,7 @@ use crate::smart_tile::decode::SmartTileDecoder;
 use crate::smart_tile::encode::gpu_batch::encode_tiles_with_gpu;
 use crate::smart_tile::encode::lossless::count_identical_pixels;
 use crate::smart_tile::encode::motion::{tile_equals, tile_equals_shifted};
+use crate::smart_tile::encode::plane::nonzero_packed;
 use crate::smart_tile::encode::screen::tile_is_opaque;
 #[cfg(feature = "gpu-encoder")]
 use crate::smart_tile::encode::scroll::detect_scroll_in_changed_columns;
@@ -35,7 +36,6 @@ use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_Q
 use crate::smart_tile::{apply_test_overrides, simd};
 
 #[test]
-#[test]
 fn copies_past_the_cache_are_exact_at_any_alignment() {
     let src: Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 251) as u8).collect();
     for len in [0, 1, 63, 64, 65, 200, 900] {
@@ -49,6 +49,7 @@ fn copies_past_the_cache_are_exact_at_any_alignment() {
     }
 }
 
+#[test]
 fn simd_kernels_match_scalar_bit_for_bit() {
     let mut rng = 0x853c_49e6_748f_ea9bu64;
     let mut next_u32 = || -> u32 {
@@ -57,6 +58,22 @@ fn simd_kernels_match_scalar_bit_for_bit() {
             .wrapping_add(1442695040888963407);
         (rng >> 32) as u32
     };
+
+    // 0. Masks of packed coefficients, of any density.
+    for zeros in 0..8 {
+        let mut word = || {
+            if next_u32() % 8 < zeros {
+                0
+            } else {
+                next_u32() & 0xFFFF
+            }
+        };
+        let blocks = [(); 64].map(|()| [(); 32].map(|()| (word() | word() << 16) as i32));
+        let (mut got, mut expected) = ([0; 64], [0; 64]);
+        nonzero_packed(&blocks, &mut got);
+        simd::nonzero_packed_scalar(&blocks, &mut expected);
+        assert_eq!(got, expected);
+    }
 
     // 1. 2D 8x8 DCT and IDCT bit-exactness across 256 random blocks (including full [-255, 255] & [-32768, 32768] bounds).
     for iter in 0..256 {
