@@ -14,10 +14,13 @@
     clippy::unwrap_used
 )]
 
-use std::cell::Cell;
-use std::os::fd::{AsFd, BorrowedFd};
-use std::rc::Rc;
-use std::time::Duration;
+mod buffer;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pipewire as pw;
@@ -28,19 +31,26 @@ use pw::properties::properties;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::param::ParamType;
-use pw::spa::pod::{object, property, Object, Pod};
-use pw::spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
-use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
+use pw::spa::pod::{object, property, ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
+use pw::spa::sys;
+use pw::spa::utils::{
+    Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes,
+};
+use pw::stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamState};
 use shakkei_desktop::share::Node;
+use smithay::backend::allocator::Modifier;
 use tracing::{debug, info, warn};
 
+use crate::gpu::FrameAllocator;
 use crate::video_node::{picture_buffers, serialize};
+
+pub(crate) use buffer::Target;
+use buffer::{Buffer, Memory, BYTES_PER_PIXEL};
 
 /// Names the node. Not after the window: every program can read it.
 const NODE_NAME: &str = "shakkei-shared-window";
 /// Apps draw at this rate at most.
 const MAX_FPS: u32 = 60;
-const BYTES_PER_PIXEL: u32 = 4;
 
 /// A connection to `PipeWire`.
 pub(crate) struct PipeWire {
@@ -97,18 +107,80 @@ impl AsFd for EventFd {
     }
 }
 
+/// What was agreed on with the app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Agreed {
+    size: (u32, u32),
+    in_vram: bool,
+    /// The least time between two pictures.
+    interval: Duration,
+}
+
 /// What the callbacks of a stream find out.
-#[derive(Default)]
 struct Status {
     /// Apps can connect to the node.
     ready: Cell<bool>,
     /// An app is connected and takes pictures.
     streaming: Cell<bool>,
     failed: Cell<bool>,
-    /// The size agreed on with that app.
-    size: Cell<Option<(u32, u32)>>,
-    /// It has not been sent the window as it is now.
+    agreed: Cell<Option<Agreed>>,
+    /// The app has not been sent the window as it is now.
     outdated: Cell<bool>,
+    allocator: Option<FrameAllocator>,
+    /// What the stream's buffers hold, each for a picture of some size.
+    buffers: RefCell<HashMap<Buffer, ((u32, u32), Memory)>>,
+    /// The buffers that the GPU still draws to, oldest first, by the numbers of their pictures.
+    drawing: RefCell<VecDeque<(u64, Buffer)>>,
+}
+
+impl Status {
+    fn format_changed(&self, stream: &Stream, param: Option<&Pod>) -> Result<()> {
+        self.agreed.set(None);
+        self.outdated.set(true);
+        let Some(param) = param else {
+            return Ok(());
+        };
+        let agreed = agreed_on(param).context("a format nobody offered")?;
+        debug!(
+            size = ?agreed.size,
+            in_vram = agreed.in_vram,
+            interval = ?agreed.interval,
+            "an app takes the shared window"
+        );
+        self.agreed.set(Some(agreed));
+        let buffers = serialize(window_buffers(agreed).context("the window is too large")?)?;
+        let header = serialize(meta(
+            sys::SPA_META_Header,
+            size_of::<sys::spa_meta_header>().try_into()?,
+        ))?;
+        let params = [&buffers, &header].map(|pod| Pod::from_bytes(pod));
+        let [Some(buffers), Some(header)] = params else {
+            anyhow::bail!("invalid parameters");
+        };
+        Ok(stream.update_params(&mut [buffers, header])?)
+    }
+
+    fn add_buffer(&self, mut buffer: Buffer) -> Result<()> {
+        let agreed = self.agreed.get().context("a buffer for no format")?;
+        let allocator = self.allocator.as_ref().filter(|_| agreed.in_vram);
+        let memory = Memory::new(agreed.size, allocator)?;
+        buffer.set_memory(&memory)?;
+        let holds = (agreed.size, memory);
+        self.buffers.borrow_mut().insert(buffer, holds);
+        Ok(())
+    }
+
+    fn remove_buffer(&self, buffer: Buffer) {
+        self.drawing.borrow_mut().retain(|(_, b)| *b != buffer);
+        self.buffers.borrow_mut().remove(&buffer);
+    }
+
+    fn check(&self, result: Result<()>) {
+        if let Err(err) = result {
+            warn!(error = %format!("{err:#}"), "cannot share the window with an app");
+            self.failed.set(true);
+        }
+    }
 }
 
 /// The stream of one window.
@@ -118,16 +190,62 @@ pub(crate) struct WindowStream {
     status: Rc<Status>,
     /// The size last offered to the app.
     offered: (u32, u32),
+    /// When the app takes another picture.
+    next: Option<Instant>,
     pictures: u64,
 }
 
+/// A picture the GPU is still drawing.
+pub(crate) struct Drawing {
+    /// Readable once it is done.
+    pub(crate) done: OwnedFd,
+    pub(crate) unsent: Unsent,
+}
+
+/// A picture to send once it is drawn.
+pub(crate) struct Unsent {
+    stream: pw::stream::StreamWeak,
+    status: Weak<Status>,
+    number: u64,
+}
+
+impl Unsent {
+    /// Send the picture, which is done.
+    pub(crate) fn send(self) {
+        let (Some(stream), Some(status)) = (self.stream.upgrade(), self.status.upgrade()) else {
+            return;
+        };
+        let mut drawing = status.drawing.borrow_mut();
+        // The GPU draws one after the other, so those before it are done too.
+        while let Some((_, buffer)) = drawing.pop_front_if(|(number, _)| *number <= self.number) {
+            queue(&stream, buffer);
+        }
+    }
+}
+
 impl WindowStream {
-    pub(crate) fn new(pipewire: &PipeWire, size: (u32, u32)) -> Result<Self> {
+    /// With pictures in VRAM for the apps that take such, if there is an `allocator`.
+    pub(crate) fn new(
+        pipewire: &PipeWire,
+        size: (u32, u32),
+        allocator: Option<FrameAllocator>,
+    ) -> Result<Self> {
         let properties = properties! { *pw::keys::NODE_NAME => NODE_NAME };
         let stream = StreamRc::new(pipewire.core.clone(), NODE_NAME, properties)
             .context("PipeWire stream")?;
-        let status = Rc::new(Status::default());
+        let status = Rc::new(Status {
+            ready: Cell::default(),
+            streaming: Cell::default(),
+            failed: Cell::default(),
+            agreed: Cell::default(),
+            outdated: Cell::default(),
+            // Whether it works is better known before it is offered.
+            allocator: allocator.filter(|allocator| allocator.allocate(size.0, size.1).is_some()),
+            buffers: RefCell::default(),
+            drawing: RefCell::default(),
+        });
         let (on_state, on_param) = (Rc::clone(&status), Rc::clone(&status));
+        let (on_add, on_remove) = (Rc::clone(&status), Rc::clone(&status));
         let listener = stream
             .add_local_listener::<()>()
             .state_changed(move |_, (), _, state| {
@@ -141,37 +259,50 @@ impl WindowStream {
                 }
             })
             .param_changed(move |stream, (), id, param| {
-                if id != ParamType::Format.as_raw() {
-                    return;
+                if id == ParamType::Format.as_raw() {
+                    on_param.check(on_param.format_changed(stream, param));
                 }
-                let mut info = VideoInfoRaw::new();
-                let agreed = param.filter(|param| info.parse(param).is_ok());
-                let size = agreed.map(|_| (info.size().width, info.size().height));
-                on_param.size.set(size);
-                on_param.outdated.set(true);
-                if let Some(Ok(buffers)) = size.and_then(window_buffers).map(serialize) {
-                    let _ = Pod::from_bytes(&buffers).map(|pod| stream.update_params(&mut [pod]));
+            })
+            .add_buffer(move |_, (), buffer| {
+                // SAFETY: of this stream, and forgotten in `remove_buffer`.
+                let buffer = unsafe { Buffer::new(buffer) }.context("an empty buffer");
+                on_add.check(buffer.and_then(|buffer| on_add.add_buffer(buffer)));
+            })
+            .remove_buffer(move |_, (), buffer| {
+                // SAFETY: still of this stream, and only compared.
+                if let Some(buffer) = unsafe { Buffer::new(buffer) } {
+                    on_remove.remove_buffer(buffer);
                 }
             })
             .register()
             .context("PipeWire stream listener")?;
-        let format = serialize(window_format(size))?;
-        let format = Pod::from_bytes(&format).context("invalid format")?;
-        stream
-            .connect(
-                Direction::Output,
-                None,
-                StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
-                &mut [format],
-            )
-            .context("PipeWire stream connection")?;
-        Ok(Self {
+        let this = Self {
             _listener: listener,
             stream,
             status,
             offered: size,
+            next: None,
             pictures: 0,
+        };
+        this.offer(|stream, formats| {
+            let flags = StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS;
+            stream.connect(Direction::Output, None, flags, formats)
         })
+        .context("PipeWire stream connection")?;
+        Ok(this)
+    }
+
+    /// Give `to` the formats the app can choose from, the better one first.
+    fn offer(
+        &self,
+        to: impl FnOnce(&Stream, &mut [&Pod]) -> std::result::Result<(), pw::Error>,
+    ) -> Result<()> {
+        let in_vram = self.status.allocator.is_some().then_some(true);
+        let formats = in_vram.into_iter().chain([false]);
+        let formats = formats.map(|in_vram| serialize(window_format(self.offered, in_vram)));
+        let formats = formats.collect::<Result<Vec<_>>>()?;
+        let mut pods: Vec<&Pod> = formats.iter().filter_map(|f| Pod::from_bytes(f)).collect();
+        Ok(to(&self.stream, &mut pods)?)
     }
 
     /// What apps connect to, once they can.
@@ -194,47 +325,68 @@ impl WindowStream {
         self.status.outdated.set(true);
     }
 
-    /// Whether the app is to get a new picture.
-    pub(crate) fn wants_picture(&self) -> bool {
-        self.status.streaming.get() && self.status.outdated.get()
+    /// Whether the app is to get a new picture at `now`, which comes every `tick`.
+    pub(crate) fn wants_picture(&self, now: Instant, tick: Duration) -> bool {
+        let is_due = self.next.is_none_or(|next| now + tick / 2 >= next);
+        self.status.streaming.get() && self.status.outdated.get() && is_due
     }
 
-    /// Send a picture of `size`, which `draw` puts into the memory it gets as rows of BGRx. If
-    /// that cannot be now, the app goes on wanting one.
-    pub(crate) fn show(&mut self, size: (u32, u32), draw: impl FnOnce(&mut [u8])) -> Result<()> {
+    /// Send a picture of `size`, which `draw` puts where it is told, or starts to: then it
+    /// returns what is readable once that is done. If a picture cannot be sent now, the app goes
+    /// on wanting one.
+    pub(crate) fn show(
+        &mut self,
+        size: (u32, u32),
+        now: Instant,
+        draw: impl FnOnce(Target<'_>) -> Result<Option<OwnedFd>>,
+    ) -> Result<Option<Drawing>> {
         if self.offered != size {
             debug!(?size, "shared window changes its size");
-            let format = serialize(window_format(size))?;
-            let format = Pod::from_bytes(&format).context("invalid format")?;
-            self.stream.update_params(&mut [format])?;
             self.offered = size;
+            self.offer(|stream, formats| stream.update_params(formats))?;
         }
-        if self.status.size.get() != Some(size) {
-            return Ok(());
-        }
-        // The app still reads them all.
-        let Some(mut buffer) = self.stream.dequeue_buffer() else {
-            return Ok(());
+        let Some(agreed) = self.status.agreed.get().filter(|now| now.size == size) else {
+            return Ok(None);
         };
-        let Some(data) = buffer.datas_mut().first_mut() else {
-            return Ok(());
+        // `None` while the app still reads them all.
+        let Some(mut buffer) = dequeue(&self.stream) else {
+            return Ok(None);
+        };
+        let mut buffers = self.status.buffers.borrow_mut();
+        let drawn = match buffers.get_mut(&buffer) {
+            Some((of, memory)) if *of == size => draw(memory.target()),
+            // One of the size before.
+            _ => Err(anyhow::anyhow!("a buffer without room for the picture")),
+        };
+        let done = match drawn {
+            Ok(done) => done,
+            Err(err) => {
+                // There is no way to give it back unsent before PipeWire 1.4.
+                buffer.set_picture(None);
+                queue(&self.stream, buffer);
+                return Err(err);
+            }
         };
         let stride = size.0 * BYTES_PER_PIXEL;
-        let mut len = stride * size.1;
-        // One of the size before may still be here.
-        match data.data().and_then(|data| data.get_mut(..len as usize)) {
-            Some(memory) => {
-                draw(memory);
-                self.status.outdated.set(false);
-                self.pictures += 1;
-            }
-            None => len = 0,
-        }
-        let chunk = data.chunk_mut();
-        *chunk.offset_mut() = 0;
-        *chunk.stride_mut() = i32::try_from(stride)?;
-        *chunk.size_mut() = len;
-        Ok(())
+        let layout = (stride * size.1, i32::try_from(stride)?);
+        buffer.set_picture(Some((!agreed.in_vram).then_some(layout)));
+        self.pictures += 1;
+        buffer.set_time(self.pictures);
+        self.status.outdated.set(false);
+        self.next = Some(next_after(self.next, now, agreed.interval));
+
+        let Some(done) = done else {
+            queue(&self.stream, buffer);
+            return Ok(None);
+        };
+        let mut drawing = self.status.drawing.borrow_mut();
+        drawing.push_back((self.pictures, buffer));
+        let unsent = Unsent {
+            stream: self.stream.downgrade(),
+            status: Rc::downgrade(&self.status),
+            number: self.pictures,
+        };
+        Ok(Some(Drawing { done, unsent }))
     }
 }
 
@@ -244,9 +396,28 @@ impl Drop for WindowStream {
     }
 }
 
-fn window_format((width, height): (u32, u32)) -> Object {
+/// When another picture is due after one at `now` that was due at `due`: in step with those
+/// before, so that what is asked for is reached on the average, but not to make up for a pause.
+fn next_after(due: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    let in_step = due.map(|due| due + interval);
+    in_step.filter(|next| *next > now).unwrap_or(now + interval)
+}
+
+fn dequeue(stream: &Stream) -> Option<Buffer> {
+    // SAFETY: what comes is queued again, or the stream takes it back with `remove_buffer`.
+    let buffer = unsafe { stream.dequeue_raw_buffer() };
+    // SAFETY: as above, and `remove_buffer` forgets it.
+    unsafe { Buffer::new(buffer) }
+}
+
+fn queue(stream: &Stream, buffer: Buffer) {
+    // SAFETY: taken from this stream, which did not remove it, or it would be forgotten.
+    unsafe { stream.queue_raw_buffer(buffer.as_ptr()) };
+}
+
+fn window_format((width, height): (u32, u32), in_vram: bool) -> Object {
     let rate = |num| Fraction { num, denom: 1 };
-    object!(
+    let mut format = object!(
         SpaTypes::ObjectParamFormat,
         ParamType::EnumFormat,
         property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -268,12 +439,90 @@ fn window_format((width, height): (u32, u32)) -> Object {
             rate(1),
             rate(MAX_FPS)
         ),
-    )
+    );
+    if in_vram {
+        // An app that does not know of modifiers must not take this one.
+        let linear = u64::from(Modifier::Linear).cast_signed();
+        let only = ChoiceEnum::Enum {
+            default: linear,
+            alternatives: vec![linear],
+        };
+        format.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY,
+            value: Value::Choice(ChoiceValue::Long(Choice(ChoiceFlags::empty(), only))),
+        });
+    }
+    format
 }
 
-/// `None` if a picture of that size would be too large.
-fn window_buffers((width, height): (u32, u32)) -> Option<Object> {
+/// What the app chose of the offered formats.
+fn agreed_on(param: &Pod) -> Option<Agreed> {
+    let mut info = VideoInfoRaw::new();
+    info.parse(param).ok()?;
+    let modifier = Id(FormatProperties::VideoModifier.as_raw());
+    let rate = info.max_framerate();
+    let fps = f64::from(rate.num) / f64::from(rate.denom.max(1));
+    let fps = if fps >= 1.0 { fps } else { MAX_FPS.into() };
+    Some(Agreed {
+        size: (info.size().width, info.size().height),
+        in_vram: param.as_object().ok()?.find_prop(modifier).is_some(),
+        interval: Duration::from_secs_f64(1.0 / fps),
+    })
+}
+
+/// `None` if a picture would be too large.
+fn window_buffers(agreed: Agreed) -> Option<Object> {
+    let (width, height) = agreed.size;
     let stride = i32::try_from(width.checked_mul(BYTES_PER_PIXEL)?).ok()?;
     let size = stride.checked_mul(i32::try_from(height).ok()?)?;
-    Some(picture_buffers(size, stride))
+    Some(if agreed.in_vram {
+        picture_buffers(&[sys::SPA_DATA_DmaBuf], None)
+    } else {
+        picture_buffers(&[sys::SPA_DATA_MemFd], Some((size, stride)))
+    })
+}
+
+/// Room for `size` bytes of `kind` with every picture.
+fn meta(kind: u32, size: i32) -> Object {
+    Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(sys::SPA_PARAM_META_type, Value::Id(Id(kind))),
+            Property::new(sys::SPA_PARAM_META_size, Value::Int(size)),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_come_at_the_rate_the_app_asked_for() {
+        let tick = Duration::from_micros(16_667);
+        let start = Instant::now();
+        let sent = |fps: u32, ticks: u32| {
+            let interval = Duration::from_secs(1) / fps;
+            let (mut next, mut sent) = (None::<Instant>, 0u32);
+            for n in 0..ticks {
+                // Ticks are never on time.
+                let now = start + tick * n + Duration::from_micros(u64::from(n * 7 % 5) * 900);
+                if next.is_none_or(|next| now + tick / 2 >= next) {
+                    next = Some(next_after(next, now, interval));
+                    sent += 1;
+                }
+            }
+            sent
+        };
+        for fps in [5, 15, 24, 30, 60] {
+            let (sent, wanted) = (sent(fps, 600), fps * 10);
+            assert!(sent.abs_diff(wanted) <= 2, "{sent} instead of {wanted}");
+        }
+        // After a pause they do not come in a burst.
+        let (pause, interval) = (Duration::from_secs(9), tick * 2);
+        let next = next_after(Some(start), start + pause, interval);
+        assert_eq!(next, start + pause + interval);
+    }
 }

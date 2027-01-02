@@ -15,35 +15,39 @@ pub(crate) fn serialize(object: Object) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
-/// Buffers in shared memory, each for a picture of `size` bytes in rows of `stride`.
-pub(crate) fn picture_buffers(size: i32, stride: i32) -> Object {
+/// Buffers for pictures in memory of one of the `types`, with the bytes of a picture and of one
+/// of its rows where the side that does not allocate them has to know.
+pub(crate) fn picture_buffers(types: &[u32], layout: Option<(i32, i32)>) -> Object {
     let int = |key, value| Property::new(key, Value::Int(value));
     let choice = |key, value| {
         let choice = Choice(ChoiceFlags::empty(), value);
         Property::new(key, Value::Choice(ChoiceValue::Int(choice)))
     };
+    let mut properties = vec![
+        choice(
+            sys::SPA_PARAM_BUFFERS_buffers,
+            ChoiceEnum::Range {
+                default: 4,
+                min: 2,
+                max: 16,
+            },
+        ),
+        int(sys::SPA_PARAM_BUFFERS_blocks, 1),
+        choice(
+            sys::SPA_PARAM_BUFFERS_dataType,
+            ChoiceEnum::Flags {
+                default: types.iter().fold(0, |types, one| types | 1 << one),
+                flags: vec![],
+            },
+        ),
+    ];
+    if let Some((size, stride)) = layout {
+        properties.push(int(sys::SPA_PARAM_BUFFERS_size, size));
+        properties.push(int(sys::SPA_PARAM_BUFFERS_stride, stride));
+    }
     Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![
-            choice(
-                sys::SPA_PARAM_BUFFERS_buffers,
-                ChoiceEnum::Range {
-                    default: 4,
-                    min: 2,
-                    max: 16,
-                },
-            ),
-            int(sys::SPA_PARAM_BUFFERS_blocks, 1),
-            int(sys::SPA_PARAM_BUFFERS_size, size),
-            int(sys::SPA_PARAM_BUFFERS_stride, stride),
-            choice(
-                sys::SPA_PARAM_BUFFERS_dataType,
-                ChoiceEnum::Flags {
-                    default: (1 << sys::SPA_DATA_MemFd) | (1 << sys::SPA_DATA_MemPtr),
-                    flags: vec![],
-                },
-            ),
-        ],
+        properties,
     }
 }

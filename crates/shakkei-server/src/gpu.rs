@@ -21,6 +21,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use shakkei_codec::smart_tile::dmabuf::{DmabufImage, DmabufPlane, ImportedImage};
 use shakkei_codec::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
 use shakkei_codec::smart_tile::vram::{ExportedDmabufTexture, FrameMemory, GpuTextureFrame};
+use shakkei_proto::WindowId;
 use smithay::backend::allocator::dmabuf::{
     Dmabuf, DmabufFlags, DmabufMapping, DmabufMappingMode, DmabufSyncFlags, WeakDmabuf,
 };
@@ -37,12 +38,15 @@ use smithay::backend::renderer::{
     Texture,
 };
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
-use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
+use smithay::utils::{
+    Buffer as BufferCoord, DeviceFd, Physical, Point, Rectangle, Size, Transform,
+};
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::drm_syncobj::supports_syncobj_eventfd;
 use tracing::{debug, info, warn};
 
 use crate::app_frames::{AppFrame, EncodeTime};
+use crate::damage::FrameDamage;
 use crate::shm_frames::ShmSource;
 
 /// Readback textures kept for reuse; one per buffer size, so windows and subsurfaces of
@@ -363,6 +367,113 @@ pub type ImportedFrame = (u32, u32, FramePixels);
 
 /// A surface frame `(pixels, width, height, destination)` for [`GpuImporter::composite`].
 pub type CompositeLayer = (FramePixels, u32, u32, Rectangle<i32, Physical>);
+
+/// A part of a window's or popup's frame, and where it goes.
+#[derive(Debug, Clone)]
+pub(crate) struct CroppedLayer<P> {
+    pub(crate) id: WindowId,
+    pub(crate) pixels: P,
+    /// Width and height of the frame.
+    pub(crate) size: (u32, u32),
+    pub(crate) from: Rectangle<i32, Physical>,
+    pub(crate) to: Rectangle<i32, Physical>,
+}
+
+/// Textures of the CPU frames of windows and popups, kept so that only what changed of them has
+/// to be uploaded.
+#[derive(Default)]
+pub(crate) struct Uploads(HashMap<WindowId, Upload>);
+
+struct Upload {
+    texture: GlesTexture,
+    size: (u32, u32),
+    /// Where the texture is not as the latest frame.
+    stale: FrameDamage,
+}
+
+impl Uploads {
+    /// A new frame of `id` differs from the one before by `damage`.
+    pub(crate) fn outdate(&mut self, id: WindowId, damage: &FrameDamage) {
+        if let Some(upload) = self.0.get_mut(&id) {
+            upload.stale.merge(damage.clone());
+        }
+    }
+
+    pub(crate) fn forget(&mut self, id: WindowId) {
+        self.0.remove(&id);
+    }
+
+    fn texture(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        id: WindowId,
+        bytes: &[u8],
+        size: (u32, u32),
+    ) -> Result<GlesTexture> {
+        let (width, height) = size;
+        if bytes.len() != (width * height * 4) as usize {
+            bail!("a frame of {} bytes for {size:?}", bytes.len());
+        }
+        let known = self.0.get_mut(&id).filter(|upload| upload.size == size);
+        let changed = known.and_then(|u| Some((u.stale.clipped_rects(width, height)?, u)));
+        if let Some((rects, upload)) = changed {
+            for (x, y, w, h) in rects {
+                let at = (x as i32, y as i32).into();
+                let rect = Rectangle::new(at, (w as i32, h as i32).into());
+                renderer
+                    .update_memory(&upload.texture, bytes, rect)
+                    .map_err(|e| anyhow!("failed to upload a part of a frame: {e:?}"))?;
+            }
+            upload.stale = FrameDamage::empty();
+            return Ok(upload.texture.clone());
+        }
+        let whole = (width as i32, height as i32).into();
+        let texture = renderer
+            .import_memory(bytes, Fourcc::Argb8888, whole, false)
+            .map_err(|e| anyhow!("failed to upload a frame: {e:?}"))?;
+        let upload = Upload {
+            texture: texture.clone(),
+            size,
+            stale: FrameDamage::empty(),
+        };
+        self.0.insert(id, upload);
+        Ok(texture)
+    }
+}
+
+/// Makes frames in VRAM that other programs can read, rows in order and nothing compressed.
+#[derive(Clone)]
+pub(crate) struct FrameAllocator {
+    engine: Arc<SmartTileGpuEngine>,
+    node: DrmNode,
+}
+
+impl FrameAllocator {
+    pub(crate) fn allocate(&self, width: u32, height: u32) -> Option<SharedFrame> {
+        let (fourcc, bgra, swizzle, cpu_writable) = (Fourcc::Argb8888, true, false, false);
+        let (engine, node) = (&self.engine, self.node);
+        allocate_zero_copy_slot(
+            engine,
+            node,
+            width,
+            height,
+            fourcc,
+            bgra,
+            swizzle,
+            cpu_writable,
+        )
+        .map(SharedFrame)
+    }
+}
+
+/// A frame of BGRA that other programs read, for [`GpuImporter::draw_shared`].
+pub(crate) struct SharedFrame(ZeroCopySlot);
+
+impl SharedFrame {
+    pub(crate) fn dmabuf(&self) -> &Dmabuf {
+        &self.0.dmabuf
+    }
+}
 
 /// A texture, the part of it to draw, and where.
 type TextureLayer = (
@@ -895,30 +1006,19 @@ impl GpuImporter {
         self.zero_copy.as_ref()?;
         self.uploads.retain(|(bytes, _)| bytes.strong_count() > 0);
 
-        let textures = (|| -> Result<Vec<_>> {
-            let mut textures = Vec::with_capacity(layers.len());
-            for (pixels, w, h, dst) in layers {
+        let textures: Result<Vec<_>> = layers
+            .iter()
+            .map(|(pixels, w, h, dst)| {
                 let (texture, src) = match pixels {
-                    FramePixels::Gpu(handle) => {
-                        let texture = self
-                            .renderer
-                            .import_dmabuf(handle.dmabuf(), None)
-                            .map_err(|e| anyhow!("failed to import surface frame: {e:?}"))?;
-                        let src = Rectangle::<i32, BufferCoord>::new(
-                            (handle.crop_x as i32, handle.crop_y as i32).into(),
-                            (handle.width as i32, handle.height as i32).into(),
-                        );
-                        (texture, src)
-                    }
+                    FramePixels::Gpu(handle) => self.texture(handle)?,
                     FramePixels::Cpu(bytes) => {
                         let size: Size<i32, BufferCoord> = (*w as i32, *h as i32).into();
                         (self.upload(bytes, size)?, Rectangle::from_size(size))
                     }
                 };
-                textures.push((texture, src.to_f64(), *dst));
-            }
-            Ok(textures)
-        })();
+                Ok((texture, src.to_f64(), *dst))
+            })
+            .collect();
         match textures {
             Ok(textures) => self.draw_textures(width, height, &textures, program),
             Err(err) => {
@@ -926,6 +1026,70 @@ impl GpuImporter {
                 None
             }
         }
+    }
+
+    /// A texture with a frame's pixels, and where in it they are.
+    fn texture(
+        &mut self,
+        handle: &GpuFrameHandle,
+    ) -> Result<(GlesTexture, Rectangle<i32, BufferCoord>)> {
+        let texture = self
+            .renderer
+            .import_dmabuf(handle.dmabuf(), None)
+            .map_err(|e| anyhow!("failed to import surface frame: {e:?}"))?;
+        let src = Rectangle::new(
+            (handle.crop_x as i32, handle.crop_y as i32).into(),
+            (handle.width as i32, handle.height as i32).into(),
+        );
+        Ok((texture, src))
+    }
+
+    /// What makes frames for [`Self::draw_shared`], if this GPU can draw to such.
+    pub(crate) fn frame_allocator(&self) -> Option<FrameAllocator> {
+        let zc = self.zero_copy.as_ref()?;
+        (zc.fourcc == Fourcc::Argb8888 && !zc.rb_swizzle).then(|| FrameAllocator {
+            engine: Arc::clone(&zc.engine),
+            node: self.node,
+        })
+    }
+
+    /// Draw `layers`, bottom to top, to a [`SharedFrame`] of `width`x`height`. Does not wait for
+    /// the GPU: what this returns is readable once it is done, and until then the layers in VRAM
+    /// must stay as they are. `None` if it is done already.
+    pub(crate) fn draw_shared(
+        &mut self,
+        target: &Dmabuf,
+        (width, height): (u32, u32),
+        layers: &[CroppedLayer<FramePixels>],
+        uploads: &mut Uploads,
+    ) -> Result<Option<OwnedFd>> {
+        let textures: Result<Vec<_>> = layers
+            .iter()
+            .map(|layer| {
+                let (texture, loc) = match &layer.pixels {
+                    FramePixels::Gpu(handle) => {
+                        let (texture, whole) = self.texture(handle)?;
+                        (texture, whole.loc)
+                    }
+                    FramePixels::Cpu(bytes) => {
+                        let renderer = &mut self.renderer;
+                        let texture = uploads.texture(renderer, layer.id, bytes, layer.size)?;
+                        (texture, Point::default())
+                    }
+                };
+                let (from, to) = (layer.from, layer.to);
+                let loc = loc + Point::from((from.loc.x, from.loc.y));
+                let src = Rectangle::new(loc, (from.size.w, from.size.h).into());
+                Ok((texture, src.to_f64(), to))
+            })
+            .collect();
+        self.render_textures(&mut target.clone(), width, height, &textures?, None)?;
+        if let Some(QueuedFence::Native(fence)) = self.queue_fence() {
+            return Ok(Some(fence));
+        }
+        // SAFETY: takes no pointers, and the context is current here.
+        let _ = self.renderer.with_context(|gl| unsafe { gl.Finish() });
+        Ok(None)
     }
 
     /// Take the pixels `src` into VRAM by writing them there with the CPU, which spares the GPU
@@ -1010,57 +1174,9 @@ impl GpuImporter {
         textures: &[TextureLayer],
         program: Option<&GlesTexProgram>,
     ) -> Option<GpuFrameHandle> {
-        let render_transform = self.zero_copy.as_ref()?.render_transform;
         let pool = Arc::clone(&self.zero_copy.as_ref()?.pool);
         let mut slot = self.checkout_zero_copy_slot(width, height, false)?;
-
-        let drawn = (|| -> Result<()> {
-            let out_size: Size<i32, Physical> = (width as i32, height as i32).into();
-            let full = Rectangle::from_size(out_size);
-            let mut fb = self
-                .renderer
-                .bind(&mut slot.dmabuf)
-                .map_err(|e| anyhow!("failed to bind composite target: {e:?}"))?;
-            let mut frame = self
-                .renderer
-                .render(&mut fb, out_size, render_transform)
-                .map_err(|e| anyhow!("failed to start composite frame: {e:?}"))?;
-            frame
-                .clear(Color32F::TRANSPARENT, &[full])
-                .map_err(|e| anyhow!("{e:?}"))?;
-            for (texture, src, dst) in textures {
-                // Damage is relative to `dst`.
-                let damage = [Rectangle::from_size(dst.size)];
-                let tex_size = texture.size();
-                let uniforms = [
-                    Uniform::new("tex_size", (tex_size.w as f32, tex_size.h as f32)),
-                    Uniform::new(
-                        "ratio",
-                        (
-                            (src.size.w / f64::from(dst.size.w)) as f32,
-                            (src.size.h / f64::from(dst.size.h)) as f32,
-                        ),
-                    ),
-                ];
-                GlesFrame::render_texture_from_to(
-                    &mut frame,
-                    texture,
-                    *src,
-                    *dst,
-                    &damage,
-                    &[],
-                    Transform::Normal,
-                    1.0,
-                    program,
-                    if program.is_some() { &uniforms } else { &[] },
-                )
-                .map_err(|e| anyhow!("failed to draw surface frame: {e:?}"))?;
-            }
-            let _ = frame
-                .finish()
-                .map_err(|e| anyhow!("failed to finish composite frame: {e:?}"))?;
-            Ok(())
-        })();
+        let drawn = self.render_textures(&mut slot.dmabuf, width, height, textures, program);
         if let Err(err) = drawn {
             let engine = Arc::clone(&slot.exported.engine);
             drop(slot);
@@ -1083,6 +1199,65 @@ impl GpuImporter {
             width,
             height,
         })
+    }
+
+    /// Queue the drawing of each texture's source rectangle into its destination in `target`,
+    /// bottom to top, on nothing.
+    fn render_textures(
+        &mut self,
+        target: &mut Dmabuf,
+        width: u32,
+        height: u32,
+        textures: &[TextureLayer],
+        program: Option<&GlesTexProgram>,
+    ) -> Result<()> {
+        let zero_copy = self.zero_copy.as_ref().context("no frames in VRAM")?;
+        let render_transform = zero_copy.render_transform;
+        let out_size: Size<i32, Physical> = (width as i32, height as i32).into();
+        let full = Rectangle::from_size(out_size);
+        let mut fb = self
+            .renderer
+            .bind(target)
+            .map_err(|e| anyhow!("failed to bind composite target: {e:?}"))?;
+        let mut frame = self
+            .renderer
+            .render(&mut fb, out_size, render_transform)
+            .map_err(|e| anyhow!("failed to start composite frame: {e:?}"))?;
+        frame
+            .clear(Color32F::TRANSPARENT, &[full])
+            .map_err(|e| anyhow!("{e:?}"))?;
+        for (texture, src, dst) in textures {
+            // Damage is relative to `dst`.
+            let damage = [Rectangle::from_size(dst.size)];
+            let tex_size = texture.size();
+            let uniforms = [
+                Uniform::new("tex_size", (tex_size.w as f32, tex_size.h as f32)),
+                Uniform::new(
+                    "ratio",
+                    (
+                        (src.size.w / f64::from(dst.size.w)) as f32,
+                        (src.size.h / f64::from(dst.size.h)) as f32,
+                    ),
+                ),
+            ];
+            GlesFrame::render_texture_from_to(
+                &mut frame,
+                texture,
+                *src,
+                *dst,
+                &damage,
+                &[],
+                Transform::Normal,
+                1.0,
+                program,
+                if program.is_some() { &uniforms } else { &[] },
+            )
+            .map_err(|e| anyhow!("failed to draw surface frame: {e:?}"))?;
+        }
+        let _ = frame
+            .finish()
+            .map_err(|e| anyhow!("failed to finish composite frame: {e:?}"))?;
+        Ok(())
     }
 
     /// A texture holding CPU `BGRA` bytes, reused while the same buffer stays current.
@@ -1505,7 +1680,6 @@ fn open_syncobj_device(node: &DrmNode) -> Option<DrmDeviceFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::damage::FrameDamage;
     use crate::gbm::Gbm;
     use crate::media::WindowVideoEncoder;
     use shakkei_codec::smart_tile::SmartTileDecoder;
@@ -1660,6 +1834,82 @@ mod tests {
         assert_eq!(at(22, 30), BLUE, "left of the subsurface");
         assert_eq!(at(53, 37), WHITE, "clipped subsurface top-left quadrant");
         assert_eq!(at(63, 47), GREEN, "clipped subsurface");
+    }
+
+    /// A frame for other programs shows the parts of the layers it is told to, and the latest
+    /// pixels of each although only what changed of them is uploaded.
+    #[test]
+    fn shared_frames_show_the_latest_pixels() {
+        let Ok(Some(mut gpu)) = GpuImporter::new(&GpuMode::Auto) else {
+            eprintln!("Skipping shared frame test: no hardware EGL GPU available");
+            return;
+        };
+        let Some(target) = gpu.frame_allocator().and_then(|a| a.allocate(64, 48)) else {
+            eprintln!("Skipping shared frame test: adapter does not support DMABUF sharing");
+            return;
+        };
+        let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+        let layer = |id, side: u32, colour: [u8; 4], from, to| CroppedLayer {
+            id,
+            pixels: FramePixels::Cpu(Arc::new(colour.repeat((side * side) as usize))),
+            size: (side, side),
+            from,
+            to,
+        };
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let mut uploads = Uploads::default();
+        let mut draw = |layers: &[CroppedLayer<FramePixels>], uploads: &mut Uploads| {
+            let done = gpu.draw_shared(target.dmabuf(), (64, 48), layers, uploads);
+            if let Some(done) = done.unwrap() {
+                let mut fds = [rustix::event::PollFd::new(
+                    &done,
+                    rustix::event::PollFlags::IN,
+                )];
+                rustix::event::poll(&mut fds, None).unwrap();
+            }
+            let frame = GpuTextureFrame {
+                engine: Arc::clone(&target.0.exported.engine),
+                texture: target.0.exported.texture.clone(),
+                view: target.0.exported.view.clone(),
+                crop_x: 0,
+                crop_y: 0,
+                width: 64,
+                height: 48,
+                rb_swizzle: false,
+                memory: FrameMemory::Shared,
+                hold: None,
+            };
+            let pixels = frame.read_to_cpu_bgra().unwrap();
+            move |x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * 64 + x) * 4..][..4]).unwrap()
+        };
+
+        let menu = layer(2, 16, GREEN, rect(4, 4, 8, 8), rect(40, 20, 8, 8));
+        let mut window = layer(1, 48, BLUE, rect(8, 8, 32, 32), rect(0, 0, 32, 32));
+        let at = draw(&[window.clone(), menu.clone()], &mut uploads);
+        assert_eq!((at(0, 0), at(31, 31)), (BLUE, BLUE));
+        assert_eq!((at(32, 0), at(0, 32), at(39, 20)), ([0; 4], [0; 4], [0; 4]));
+        assert_eq!((at(40, 20), at(47, 27), at(48, 27)), (GREEN, GREEN, [0; 4]));
+
+        // Two frames later, only a part of it differs. One of the two was never drawn.
+        let FramePixels::Cpu(bytes) = &mut window.pixels else {
+            unreachable!();
+        };
+        let bytes = Arc::make_mut(bytes);
+        for (x, y) in [(10, 10), (30, 20)] {
+            bytes[(y * 48 + x) * 4..][..4].copy_from_slice(&RED);
+            let changed = rect(x as i32, y as i32, 1, 1);
+            uploads.outdate(1, &FrameDamage::Rects(vec![changed]));
+        }
+        let at = draw(&[window.clone()], &mut uploads);
+        assert_eq!((at(2, 2), at(22, 12)), (RED, RED));
+        assert_eq!((at(3, 2), at(22, 13), at(40, 20)), (BLUE, BLUE, [0; 4]));
+
+        // Another size is another frame altogether.
+        let window = layer(1, 32, GREEN, rect(0, 0, 32, 32), rect(0, 0, 32, 32));
+        let at = draw(&[window], &mut uploads);
+        assert_eq!((at(2, 2), at(31, 31)), (GREEN, GREEN));
     }
 
     #[test]

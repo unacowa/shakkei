@@ -52,7 +52,7 @@ pollster = "1.0"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 quinn = "0.11"
 rcgen = "0.14"
-rustix = { version = "1.1", features = ["event", "net", "process", "rand", "system", "time"] }
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process", "rand", "system", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

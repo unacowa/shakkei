@@ -26,10 +26,11 @@ use smithay::utils::{Physical, Rectangle};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
-use crate::gpu::FramePixels;
-use crate::share::{PipeWire, WindowStream};
+use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
+use crate::share::{Drawing, PipeWire, Target, WindowStream};
 use crate::windows::{Event, Frame, Ledger};
 
+use super::run::FRAME_INTERVAL;
 use super::AppState;
 
 /// The windows that are shared now.
@@ -43,6 +44,7 @@ pub(super) struct Shares {
 struct Share {
     window_id: WindowId,
     stream: WindowStream,
+    uploads: Uploads,
     /// Who waits for the stream to be there.
     started: Option<oneshot::Sender<Node>>,
     /// Becomes true when the window is gone. Nobody listens any more when the app is done.
@@ -51,18 +53,24 @@ struct Share {
 
 impl Shares {
     /// Clients are told of `event`, so shared windows may look different.
-    pub(super) fn note<P: Clone + PartialEq>(&self, event: &Event<P>, ledger: &Ledger<P>) {
-        for share in &self.active {
-            match *event {
-                Event::Closed { id } if id == share.window_id => {
+    pub(super) fn note<P: Clone + PartialEq>(&mut self, event: &Event<P>, ledger: &Ledger<P>) {
+        for share in &mut self.active {
+            match event {
+                Event::Closed { id } if *id == share.window_id => {
                     share.ended.send_replace(true);
                 }
                 // A popup that is gone has no parent any more.
-                Event::Closed { .. } => share.stream.outdate(),
+                Event::Closed { id } => {
+                    share.uploads.forget(*id);
+                    share.stream.outdate();
+                }
                 Event::Frame { id, .. } | Event::PopupMoved { id, .. } => {
-                    let mut up = std::iter::successors(Some(id), |id| ledger.parent_of(*id));
+                    let mut up = std::iter::successors(Some(*id), |id| ledger.parent_of(*id));
                     if up.any(|id| id == share.window_id) {
                         share.stream.outdate();
+                    }
+                    if let Event::Frame { damage, .. } = event {
+                        share.uploads.outdate(*id, damage);
                     }
                 }
                 _ => {}
@@ -119,11 +127,14 @@ impl AppState {
             Some(pipewire) => pipewire,
             None => self.connect_pipewire()?,
         };
-        let stream = WindowStream::new(&pipewire, size);
+        let importer = self.gpu.importer.as_ref();
+        let allocator = importer.and_then(GpuImporter::frame_allocator);
+        let stream = WindowStream::new(&pipewire, size, allocator);
         self.shares.pipewire = Some(pipewire);
         self.shares.active.push(Share {
             window_id,
             stream: stream?,
+            uploads: Uploads::default(),
             started: Some(started),
             ended,
         });
@@ -153,30 +164,63 @@ impl AppState {
     /// Send the shared windows that look different to the apps that take them. What changed
     /// more than once since the last time goes as one picture.
     pub(super) fn show_shares(&mut self) {
+        let now = Instant::now();
         let mut shares = std::mem::take(&mut self.shares.active);
         shares.retain(|share| !share.ended.is_closed() && !share.stream.has_failed());
         for share in &mut shares {
-            if !share.stream.wants_picture() {
+            if !share.stream.wants_picture(now, FRAME_INTERVAL) {
                 continue;
             }
             // A window that is gone keeps its last picture.
             let Some(picture) = self.shared_picture(share.window_id) else {
                 continue;
             };
-            let started = Instant::now();
-            let sent = share
-                .stream
-                .show(picture.size, |memory| picture.draw(memory));
-            if let Err(err) = sent {
-                warn!(error = %format!("{err:#}"), "no picture of a shared window");
-            }
-            let took_us = started.elapsed().as_micros();
+            let (gpu, uploads) = (self.gpu.importer.as_mut(), &mut share.uploads);
+            let sent = share.stream.show(picture.size, now, |target| match target {
+                Target::Vram(frame) => {
+                    let gpu = gpu.context("the GPU is gone")?;
+                    gpu.draw_shared(frame, picture.size, &picture.layers, uploads)
+                }
+                Target::Shared(memory) => {
+                    picture.draw(memory);
+                    Ok(None)
+                }
+            });
+            let took_us = now.elapsed().as_micros();
             debug!(took_us, size = ?picture.size, "picture of a shared window");
+            match sent {
+                Ok(Some(drawing)) => self.send_when_done(drawing, picture),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %format!("{err:#}"), "no picture of a shared window");
+                }
+            }
         }
         self.shares.active = shares;
     }
 
-    fn shared_picture(&self, window_id: WindowId) -> Option<Picture<'_, FramePixels>> {
+    /// Send a picture once the GPU has drawn it, and keep what it draws until then.
+    fn send_when_done(&self, drawing: Drawing, mut picture: Picture<FramePixels>) {
+        // Uploaded already, and the next frame can be written over it.
+        picture
+            .layers
+            .retain(|layer| matches!(layer.pixels, FramePixels::Gpu(_)));
+        let Drawing { done, unsent } = drawing;
+        let mut unsent = Some(unsent);
+        let source = Generic::new(done, Interest::READ, Mode::OneShot);
+        let inserted = self.loop_handle.insert_source(source, move |_, _, _| {
+            let _kept = &picture;
+            if let Some(unsent) = unsent.take() {
+                unsent.send();
+            }
+            Ok(PostAction::Remove)
+        });
+        if let Err(err) = inserted {
+            warn!(error = %err, "a picture of a shared window is lost");
+        }
+    }
+
+    fn shared_picture(&self, window_id: WindowId) -> Option<Picture<FramePixels>> {
         Picture::of(&self.ledger, window_id, |popup, parent| {
             self.is_really_on(popup, parent)
         })
@@ -205,25 +249,17 @@ impl AppState {
 type Rect = Rectangle<i32, Physical>;
 
 /// A window with its popups and nothing else, without their shadows.
-struct Picture<'a, P> {
+struct Picture<P> {
     size: (u32, u32),
     /// Bottom to top.
-    layers: Vec<Layer<'a, P>>,
+    layers: Vec<CroppedLayer<P>>,
 }
 
-struct Layer<'a, P> {
-    frame: &'a Frame<P>,
-    /// The part of the frame to show.
-    from: Rect,
-    /// Where that goes in the picture.
-    to: Rect,
-}
-
-impl<'a, P: Clone + PartialEq> Picture<'a, P> {
+impl<P: Clone + PartialEq> Picture<P> {
     /// `None` before the window has been drawn. Popups that are not `really_on` their parent are
     /// left out.
     fn of(
-        ledger: &'a Ledger<P>,
+        ledger: &Ledger<P>,
         window_id: WindowId,
         really_on: impl Fn(WindowId, WindowId) -> bool,
     ) -> Option<Self> {
@@ -244,7 +280,13 @@ impl<'a, P: Clone + PartialEq> Picture<'a, P> {
                 if (to.size.w - from.size.w).abs() <= 1 && (to.size.h - from.size.h).abs() <= 1 {
                     to.size = from.size;
                 }
-                layers.push(Layer { frame, from, to });
+                layers.push(CroppedLayer {
+                    id,
+                    pixels: frame.pixels.clone(),
+                    size: (frame.width, frame.height),
+                    from,
+                    to,
+                });
             }
             let on_it = ledger.popups_of(id).filter(|popup| really_on(*popup, id));
             found.extend(on_it.filter_map(|popup| {
@@ -264,60 +306,56 @@ impl<'a, P: Clone + PartialEq> Picture<'a, P> {
     }
 }
 
-impl Picture<'_, FramePixels> {
+impl Picture<FramePixels> {
     /// Draw it into `memory`, rows of BGRx. What no layer covers is black.
     #[expect(clippy::cast_sign_loss, reason = "a size is not negative")]
     fn draw(&self, memory: &mut [u8]) {
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
-        let whole = |layer: &Layer<'_, _>| {
+        let whole = |layer: &CroppedLayer<_>| {
             (layer.to.size.w as usize, layer.to.size.h as usize) == (width, height)
         };
         if !self.layers.first().is_some_and(whole) {
             memory.fill(0);
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            let pixels = layer.frame.pixels.to_cpu_bgra();
-            layer.draw(&pixels, memory, width, i == 0);
+            draw_layer(layer, memory, width, i == 0);
         }
     }
 }
 
-impl<P> Layer<'_, P> {
-    /// Draw `pixels`, those of the frame, into `memory` with rows of `width` pixels: `over` what
-    /// is there, or in its place.
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "`from` is inside the frame and `to` inside the picture, whose corner is 0, 0"
-    )]
-    fn draw(&self, pixels: &[u8], memory: &mut [u8], width: usize, replace: bool) {
-        let blend = |under: u8, over: u8, rest: u8| {
-            let under = u16::from(under) * u16::from(rest) / 255;
-            over.saturating_add(u8::try_from(under).unwrap_or(u8::MAX))
+/// Draw a layer into `memory` with rows of `width` pixels: over what is there, or in its place.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "`from` is inside the frame and `to` inside the picture, whose corner is 0, 0"
+)]
+fn draw_layer(layer: &CroppedLayer<FramePixels>, memory: &mut [u8], width: usize, replace: bool) {
+    let blend = |under: u8, over: u8, rest: u8| {
+        let under = u16::from(under) * u16::from(rest) / 255;
+        over.saturating_add(u8::try_from(under).unwrap_or(u8::MAX))
+    };
+    let (pixels, from, to) = (layer.pixels.to_cpu_bgra(), layer.from, layer.to);
+    let frame_width = layer.size.0 as usize;
+    let (from_w, to_w) = (from.size.w as usize, to.size.w as usize);
+    for row in 0..to.size.h {
+        let source = from.loc.y + row * from.size.h / to.size.h;
+        let start = (source as usize * frame_width + from.loc.x as usize) * 4;
+        let Some(source) = pixels.get(start..start + from_w * 4) else {
+            return;
         };
-        let (from, to) = (self.from, self.to);
-        let (from_w, to_w) = (from.size.w as usize, to.size.w as usize);
-        let frame_width = self.frame.width as usize;
-        for row in 0..to.size.h {
-            let source = from.loc.y + row * from.size.h / to.size.h;
-            let start = (source as usize * frame_width + from.loc.x as usize) * 4;
-            let Some(source) = pixels.get(start..start + from_w * 4) else {
-                return;
-            };
-            let start = ((to.loc.y + row) as usize * width + to.loc.x as usize) * 4;
-            let Some(target) = memory.get_mut(start..start + to_w * 4) else {
-                return;
-            };
-            if replace && from_w == to_w {
-                target.copy_from_slice(source);
-                continue;
-            }
-            let source = source.as_chunks::<4>().0;
-            for (x, target) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let over = source[x * from_w / to_w];
-                // Colours have been multiplied by their alpha already.
-                let rest = u8::MAX - over[3];
-                *target = std::array::from_fn(|i| blend(target[i], over[i], rest));
-            }
+        let start = ((to.loc.y + row) as usize * width + to.loc.x as usize) * 4;
+        let Some(target) = memory.get_mut(start..start + to_w * 4) else {
+            return;
+        };
+        if replace && from_w == to_w {
+            target.copy_from_slice(source);
+            continue;
+        }
+        let source = source.as_chunks::<4>().0;
+        for (x, target) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let over = source[x * from_w / to_w];
+            // Colours have been multiplied by their alpha already.
+            let rest = u8::MAX - over[3];
+            *target = std::array::from_fn(|i| blend(target[i], over[i], rest));
         }
     }
 }

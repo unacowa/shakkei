@@ -320,7 +320,8 @@ fn node_format(mode: CameraMode) -> Object {
 /// One plane after the other.
 fn node_buffers(mode: CameraMode) -> Object {
     let size = i420_len(mode.width, mode.height) as i32;
-    picture_buffers(size, mode.width as i32)
+    let types = [spa::sys::SPA_DATA_MemFd, spa::sys::SPA_DATA_MemPtr];
+    picture_buffers(&types, Some((size, mode.width as i32)))
 }
 
 /// What a node's callbacks keep.

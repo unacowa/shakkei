@@ -41,7 +41,7 @@ impl smithay::reexports::wayland_server::backend::ClientData for ClientState {
 }
 
 /// The rate at which apps are told to draw.
-const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+pub(super) const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 /// How long the session's first command waits for XWayland and the session, if one of them
 /// never reports ready. The portal's startup waits up to a few seconds for its D-Bus names.
