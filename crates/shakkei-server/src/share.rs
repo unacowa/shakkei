@@ -44,13 +44,14 @@ use tracing::{debug, info, warn};
 use crate::gpu::FrameAllocator;
 use crate::video_node::{picture_buffers, serialize};
 
-pub(crate) use buffer::Target;
 use buffer::{Buffer, Memory, BYTES_PER_PIXEL};
+pub(crate) use buffer::{SharedPicture, Target};
 
 /// Names the node. Not after the window: every program can read it.
 const NODE_NAME: &str = "shakkei-shared-window";
-/// Apps draw at this rate at most.
-const MAX_FPS: u32 = 60;
+/// As much as calls show. Browsers ask for 60 whatever the page wants, read every picture, and drop
+/// half of them; with a 4K window other windows are slower meanwhile.
+const MAX_FPS: u32 = 30;
 
 /// A connection to `PipeWire`.
 pub(crate) struct PipeWire {
@@ -129,7 +130,7 @@ struct Status {
     allocator: Option<FrameAllocator>,
     /// What the stream's buffers hold, each for a picture of some size.
     buffers: RefCell<HashMap<Buffer, ((u32, u32), Memory)>>,
-    /// The buffers that the GPU still draws to, oldest first, by the numbers of their pictures.
+    /// The buffers that are still drawn to, oldest first, by the numbers of their pictures.
     drawing: RefCell<VecDeque<(u64, Buffer)>>,
 }
 
@@ -195,7 +196,7 @@ pub(crate) struct WindowStream {
     pictures: u64,
 }
 
-/// A picture the GPU is still drawing.
+/// A picture that is still being drawn.
 pub(crate) struct Drawing {
     /// Readable once it is done.
     pub(crate) done: OwnedFd,
@@ -216,7 +217,7 @@ impl Unsent {
             return;
         };
         let mut drawing = status.drawing.borrow_mut();
-        // The GPU draws one after the other, so those before it are done too.
+        // They are drawn one after the other, so those before it are done too.
         while let Some((_, buffer)) = drawing.pop_front_if(|(number, _)| *number <= self.number) {
             queue(&stream, buffer);
         }
@@ -327,6 +328,11 @@ impl WindowStream {
 
     /// Whether the app is to get a new picture at `now`, which comes every `tick`.
     pub(crate) fn wants_picture(&self, now: Instant, tick: Duration) -> bool {
+        // The GPU takes them one after the other, and a slower CPU gets no more than it can do.
+        let in_vram = self.status.agreed.get().is_some_and(|now| now.in_vram);
+        if !in_vram && !self.status.drawing.borrow().is_empty() {
+            return false;
+        }
         let is_due = self.next.is_none_or(|next| now + tick / 2 >= next);
         self.status.streaming.get() && self.status.outdated.get() && is_due
     }
@@ -352,8 +358,8 @@ impl WindowStream {
         let Some(mut buffer) = dequeue(&self.stream) else {
             return Ok(None);
         };
-        let mut buffers = self.status.buffers.borrow_mut();
-        let drawn = match buffers.get_mut(&buffer) {
+        let buffers = self.status.buffers.borrow();
+        let drawn = match buffers.get(&buffer) {
             Some((of, memory)) if *of == size => draw(memory.target()),
             // One of the size before.
             _ => Err(anyhow::anyhow!("a buffer without room for the picture")),

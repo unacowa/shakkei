@@ -14,6 +14,7 @@
     clippy::unwrap_used
 )]
 
+use std::os::fd::OwnedFd;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -27,7 +28,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
-use crate::share::{Drawing, PipeWire, Target, WindowStream};
+use crate::share::{Drawing, PipeWire, SharedPicture, Target, WindowStream};
 use crate::windows::{Event, Frame, Ledger};
 
 use super::run::FRAME_INTERVAL;
@@ -181,10 +182,7 @@ impl AppState {
                     let gpu = gpu.context("the GPU is gone")?;
                     gpu.draw_shared(frame, picture.size, &picture.layers, uploads)
                 }
-                Target::Shared(memory) => {
-                    picture.draw(memory);
-                    Ok(None)
-                }
+                Target::Shared(memory) => picture.clone().draw_aside(memory).map(Some),
             });
             let took_us = now.elapsed().as_micros();
             debug!(took_us, size = ?picture.size, "picture of a shared window");
@@ -199,7 +197,7 @@ impl AppState {
         self.shares.active = shares;
     }
 
-    /// Send a picture once the GPU has drawn it, and keep what it draws until then.
+    /// Send a picture once it is drawn, and keep what the GPU draws until then.
     fn send_when_done(&self, drawing: Drawing, mut picture: Picture<FramePixels>) {
         // Uploaded already, and the next frame can be written over it.
         picture
@@ -249,6 +247,7 @@ impl AppState {
 type Rect = Rectangle<i32, Physical>;
 
 /// A window with its popups and nothing else, without their shadows.
+#[derive(Clone)]
 struct Picture<P> {
     size: (u32, u32),
     /// Bottom to top.
@@ -307,6 +306,21 @@ impl<P: Clone + PartialEq> Picture<P> {
 }
 
 impl Picture<FramePixels> {
+    /// Draw it on another thread, as a large one takes longer than the compositor can wait. What
+    /// this returns is readable once the thread is done.
+    fn draw_aside(self, mut memory: SharedPicture) -> Result<OwnedFd> {
+        let (done, drawing) = std::io::pipe()?;
+        std::thread::Builder::new()
+            .name("shared-window".to_owned())
+            .spawn(move || {
+                // Closing it is the sign.
+                let _drawing = drawing;
+                self.draw(memory.bytes());
+                drop(memory);
+            })?;
+        Ok(done.into())
+    }
+
     /// Draw it into `memory`, rows of BGRx. What no layer covers is black.
     #[expect(clippy::cast_sign_loss, reason = "a size is not negative")]
     fn draw(&self, memory: &mut [u8]) {

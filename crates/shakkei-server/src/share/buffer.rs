@@ -2,6 +2,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use pipewire::spa::sys;
@@ -18,14 +19,26 @@ pub(super) const BYTES_PER_PIXEL: u32 = 4;
 /// The memory of a buffer, for one picture of BGRx.
 pub(super) enum Memory {
     Vram(Box<SharedFrame>),
-    Shared(SharedMemory),
+    Shared(Arc<SharedMemory>),
 }
 
 /// Where to draw a picture.
 pub(crate) enum Target<'a> {
     Vram(&'a Dmabuf),
-    /// Rows of BGRx without gaps.
-    Shared(&'a mut [u8]),
+    Shared(SharedPicture),
+}
+
+/// Memory for a picture, in rows of BGRx without gaps. Another thread can draw it.
+pub(crate) struct SharedPicture(Arc<SharedMemory>);
+
+impl SharedPicture {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: that much is mapped as long as `self` lives, and the file cannot shrink. There is
+        // one `SharedPicture` of it at a time, as its buffer is sent only when that is gone. An app
+        // only reads it, and not while the buffer is ours; one that does all the same gets to see
+        // half a picture.
+        unsafe { std::slice::from_raw_parts_mut(self.0.start.as_ptr(), self.0.len) }
+    }
 }
 
 impl Memory {
@@ -41,13 +54,14 @@ impl Memory {
         }
         let stride = u64::from(width) * u64::from(BYTES_PER_PIXEL);
         let len = usize::try_from(stride * u64::from(height))?;
-        Ok(Self::Shared(SharedMemory::new(len)?))
+        Ok(Self::Shared(Arc::new(SharedMemory::new(len)?)))
     }
 
-    pub(super) fn target(&mut self) -> Target<'_> {
+    /// Only for a buffer that the app does not have, and that is not being drawn.
+    pub(super) fn target(&self) -> Target<'_> {
         match self {
             Self::Vram(frame) => Target::Vram(frame.dmabuf()),
-            Self::Shared(memory) => Target::Shared(memory.bytes()),
+            Self::Shared(memory) => Target::Shared(SharedPicture(Arc::clone(memory))),
         }
     }
 }
@@ -72,14 +86,12 @@ impl SharedMemory {
         let start = NonNull::new(start.cast()).context("nothing mapped")?;
         Ok(Self { fd, start, len })
     }
-
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: that much is mapped as long as `self` lives, and the file cannot shrink. An app
-        // only reads it, and not while the buffer is ours; one that does all the same gets to see
-        // half a picture.
-        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.len) }
-    }
 }
+
+// SAFETY: a mapping belongs to the whole program, and only `SharedPicture` looks into it.
+unsafe impl Send for SharedMemory {}
+// SAFETY: as above.
+unsafe impl Sync for SharedMemory {}
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
