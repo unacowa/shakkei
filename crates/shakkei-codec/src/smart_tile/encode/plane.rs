@@ -12,7 +12,7 @@ use crate::smart_tile::format::{
 use crate::smart_tile::loop_filter::{
     deblock_16x16_plane, deblock_and_sao_plane, deblock_rect_plane,
 };
-use crate::smart_tile::predict::fill_planar_pred_64;
+use crate::smart_tile::predict::planar_pred_64;
 use crate::smart_tile::quant::{quantize_div, quantize_div_deadzone};
 use crate::smart_tile::simd::{self, try_avx2};
 
@@ -688,7 +688,8 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
     apply_loop_filter: bool,
     out: &mut Vec<u8>,
 ) {
-    let mut planar_buf = [0i32; 64 * 64];
+    // Filled only where it is needed.
+    let planar_buf;
     let (eff_ref, planar_corners) = if ref_plane.is_none()
         && apply_loop_filter
         && plane_dim == 64
@@ -696,13 +697,7 @@ pub(crate) fn encode_and_reconstruct_plane_ext(
         && blocks_y == 8
     {
         if let Some(corners) = try_select_planar_intra_pred(cur_plane) {
-            fill_planar_pred_64(
-                &mut planar_buf,
-                corners[0],
-                corners[1],
-                corners[2],
-                corners[3],
-            );
+            planar_buf = planar_pred_64(corners[0], corners[1], corners[2], corners[3]);
             (Some(planar_buf.as_slice()), Some(corners))
         } else {
             (None, None)

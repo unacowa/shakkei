@@ -35,7 +35,7 @@ use crate::smart_tile::format::{
 use crate::smart_tile::planes::{
     FullPlanes, FullPlanes444, Grid, HalfPlanes, Planes, QuarterPlanes,
 };
-use crate::smart_tile::predict::fill_planar_pred_64;
+use crate::smart_tile::predict::planar_pred_64;
 use crate::smart_tile::quant::{build_quant_table, BASE_CHROMA_QUANT, BASE_LUMA_QUANT};
 
 /// The planes of a tile, of what it is predicted from, and of what the client gets to see.
@@ -698,16 +698,13 @@ fn code_large_intra_luma(
     out: &mut Vec<u8>,
 ) -> bool {
     let choice = classify_luma_tx_64(cur);
-    let mut gradient = [0i32; 64 * 64];
     let corners = try_select_planar_intra_pred(cur);
-    if let Some([c0, c1, c2, c3]) = corners {
-        fill_planar_pred_64(&mut gradient, c0, c1, c2, c3);
-    }
-    let pred = corners.map(|_| &gradient[..]);
+    let gradient = corners.map(|[c0, c1, c2, c3]| planar_pred_64(c0, c1, c2, c3));
+    let pred = gradient.as_ref().map(|g| &g[..]);
     if code_large_luma(choice, quant, luma_q, cur, pred, corners, recon, out) {
         return true;
     }
-    if corners.is_none() || !drifts_from_gradient(cur, &gradient) {
+    if !pred.is_some_and(|gradient| drifts_from_gradient(cur, gradient)) {
         return false;
     }
     encode_and_reconstruct_plane_adst(cur, pred, recon, luma_q, corners, out);

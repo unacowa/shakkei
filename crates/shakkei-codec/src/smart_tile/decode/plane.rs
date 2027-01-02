@@ -13,7 +13,7 @@ use crate::smart_tile::format::{
 use crate::smart_tile::loop_filter::{
     deblock_16x16_plane, deblock_and_sao_plane, deblock_rect_plane,
 };
-use crate::smart_tile::predict::fill_planar_pred_64;
+use crate::smart_tile::predict::planar_pred_64;
 
 #[inline]
 pub(super) fn read_coeff(data: &[u8], pos: &mut usize) -> Result<i32> {
@@ -347,7 +347,8 @@ pub(crate) fn decode_plane_ext(
     }
     let raw_plane_mode = data[*pos];
     *pos += 1;
-    let mut planar_buf = [0i32; 64 * 64];
+    // Filled only where it is needed.
+    let planar_buf;
     let (plane_mode, ref_plane) = if (raw_plane_mode & PLANE_MODE_PLANAR_FLAG) != 0 {
         if !apply_loop_filter
             || ref_plane.is_some()
@@ -360,13 +361,7 @@ pub(crate) fn decode_plane_ext(
         if *pos + 4 > data.len() {
             bail!("unexpected EOF reading planar intra prediction corners");
         }
-        fill_planar_pred_64(
-            &mut planar_buf,
-            data[*pos],
-            data[*pos + 1],
-            data[*pos + 2],
-            data[*pos + 3],
-        );
+        planar_buf = planar_pred_64(data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]);
         *pos += 4;
         (
             raw_plane_mode & !PLANE_MODE_PLANAR_FLAG,

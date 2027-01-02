@@ -34,7 +34,7 @@ use crate::smart_tile::format::{
     PLANE_MODE_CBP, PLANE_MODE_PLANAR_FLAG, PLANE_MODE_TX16, PLANE_MODE_TX16X8, PLANE_MODE_TX8X16,
     PLANE_MODE_ZERO, SUBTILE_MV_SENTINEL,
 };
-use crate::smart_tile::predict::fill_planar_pred_64;
+use crate::smart_tile::predict::planar_pred_64;
 use crate::smart_tile::quant::{
     build_quant_table, quantize_div, quantize_div_deadzone, BASE_LUMA_QUANT,
 };
@@ -127,14 +127,7 @@ fn av1_and_jxl_suite_all_8_features_roundtrip_bit_exact_and_reject_bad_packets()
         }
     }
     let corners = try_select_planar_intra_pred(&grad_y).expect("gradient must trigger planar");
-    let mut planar_pred = [0i32; 64 * 64];
-    fill_planar_pred_64(
-        &mut planar_pred,
-        corners[0],
-        corners[1],
-        corners[2],
-        corners[3],
-    );
+    let planar_pred = planar_pred_64(corners[0], corners[1], corners[2], corners[3]);
     let lq = build_quant_table(&BASE_LUMA_QUANT, 75);
     let mut enc_recon = [0i32; 64 * 64];
     let mut tx16_wire = Vec::new();

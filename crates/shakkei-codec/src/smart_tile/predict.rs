@@ -1,9 +1,10 @@
 //! Predictions that both sides compute from what the decoder has.
 
-/// Fills a 64x64 bilinear Planar / H / V prediction plane from 4 corner luma values
+/// A 64x64 bilinear Planar / H / V prediction plane from 4 corner luma values
 /// `(c00, c10, c01, c11)` using exact integer arithmetic (`63 * 63 = 3969`).
 #[inline]
-pub(super) fn fill_planar_pred_64(pred: &mut [i32; 64 * 64], c00: u8, c10: u8, c01: u8, c11: u8) {
+pub(super) fn planar_pred_64(c00: u8, c10: u8, c01: u8, c11: u8) -> [i32; 64 * 64] {
+    let mut pred = [0; 64 * 64];
     let a = c00 as i32;
     let b = c10 as i32;
     let c = c01 as i32;
@@ -20,6 +21,7 @@ pub(super) fn fill_planar_pred_64(pred: &mut [i32; 64 * 64], c00: u8, c10: u8, c
             pred[row + x] = (top * wy0 + bot * wy1 + 1984) / 3969;
         }
     }
+    pred
 }
 
 #[inline]
