@@ -66,6 +66,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+xcursor = "0.3"
 zbus = "5"
 shakkei-proto = { path = "crates/shakkei-proto" }
 shakkei-codec = { path = "crates/shakkei-codec", default-features = false }

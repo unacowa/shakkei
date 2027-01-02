@@ -2,6 +2,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -100,6 +101,52 @@ impl Drop for SharedMemory {
     }
 }
 
+/// The side of the largest pointer image that a stream has room for.
+pub(crate) const MAX_POINTER: u32 = 256;
+
+/// What the pointer looks like.
+pub(crate) struct PointerImage {
+    /// At most [`MAX_POINTER`].
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// The pixel that points.
+    pub(crate) hotspot: (i32, i32),
+    /// With premultiplied alpha.
+    pub(crate) bgra: Vec<u8>,
+}
+
+/// The pointer in a picture.
+#[derive(Clone)]
+pub(crate) struct Pointer {
+    pub(crate) image: Rc<PointerImage>,
+    /// The pixel it points at.
+    pub(crate) position: (i32, i32),
+}
+
+impl PartialEq for Pointer {
+    fn eq(&self, other: &Self) -> bool {
+        self.position == other.position && Rc::ptr_eq(&self.image, &other.image)
+    }
+}
+
+/// `SPA_META_Cursor` with an image in it.
+#[repr(C)]
+pub(super) struct PointerMeta {
+    cursor: sys::spa_meta_cursor,
+    bitmap: sys::spa_meta_bitmap,
+    pixels: [u8; (MAX_POINTER * MAX_POINTER * BYTES_PER_PIXEL) as usize],
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the offsets of two small structs"
+)]
+impl PointerMeta {
+    const BITMAP: u32 = std::mem::offset_of!(Self, bitmap) as u32;
+    /// From the bitmap on.
+    const PIXELS: u32 = std::mem::offset_of!(Self, pixels) as u32 - Self::BITMAP;
+}
+
 /// A buffer of a stream.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Buffer(NonNull<pw_buffer>);
@@ -195,6 +242,31 @@ impl Buffer {
         let meta = unsafe { sys::spa_buffer_find_meta_data(self.inner(), kind, size) };
         // SAFETY: the struct the kind stands for, at least as large, in the buffer's own memory.
         unsafe { meta.cast::<T>().as_mut() }
+    }
+
+    /// Show `pointer`, or none.
+    pub(super) fn set_pointer(&mut self, pointer: Option<&Pointer>) {
+        let Some(meta) = self.meta::<PointerMeta>(sys::SPA_META_Cursor) else {
+            return;
+        };
+        meta.cursor.id = pointer.is_some().into();
+        let Some(Pointer { image, position }) = pointer else {
+            return;
+        };
+        let point = |(x, y)| sys::spa_point { x, y };
+        meta.cursor.position = point(*position);
+        meta.cursor.hotspot = point(image.hotspot);
+        meta.cursor.bitmap_offset = PointerMeta::BITMAP;
+        meta.bitmap.format = sys::SPA_VIDEO_FORMAT_BGRA;
+        meta.bitmap.size = sys::spa_rectangle {
+            width: image.width,
+            height: image.height,
+        };
+        meta.bitmap.stride = (image.width * BYTES_PER_PIXEL).cast_signed();
+        meta.bitmap.offset = PointerMeta::PIXELS;
+        for (to, from) in meta.pixels.iter_mut().zip(&image.bgra) {
+            *to = *from;
+        }
     }
 
     /// Say that it is the picture `number`, made now.

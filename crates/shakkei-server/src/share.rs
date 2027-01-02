@@ -44,8 +44,8 @@ use tracing::{debug, info, warn};
 use crate::gpu::FrameAllocator;
 use crate::video_node::{picture_buffers, serialize};
 
-use buffer::{Buffer, Memory, BYTES_PER_PIXEL};
-pub(crate) use buffer::{SharedPicture, Target};
+use buffer::{Buffer, Memory, PointerMeta, BYTES_PER_PIXEL};
+pub(crate) use buffer::{Pointer, PointerImage, SharedPicture, Target, MAX_POINTER};
 
 /// Names the node. Not after the window: every program can read it.
 const NODE_NAME: &str = "shakkei-shared-window";
@@ -128,6 +128,8 @@ struct Status {
     /// The app has not been sent the window as it is now.
     outdated: Cell<bool>,
     allocator: Option<FrameAllocator>,
+    /// The app wants to know where the pointer is, to draw it itself.
+    with_pointer: bool,
     /// What the stream's buffers hold, each for a picture of some size.
     buffers: RefCell<HashMap<Buffer, ((u32, u32), Memory)>>,
     /// The buffers that are still drawn to, oldest first, by the numbers of their pictures.
@@ -154,11 +156,14 @@ impl Status {
             sys::SPA_META_Header,
             size_of::<sys::spa_meta_header>().try_into()?,
         ))?;
-        let params = [&buffers, &header].map(|pod| Pod::from_bytes(pod));
-        let [Some(buffers), Some(header)] = params else {
-            anyhow::bail!("invalid parameters");
-        };
-        Ok(stream.update_params(&mut [buffers, header])?)
+        let pointer = serialize(meta(
+            sys::SPA_META_Cursor,
+            size_of::<PointerMeta>().try_into()?,
+        ))?;
+        let pointer = self.with_pointer.then_some(&pointer);
+        let params = [&buffers, &header].into_iter().chain(pointer);
+        let mut params: Vec<&Pod> = params.filter_map(|pod| Pod::from_bytes(pod)).collect();
+        Ok(stream.update_params(&mut params)?)
     }
 
     fn add_buffer(&self, mut buffer: Buffer) -> Result<()> {
@@ -191,6 +196,8 @@ pub(crate) struct WindowStream {
     status: Rc<Status>,
     /// The size last offered to the app.
     offered: (u32, u32),
+    /// The pointer as the app last got it.
+    pointer: Option<Pointer>,
     /// When the app takes another picture.
     next: Option<Instant>,
     pictures: u64,
@@ -230,6 +237,7 @@ impl WindowStream {
         pipewire: &PipeWire,
         size: (u32, u32),
         allocator: Option<FrameAllocator>,
+        with_pointer: bool,
     ) -> Result<Self> {
         let properties = properties! { *pw::keys::NODE_NAME => NODE_NAME };
         let stream = StreamRc::new(pipewire.core.clone(), NODE_NAME, properties)
@@ -242,6 +250,7 @@ impl WindowStream {
             outdated: Cell::default(),
             // Whether it works is better known before it is offered.
             allocator: allocator.filter(|allocator| allocator.allocate(size.0, size.1).is_some()),
+            with_pointer,
             buffers: RefCell::default(),
             drawing: RefCell::default(),
         });
@@ -282,6 +291,7 @@ impl WindowStream {
             stream,
             status,
             offered: size,
+            pointer: None,
             next: None,
             pictures: 0,
         };
@@ -326,24 +336,30 @@ impl WindowStream {
         self.status.outdated.set(true);
     }
 
-    /// Whether the app is to get a new picture at `now`, which comes every `tick`.
-    pub(crate) fn wants_picture(&self, now: Instant, tick: Duration) -> bool {
+    pub(crate) fn with_pointer(&self) -> bool {
+        self.status.with_pointer
+    }
+
+    /// Whether the app may get something new at `now`, which comes every `tick`.
+    pub(crate) fn is_due(&self, now: Instant, tick: Duration) -> bool {
         // The GPU takes them one after the other, and a slower CPU gets no more than it can do.
         let in_vram = self.status.agreed.get().is_some_and(|now| now.in_vram);
         if !in_vram && !self.status.drawing.borrow().is_empty() {
             return false;
         }
         let is_due = self.next.is_none_or(|next| now + tick / 2 >= next);
-        self.status.streaming.get() && self.status.outdated.get() && is_due
+        let may_differ = self.status.outdated.get() || self.status.with_pointer;
+        self.status.streaming.get() && may_differ && is_due
     }
 
-    /// Send a picture of `size`, which `draw` puts where it is told, or starts to: then it
-    /// returns what is readable once that is done. If a picture cannot be sent now, the app goes
-    /// on wanting one.
+    /// If the window looks different, send a picture of `size`, which `draw` puts where it is told,
+    /// or starts to: then it returns what is readable once that is done. If only the `pointer` has
+    /// changed, send that. What cannot be sent now is so later.
     pub(crate) fn show(
         &mut self,
         size: (u32, u32),
         now: Instant,
+        pointer: Option<Pointer>,
         draw: impl FnOnce(Target<'_>) -> Result<Option<OwnedFd>>,
     ) -> Result<Option<Drawing>> {
         if self.offered != size {
@@ -354,10 +370,27 @@ impl WindowStream {
         let Some(agreed) = self.status.agreed.get().filter(|now| now.size == size) else {
             return Ok(None);
         };
+        // Browsers go on showing a pointer that has left until the next picture.
+        let has_left = self.pointer.is_some() && pointer.is_none();
+        let outdated = self.status.outdated.get() || has_left;
+        // Not before the pictures that are still being drawn.
+        let moved = self.pointer != pointer && self.status.drawing.borrow().is_empty();
+        if !outdated && !moved {
+            return Ok(None);
+        }
         // `None` while the app still reads them all.
         let Some(mut buffer) = dequeue(&self.stream) else {
             return Ok(None);
         };
+        // With its image each time: of several buffers an app may look at the last one only.
+        buffer.set_pointer(pointer.as_ref());
+        self.pointer = pointer;
+        self.next = Some(next_after(self.next, now, agreed.interval));
+        if !outdated {
+            buffer.set_picture(None);
+            queue(&self.stream, buffer);
+            return Ok(None);
+        }
         let buffers = self.status.buffers.borrow();
         let drawn = match buffers.get(&buffer) {
             Some((of, memory)) if *of == size => draw(memory.target()),
@@ -379,7 +412,8 @@ impl WindowStream {
         self.pictures += 1;
         buffer.set_time(self.pictures);
         self.status.outdated.set(false);
-        self.next = Some(next_after(self.next, now, agreed.interval));
+        let took_us = now.elapsed().as_micros();
+        debug!(took_us, ?size, "picture of a shared window");
 
         let Some(done) = done else {
             queue(&self.stream, buffer);

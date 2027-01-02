@@ -15,6 +15,7 @@
 )]
 
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -23,12 +24,12 @@ use calloop::{Interest, Mode, PostAction};
 use shakkei_desktop::share::{Node, Request, Window};
 use shakkei_proto::WindowId;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Physical, Rectangle};
+use smithay::utils::{Physical, Point, Rectangle};
 use tokio::sync::{oneshot, watch};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::gpu::{CroppedLayer, FramePixels, GpuImporter, Uploads};
-use crate::share::{Drawing, PipeWire, SharedPicture, Target, WindowStream};
+use crate::share::{Drawing, PipeWire, Pointer, PointerImage, SharedPicture, Target, WindowStream};
 use crate::windows::{Event, Frame, Ledger};
 
 use super::run::FRAME_INTERVAL;
@@ -40,6 +41,8 @@ pub(super) struct Shares {
     /// Connected with the first share, and again after it was lost.
     pipewire: Option<PipeWire>,
     active: Vec<Share>,
+    /// What the pointer looks like at a scale.
+    pointer: Option<(f64, Rc<PointerImage>)>,
 }
 
 struct Share {
@@ -79,6 +82,11 @@ impl Shares {
         }
     }
 
+    /// The pointer looks different now.
+    pub(super) fn forget_pointer(&mut self) {
+        self.pointer = None;
+    }
+
     /// Tell those who wait for a stream that it is there.
     fn announce(&mut self) {
         for share in &mut self.active {
@@ -106,10 +114,11 @@ impl AppState {
             }
             Request::Start {
                 window_id,
+                with_pointer,
                 started,
                 ended,
             } => {
-                if let Err(err) = self.start_share(window_id, started, ended) {
+                if let Err(err) = self.start_share(window_id, with_pointer, started, ended) {
                     warn!(error = %format!("{err:#}"), "cannot share a window");
                 }
             }
@@ -119,6 +128,7 @@ impl AppState {
     fn start_share(
         &mut self,
         window_id: WindowId,
+        with_pointer: bool,
         started: oneshot::Sender<Node>,
         ended: watch::Sender<bool>,
     ) -> Result<()> {
@@ -130,7 +140,7 @@ impl AppState {
         };
         let importer = self.gpu.importer.as_ref();
         let allocator = importer.and_then(GpuImporter::frame_allocator);
-        let stream = WindowStream::new(&pipewire, size, allocator);
+        let stream = WindowStream::new(&pipewire, size, allocator, with_pointer);
         self.shares.pipewire = Some(pipewire);
         self.shares.active.push(Share {
             window_id,
@@ -169,23 +179,25 @@ impl AppState {
         let mut shares = std::mem::take(&mut self.shares.active);
         shares.retain(|share| !share.ended.is_closed() && !share.stream.has_failed());
         for share in &mut shares {
-            if !share.stream.wants_picture(now, FRAME_INTERVAL) {
+            if !share.stream.is_due(now, FRAME_INTERVAL) {
                 continue;
             }
             // A window that is gone keeps its last picture.
             let Some(picture) = self.shared_picture(share.window_id) else {
                 continue;
             };
+            let with_pointer = share.stream.with_pointer();
+            let pointer = with_pointer.then(|| self.pointer_in(&picture)).flatten();
             let (gpu, uploads) = (self.gpu.importer.as_mut(), &mut share.uploads);
-            let sent = share.stream.show(picture.size, now, |target| match target {
-                Target::Vram(frame) => {
-                    let gpu = gpu.context("the GPU is gone")?;
-                    gpu.draw_shared(frame, picture.size, &picture.layers, uploads)
-                }
-                Target::Shared(memory) => picture.clone().draw_aside(memory).map(Some),
-            });
-            let took_us = now.elapsed().as_micros();
-            debug!(took_us, size = ?picture.size, "picture of a shared window");
+            let sent = share
+                .stream
+                .show(picture.size, now, pointer, |target| match target {
+                    Target::Vram(frame) => {
+                        let gpu = gpu.context("the GPU is gone")?;
+                        gpu.draw_shared(frame, picture.size, &picture.layers, uploads)
+                    }
+                    Target::Shared(memory) => picture.clone().draw_aside(memory).map(Some),
+                });
             match sent {
                 Ok(Some(drawing)) => self.send_when_done(drawing, picture),
                 Ok(None) => {}
@@ -216,6 +228,27 @@ impl AppState {
         if let Err(err) = inserted {
             warn!(error = %err, "a picture of a shared window is lost");
         }
+    }
+
+    /// The pointer, if it is over what `picture` shows.
+    fn pointer_in(&mut self, picture: &Picture<FramePixels>) -> Option<Pointer> {
+        let (window_id, x, y) = self.last_pointer_motion?;
+        // It can have left the windows since.
+        self.seat.get_pointer()?.current_focus()?;
+        let scale = scale_of(self.ledger.frame(window_id)?);
+        let position = picture.place(window_id, (x * scale.0, y * scale.1))?;
+
+        let scale = picture.scale;
+        let known = self.shares.pointer.take().filter(|(of, _)| *of == scale);
+        let (_, image) = match known {
+            Some(known) => self.shares.pointer.insert(known),
+            None => {
+                let image = Rc::new(self.pointer_image(scale)?);
+                self.shares.pointer.insert((scale, image))
+            }
+        };
+        let image = Rc::clone(image);
+        Some(Pointer { image, position })
     }
 
     fn shared_picture(&self, window_id: WindowId) -> Option<Picture<FramePixels>> {
@@ -250,6 +283,8 @@ type Rect = Rectangle<i32, Physical>;
 #[derive(Clone)]
 struct Picture<P> {
     size: (u32, u32),
+    /// Pixels per logical one.
+    scale: f64,
     /// Bottom to top.
     layers: Vec<CroppedLayer<P>>,
 }
@@ -300,8 +335,26 @@ impl<P: Clone + PartialEq> Picture<P> {
         let size = |side: i32| u32::try_from(side).ok().filter(|side| *side > 0);
         Some(Self {
             size: (size(all.size.w)?, size(all.size.h)?),
+            scale: scale.0,
             layers,
         })
+    }
+
+    /// Where pixel `x`, `y` of a window's or popup's frame is, if it is shown at all.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "inside the picture, or far below what an i32 holds"
+    )]
+    fn place(&self, id: WindowId, (x, y): (f64, f64)) -> Option<(i32, i32)> {
+        let CroppedLayer { from, to, .. } = self.layers.iter().find(|layer| layer.id == id)?;
+        let (x, y) = (x - f64::from(from.loc.x), y - f64::from(from.loc.y));
+        let to_from = |to: i32, from: i32| f64::from(to) / f64::from(from.max(1));
+        let (x, y) = (
+            x * to_from(to.size.w, from.size.w),
+            y * to_from(to.size.h, from.size.h),
+        );
+        let position = to.loc + Point::from((x.floor() as i32, y.floor() as i32));
+        to.contains(position).then_some((position.x, position.y))
     }
 }
 
@@ -525,6 +578,22 @@ mod tests {
         ledger.add_popup(MENU, WINDOW, (0, 0));
         ledger.commit_popup(MENU, frame(GREEN, (4, 3), 1));
         assert_eq!(drawn(&ledger, |_, _| true), vec![vec![GREEN; 8]; 6]);
+    }
+
+    #[test]
+    fn the_pointer_is_where_the_picture_shows_what_it_points_at() {
+        let mut ledger = ledger(2);
+        ledger.add_popup(MENU, WINDOW, (-1, 2));
+        ledger.commit_popup(MENU, frame(GREEN, (2, 2), 1));
+        let picture = Picture::of(&ledger, WINDOW, |_, _| true).unwrap();
+        // The shadow is two pixels wide, and the menu is two to the left and four down.
+        assert_eq!(picture.place(WINDOW, (2.0, 2.0)), Some((2, 0)));
+        assert_eq!(picture.place(WINDOW, (9.9, 7.9)), Some((9, 5)));
+        assert_eq!(picture.place(WINDOW, (1.9, 5.0)), None);
+        assert_eq!(picture.place(WINDOW, (10.0, 5.0)), None);
+        // Its pixels are twice as large.
+        assert_eq!(picture.place(MENU, (1.5, 1.0)), Some((1, 4)));
+        assert_eq!(picture.place(OTHER, (3.0, 3.0)), None);
     }
 
     #[test]

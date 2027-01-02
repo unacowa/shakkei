@@ -2824,6 +2824,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "x11rb 0.13.2",
+ "xcursor",
  "zbus",
 ]
 

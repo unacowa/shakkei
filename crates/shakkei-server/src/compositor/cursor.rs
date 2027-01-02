@@ -1,10 +1,13 @@
 //! The cursors clients show over the windows: the pointer's, and those of tablet tools.
 
 use shakkei_proto::MAX_CURSOR_DIM;
-use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::compositor::with_states;
+
+use crate::downscale::BoxDownscaler;
+use crate::share::{PointerImage, MAX_POINTER};
 
 use super::events::CompositorEvent;
 use super::surface_tree::surface_logical_size;
@@ -215,6 +218,122 @@ impl AppState {
         if let Some(cursor) = self.cursor_mut(of) {
             cursor.sent = Some(event.clone());
         }
+        if matches!(of, CursorOf::Pointer) {
+            self.shares.forget_pointer();
+        }
         let _ = self.event_tx.send(event);
+    }
+
+    /// What the pointer looks like with `scale` pixels per logical one; `None` if it is hidden.
+    pub(super) fn pointer_image(&self, scale: f64) -> Option<PointerImage> {
+        match self.cursor.sent.as_ref()? {
+            CompositorEvent::CursorBitmap {
+                width,
+                height,
+                logical_width,
+                logical_height,
+                hotspot_x,
+                hotspot_y,
+                bgra,
+                ..
+            } => {
+                let of = |logical: u32| f64::from(logical) * scale;
+                let wanted = (of(*logical_width), of(*logical_height));
+                let per_logical = f64::from(*width) / f64::from((*logical_width).max(1));
+                let hotspot = [hotspot_x, hotspot_y].map(|h| f64::from(*h) * per_logical);
+                fitted(bgra, (*width, *height), hotspot, wanted)
+            }
+            CompositorEvent::CursorUpdate {
+                visible: true,
+                shape_name,
+                ..
+            } => themed(shape_name, scale),
+            // What apps see that set none.
+            _ => None,
+        }
+    }
+}
+
+/// The image of a named cursor in this PC's theme. Clients show their own, which the server does not
+/// know.
+fn themed(name: &str, scale: f64) -> Option<PointerImage> {
+    let set = |name| std::env::var(name).ok();
+    let theme = set("XCURSOR_THEME").unwrap_or_else(|| "default".to_owned());
+    let size = set("XCURSOR_SIZE").and_then(|size| size.parse().ok());
+    let size = f64::from(size.filter(|size| *size > 0).unwrap_or(24u32)) * scale;
+
+    let icon: CursorIcon = name.parse().unwrap_or_default();
+    let names = std::iter::once(icon.name()).chain(icon.alt_names().iter().copied());
+    let theme = xcursor::CursorTheme::load(&theme);
+    let mut names = names.chain(["default", "left_ptr"]);
+    let file = std::fs::read(names.find_map(|name| theme.load_icon(name))?).ok()?;
+    let images = xcursor::parser::parse_xcursor(&file)?;
+    // The first of those that are large enough, or else the largest; one that moves stands still.
+    let large_enough = |of: u32| f64::from(of) >= size;
+    let sizes = images.iter().map(|image| image.size);
+    let nominal = sizes.clone().filter(|of| large_enough(*of)).min();
+    let nominal = nominal.or(sizes.max())?;
+    let image = images.iter().find(|image| image.size == nominal)?;
+    let wanted = |side: u32| f64::from(side) * size / f64::from(nominal.max(1));
+    fitted(
+        // Named after the byte order of a whole pixel; in memory it is BGRA.
+        &image.pixels_rgba,
+        (image.width, image.height),
+        [f64::from(image.xhot), f64::from(image.yhot)],
+        (wanted(image.width), wanted(image.height)),
+    )
+}
+
+/// An image made as small as `wanted`, with its `hotspot`. It is not made larger.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "sides between 1 and `MAX_POINTER`, and a place among them"
+)]
+fn fitted(
+    bgra: &[u8],
+    size: (u32, u32),
+    hotspot: [f64; 2],
+    wanted: (f64, f64),
+) -> Option<PointerImage> {
+    if size.0 == 0 || size.1 == 0 || bgra.len() != (size.0 * size.1 * 4) as usize {
+        return None;
+    }
+    let side = |has: u32, wanted: f64| (wanted.round() as u32).clamp(1, has.min(MAX_POINTER));
+    let (width, height) = (side(size.0, wanted.0), side(size.1, wanted.1));
+    let mut fitted = vec![0; (width * height * 4) as usize];
+    BoxDownscaler::default().downscale(bgra, size, &mut fitted, (width, height));
+    let by = |to: u32, from: u32| f64::from(to) / f64::from(from);
+    Some(PointerImage {
+        width,
+        height,
+        hotspot: (
+            (hotspot[0] * by(width, size.0)).round() as i32,
+            (hotspot[1] * by(height, size.1)).round() as i32,
+        ),
+        bgra: fitted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_image_is_made_smaller_but_not_larger() {
+        let bgra = vec![200; 48 * 32 * 4];
+        let fitted = |wanted| {
+            let image = fitted(&bgra, (48, 32), [24.0, 30.0], wanted).unwrap();
+            assert_eq!(
+                image.bgra,
+                vec![200; (image.width * image.height * 4) as usize]
+            );
+            (image.width, image.height, image.hotspot)
+        };
+        assert_eq!(fitted((48.0, 32.0)), (48, 32, (24, 30)));
+        assert_eq!(fitted((24.0, 16.0)), (24, 16, (12, 15)));
+        assert_eq!(fitted((96.0, 64.0)), (48, 32, (24, 30)));
+        assert_eq!(fitted((0.0, 0.0)), (1, 1, (1, 1)));
+        assert!(super::fitted(&bgra, (48, 33), [0.0; 2], (1.0, 1.0)).is_none());
     }
 }

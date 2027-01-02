@@ -46,8 +46,9 @@ const VERSION: u32 = 6;
 /// Of `AvailableSourceTypes`.
 const SOURCE_MONITOR: u32 = 1;
 const SOURCE_WINDOW: u32 = 2;
-/// Of `AvailableCursorModes`: the stream is without the pointer.
+/// Of `AvailableCursorModes`: the stream is without the pointer, or tells where it is.
 const CURSOR_HIDDEN: u32 = 1;
+const CURSOR_METADATA: u32 = 4;
 /// The most that is granted of `persist_mode`: while the app runs.
 const PERSIST_WHILE_RUNNING: u32 = 1;
 const RESTORE_VENDOR: &str = "SHAKKEI";
@@ -98,6 +99,8 @@ pub enum Request {
     /// Make a stream of a window, and drop `started` if that fails.
     Start {
         window_id: WindowId,
+        /// The app wants to know where the pointer is.
+        with_pointer: bool,
         started: oneshot::Sender<Node>,
         /// Becomes true when the window is gone, and is dropped with the stream. That is there
         /// until nobody listens here any more, so that the app can be told first.
@@ -153,6 +156,7 @@ enum Stage {
 /// What an app asked for with `SelectSources`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Selection {
+    with_pointer: bool,
     persist: bool,
     /// The [`Grant::token`] it brought.
     token: Option<String>,
@@ -399,6 +403,7 @@ impl ScreenShare {
         let (ended, mut window_gone) = watch::channel(false);
         let start = |started| Request::Start {
             window_id,
+            with_pointer: selection.with_pointer,
             started,
             ended,
         };
@@ -454,6 +459,7 @@ fn selection(options: &HashMap<String, OwnedValue>) -> Option<Selection> {
         return None;
     }
     Some(Selection {
+        with_pointer: number("cursor_mode") == Some(CURSOR_METADATA),
         persist: number("persist_mode").unwrap_or_default() >= PERSIST_WHILE_RUNNING,
         token: options.get("restore_data").and_then(restore_token),
     })
@@ -602,7 +608,7 @@ impl Backend {
 
     #[zbus(property)]
     fn available_cursor_modes(&self) -> u32 {
-        CURSOR_HIDDEN
+        CURSOR_HIDDEN | CURSOR_METADATA
     }
 
     #[zbus(property, name = "version")]
@@ -794,9 +800,11 @@ mod tests {
         let again = [
             ("types", Value::from(SOURCE_WINDOW)),
             ("persist_mode", Value::from(2u32)),
+            ("cursor_mode", Value::from(CURSOR_METADATA)),
             ("restore_data", data),
         ];
         let expected = Selection {
+            with_pointer: true,
             persist: true,
             token: Some("token".into()),
         };
