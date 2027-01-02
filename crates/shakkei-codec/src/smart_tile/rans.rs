@@ -150,16 +150,23 @@ const NUM_CTX: usize = 4;
 /// - `2`: after `192..=255` (negative signed DCT coeffs -> next byte is usually an RLE token/EOB)
 /// - `3`: after `64..=191` (headers / literals / escape tags)
 #[inline]
-const fn byte_ctx(b: u8) -> usize {
-    if b == 0 {
-        0
-    } else if b < 64 {
-        1
-    } else if b >= 192 {
-        2
-    } else {
-        3
-    }
+fn byte_ctx(b: u8) -> usize {
+    const CTX: [u8; 256] = {
+        let mut ctx = [3; 256];
+        let mut b = 0;
+        while b < 256 {
+            if b == 0 {
+                ctx[b] = 0;
+            } else if b < 64 {
+                ctx[b] = 1;
+            } else if b >= 192 {
+                ctx[b] = 2;
+            }
+            b += 1;
+        }
+        ctx
+    };
+    usize::from(CTX[usize::from(b)])
 }
 
 /// Cumulative frequencies, and reciprocals to divide by.
@@ -659,14 +666,15 @@ fn decode_symbols(payload: &[u8], out: &mut [u8]) -> Result<()> {
             let f = freq_tables[ctx][sym as usize] as u32;
             let cum = cum_tables[ctx][sym as usize] as u32;
             x = f * (x >> PROB_BITS) + (slot as u32) - cum;
-            if x < RANS_L {
-                if wpos + 2 > word_bytes.len() {
-                    bail!("unexpected EOF renormalizing ctx4 rANS state {lane}");
-                }
-                let w = u16::from_le_bytes([word_bytes[wpos], word_bytes[wpos + 1]]) as u32;
-                wpos += 2;
-                x = (x << 16) | w;
+            let low = x < RANS_L;
+            let word = word_bytes.get(wpos..).and_then(|w| w.first_chunk());
+            if low && word.is_none() {
+                bail!("unexpected EOF renormalizing ctx4 rANS state {lane}");
             }
+            let word = word.map_or(0, |&w| u16::from_le_bytes(w));
+            // As good as random, so without a branch.
+            x = std::hint::select_unpredictable(low, (x << 16) | u32::from(word), x);
+            wpos += usize::from(low) * 2;
             states[lane] = x;
             *dst = sym;
             prev = sym;
@@ -728,33 +736,13 @@ fn decode_symbols(payload: &[u8], out: &mut [u8]) -> Result<()> {
         bail!("invalid rANS frequency sum {sum} (expected {PROB_SCALE})");
     }
 
-    if pos + 16 > payload.len() {
+    let Some(states) = payload.get(pos..pos + 16) else {
         bail!("unexpected EOF reading rANS initial states");
-    }
-    let mut s0 = u32::from_le_bytes([
-        payload[pos],
-        payload[pos + 1],
-        payload[pos + 2],
-        payload[pos + 3],
-    ]);
-    let mut s1 = u32::from_le_bytes([
-        payload[pos + 4],
-        payload[pos + 5],
-        payload[pos + 6],
-        payload[pos + 7],
-    ]);
-    let mut s2 = u32::from_le_bytes([
-        payload[pos + 8],
-        payload[pos + 9],
-        payload[pos + 10],
-        payload[pos + 11],
-    ]);
-    let mut s3 = u32::from_le_bytes([
-        payload[pos + 12],
-        payload[pos + 13],
-        payload[pos + 14],
-        payload[pos + 15],
-    ]);
+    };
+    // As whole words, or the compiler keeps the states in registers byte by byte.
+    let states = states.as_chunks().0;
+    let [mut s0, mut s1, mut s2, mut s3] =
+        std::array::from_fn(|lane| u32::from_le_bytes(states[lane]));
     pos += 16;
 
     // Build single-lookup O(1) decode table (`4096 * 4 = 16 KB` in L1 cache!):
@@ -779,7 +767,48 @@ fn decode_symbols(payload: &[u8], out: &mut [u8]) -> Result<()> {
 
     let chunks4 = out_len / 4;
     let tail_len = out_len & 3;
-    for (i, quad) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+    let mut quads = out.as_chunks_mut::<4>().0.iter_mut().enumerate();
+    // Whether a state needs a word is as good as random: take four words at once, and drop those
+    // not needed without a branch. The last states are not filled up in full.
+    let decode = |s: u32| {
+        let entry = dec_tab[(s & mask) as usize];
+        let next = ((entry >> 8) & 0xFFF) * (s >> PROB_BITS) + (entry >> 20);
+        (entry as u8, next)
+    };
+    // `taken` counts the bits of `words` that the states before this one took.
+    let refill = |s: u32, words: u64, taken: u32| {
+        let low = s < RANS_L;
+        let filled = (s << 16) | u32::from((words >> taken) as u16);
+        (
+            std::hint::select_unpredictable(low, filled, s),
+            taken + u32::from(low) * 16,
+        )
+    };
+    while quads.len() > 1 {
+        let Some(words) = stream.get(sp..).and_then(|s| s.first_chunk()) else {
+            break;
+        };
+        let words = u64::from_le_bytes(*words);
+        let Some((_, quad)) = quads.next() else {
+            break;
+        };
+        let (b0, b1, b2, b3);
+        (b0, s0) = decode(s0);
+        (b1, s1) = decode(s1);
+        (b2, s2) = decode(s2);
+        (b3, s3) = decode(s3);
+        *quad = [b0, b1, b2, b3];
+        let taken;
+        (s0, taken) = refill(s0, words, 0);
+        let (s, taken) = refill(s1, words, taken);
+        s1 = s;
+        let (s, taken) = refill(s2, words, taken);
+        s2 = s;
+        let (s, taken) = refill(s3, words, taken);
+        s3 = s;
+        sp += taken as usize / 8;
+    }
+    for (i, quad) in quads {
         let entry0 = dec_tab[(s0 & mask) as usize];
         let entry1 = dec_tab[(s1 & mask) as usize];
         let entry2 = dec_tab[(s2 & mask) as usize];
