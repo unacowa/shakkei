@@ -123,6 +123,40 @@ pub fn copy_frame(dst: &mut [u8], src: &[u8]) {
     pool::par_run_scoped(jobs);
 }
 
+/// More threads than this copy no faster: the memory is what they wait for, each of them
+/// spending CPU time on it.
+pub(super) const MAX_COPIERS: usize = 2;
+
+/// `sync_stale_tiles` for a copy to show, which is hardly read again: most of a large one may be
+/// written past the cache, and by more than one thread.
+pub(super) fn sync_shown_tiles(
+    copy: &mut Vec<u8>,
+    frame: &[u8],
+    stale: &mut Vec<bool>,
+    width: u32,
+    height: u32,
+) {
+    if copy.len() != frame.len() || !mostly_stale(stale) {
+        return sync_stale_tiles(copy, frame, stale, width, height);
+    }
+    let bypass = outgrows_cache(frame.len());
+    let part = frame.len().div_ceil(MAX_COPIERS).max(1 << 20);
+    let jobs = copy
+        .chunks_mut(part)
+        .zip(frame.chunks(part))
+        .map(|(d, s)| move || copy_bytes(d, s, bypass))
+        .collect();
+    pool::par_run_scoped(jobs);
+    let tiles = width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE);
+    stale.clear();
+    stale.resize(tiles as usize, false);
+}
+
+/// Whether one large copy is faster than one of each stale tile.
+fn mostly_stale(stale: &[bool]) -> bool {
+    stale.iter().filter(|&&s| s).count() * 2 >= stale.len()
+}
+
 pub(super) fn mark_stale(stale: &mut [bool], tidx: usize) {
     if let Some(stale) = stale.get_mut(tidx) {
         *stale = true;
@@ -141,10 +175,7 @@ pub(super) fn sync_stale_tiles(
     let cols = width.div_ceil(TILE_SIZE) as usize;
     let rows = height.div_ceil(TILE_SIZE) as usize;
     // One large copy runs at about twice the speed of many short ones.
-    if copy.len() != frame.len()
-        || stale.len() != cols * rows
-        || stale.iter().filter(|&&s| s).count() * 2 >= stale.len()
-    {
+    if copy.len() != frame.len() || stale.len() != cols * rows || mostly_stale(stale) {
         copy.clear();
         copy.extend_from_slice(frame);
         stale.clear();

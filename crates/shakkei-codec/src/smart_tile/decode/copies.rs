@@ -14,7 +14,7 @@ use crate::smart_tile::format::{
     MODE_DCT_INTER, MODE_DCT_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA, MODE_FLAG_MV,
     PLANE_MODE_CBP, PLANE_MODE_DENSE, PLANE_MODE_ZERO, TILE_SIZE,
 };
-use crate::smart_tile::pixels::{copy_bytes, outgrows_cache, sync_stale_tiles};
+use crate::smart_tile::pixels::{copy_bytes, outgrows_cache, sync_shown_tiles, MAX_COPIERS};
 use crate::smart_tile::planes::Grid;
 
 /// Read the mask of a tile that only changes in some of its 16x16 blocks.
@@ -163,10 +163,6 @@ pub(super) fn decode_masked_tile(
     Ok(())
 }
 
-/// More threads than this copy no faster: the memory is what they wait for, each of them
-/// spending CPU time on it.
-const MAX_COPIERS: usize = 2;
-
 /// Tiles of a frame decoded into another framebuffer than the one before it (`prev`), and what
 /// they still need from there. Copying them all at the end takes one pass over the frame, which
 /// the codec pool can share.
@@ -270,7 +266,7 @@ impl PendingTiles {
         let (width, height) = packet.size;
         if self.tiles.is_empty() {
             if let Some((copy, stale)) = copy {
-                sync_stale_tiles(copy, bgra, stale, width, height);
+                sync_shown_tiles(copy, bgra, stale, width, height);
             }
             return Ok(());
         }
