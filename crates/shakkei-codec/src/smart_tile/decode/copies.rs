@@ -14,7 +14,7 @@ use crate::smart_tile::format::{
     MODE_DCT_INTER, MODE_DCT_INTRA, MODE_DCT_SCC_INTER, MODE_DCT_SCC_INTRA, MODE_FLAG_MV,
     PLANE_MODE_CBP, PLANE_MODE_DENSE, PLANE_MODE_ZERO, TILE_SIZE,
 };
-use crate::smart_tile::pixels::copy_frame;
+use crate::smart_tile::pixels::sync_stale_tiles;
 use crate::smart_tile::planes::Grid;
 
 /// Read the mask of a tile that only changes in some of its 16x16 blocks.
@@ -247,28 +247,33 @@ impl PendingTiles {
     }
 
     /// Bring all tiles up to date; from here on the frame is decoded in place. `copy`, if any,
-    /// becomes a copy of the frame.
+    /// becomes a copy of the frame, from which only its `stale` tiles differ.
     pub(super) fn finish(
         &mut self,
         bgra: &mut [u8],
         prev: &[u8],
         packet: PacketTiles,
-        copy: Option<&mut [u8]>,
+        copy: Option<(&mut Vec<u8>, &mut Vec<bool>)>,
     ) -> Result<()> {
+        let (width, height) = packet.size;
         if self.tiles.is_empty() {
-            if let Some(copy) = copy {
-                copy_frame(copy, bgra);
+            if let Some((copy, stale)) = copy {
+                sync_stale_tiles(copy, bgra, stale, width, height);
             }
             return Ok(());
         }
-        let (width, _) = packet.size;
         let cols = packet.cols();
         let stride = width as usize * 4;
         let band_bytes = TILE_SIZE as usize * stride;
-        let this = &*self;
         let result = std::sync::Mutex::new(Ok(()));
         let failed = &result;
-        let mut copies = copy.map(|c| c.chunks_mut(band_bytes));
+        // Most of a frame that moves is stale.
+        let mut copies = copy.map(|(copy, stale)| {
+            stale.clear();
+            stale.resize(self.tiles.len(), false);
+            copy.chunks_mut(band_bytes)
+        });
+        let this = &*self;
         let jobs = bgra
             .chunks_mut(band_bytes)
             .enumerate()

@@ -73,11 +73,6 @@ pub struct SmartTileDecoder {
     width: u32,
     height: u32,
     pub(super) bgra: Arc<Vec<u8>>,
-    /// Display-only post-filtered framebuffer ring (3 slots so the decoder can reuse a buffer
-    /// while the UI thread holds the previous frame instead of allocating/freeing 8+ MB per frame;
-    /// `bgra` itself remains 100% bit-exact for temporal Inter/residual decode).
-    display_bgra_ring: [Arc<Vec<u8>>; 3],
-    display_ring_idx: usize,
     /// Per-tile non-SCC video lossy scale (`0` = lossless/SCC/TextRamp, `1` = Full-Res DCT,
     /// `2` = Half-Res DCT, `4` = Quarter-Res DCT) used to gate cross-tile `64x64` deblocking.
     pub(super) tile_video_scale: Vec<u8>,
@@ -123,7 +118,6 @@ impl SmartTileDecoder {
     pub fn release_spare_frames(&mut self) {
         self.old = OldFrames::default();
         self.kept_rows = None;
-        self.display_bgra_ring = Default::default();
     }
 
     /// Whether the last picture returned moved up or down, and what left it is kept.
@@ -270,17 +264,21 @@ impl SmartTileDecoder {
         if !filters.any() && self.shown_with.is_none() {
             self.moved = changes.moved.take();
         }
-        let slot = filters.any().then(|| self.unused_display_slot());
-        let shown = slot
-            .and_then(|i| Arc::get_mut(&mut self.display_bgra_ring[i]))
-            .map(|d| d.as_mut_slice());
+        self.old.changed(cols, &changes.damage);
         let bgra = Arc::make_mut(&mut self.bgra);
-        pending.finish(bgra, self.old.prev(), packet, shown)?;
+        let slot = filters.any().then(|| self.old.unused_shown(bgra.len()));
+        if let Some(slot) = slot {
+            let (prev, shown, stale) = self.old.prev_and_shown(slot);
+            pending.finish(bgra, prev, packet, Some((shown, stale)))?;
+            #[cfg(test)]
+            assert!(*shown == *bgra, "a changed tile was not marked stale");
+        } else {
+            pending.finish(bgra, self.old.prev(), packet, None)?;
+        }
         if let (Some(rows), Some(history), Some((_, dy))) = (&mut self.kept_rows, history, frame_mv)
         {
             rows.keep(history, dy, self.old.prev())?;
         }
-        self.old.changed(cols, &changes.damage);
         self.show_with(filters.any().then_some(filters), &mut changes.damage);
         tracing::debug!(
             tiles = num_tiles,
@@ -292,7 +290,7 @@ impl SmartTileDecoder {
             return Ok((Arc::clone(&self.bgra), changes.damage));
         };
         self.apply_filters(filters, slot, &changes.mvs);
-        Ok((Arc::clone(&self.display_bgra_ring[slot]), changes.damage))
+        Ok((self.old.shown(slot), changes.damage))
     }
 
     /// With most tiles changing in a scroll, the frame before it becomes the snapshot as it is

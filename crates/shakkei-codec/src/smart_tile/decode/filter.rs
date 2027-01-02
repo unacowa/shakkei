@@ -1,7 +1,5 @@
 //! The picture to show: the reference with its video tiles smoothed.
 
-use std::sync::Arc;
-
 use crate::smart_tile::decode::dct::TileMvs;
 use crate::smart_tile::decode::frames::Rect;
 use crate::smart_tile::decode::SmartTileDecoder;
@@ -63,21 +61,6 @@ impl SmartTileDecoder {
         damage.extend(videos.map(|i| self.rect_around(i, 4)));
     }
 
-    /// A framebuffer of `display_bgra_ring` that is not on screen, if there is one.
-    pub(super) fn unused_display_slot(&mut self) -> usize {
-        let ring = &mut self.display_bgra_ring;
-        let idx = (0..ring.len())
-            .map(|off| (self.display_ring_idx + off) % ring.len())
-            .find(|&i| Arc::strong_count(&ring[i]) == 1)
-            .unwrap_or(self.display_ring_idx);
-        self.display_ring_idx = (idx + 1) % ring.len();
-        let slot = &mut ring[idx];
-        if slot.len() != self.bgra.len() || Arc::get_mut(slot).is_none() {
-            *slot = Arc::new(vec![0; self.bgra.len()]);
-        }
-        idx
-    }
-
     /// Smooth the copy of the frame in `slot`. The frame itself, which the next ones build on,
     /// stays as it is.
     pub(super) fn apply_filters(&mut self, filters: Filters, slot: usize, mvs: &[TileMvs]) {
@@ -85,9 +68,13 @@ impl SmartTileDecoder {
         let cols = self.width.div_ceil(TILE_SIZE) as usize;
         let rows = self.height.div_ceil(TILE_SIZE) as usize;
         let scales = &self.tile_video_scale;
-        let shown = Arc::get_mut(&mut self.display_bgra_ring[slot]).expect("made unique");
+        let (prev, shown, stale) = self.old.prev_and_shown(slot);
+        // None of the filters writes to other tiles.
+        for (stale, &scale) in stale.iter_mut().zip(scales) {
+            *stale |= scale > 0;
+        }
         if filters.obmc {
-            apply_obmc_video_seams(shown, self.old.prev(), w, h, cols, rows, scales, mvs);
+            apply_obmc_video_seams(shown, prev, w, h, cols, rows, scales, mvs);
         }
         if filters.chroma {
             smooth_scaled_chroma_video_tiles(shown, &self.bgra, w, h, cols, rows, scales);

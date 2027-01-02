@@ -8,7 +8,7 @@ use crate::smart_tile::pixels::{mark_stale, sync_stale_tiles};
 /// `(x, y, w, h)`, inside the frame.
 pub(super) type Rect = (i32, i32, i32, i32);
 
-/// A framebuffer that was the reference once.
+/// A framebuffer that was the reference once, or a copy of it.
 #[derive(Default)]
 struct OldFrame {
     pixels: Arc<Vec<u8>>,
@@ -22,6 +22,10 @@ pub(super) struct OldFrames {
     prev: OldFrame,
     /// The latest is the last one. The UI may still be showing some.
     spare: Vec<OldFrame>,
+    /// Filtered copies of the reference, for display only. Enough of them that one is free while
+    /// the UI holds the picture before.
+    shown: [OldFrame; 3],
+    next_shown: usize,
 }
 
 impl OldFrames {
@@ -30,7 +34,38 @@ impl OldFrames {
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut OldFrame> {
-        self.spare.iter_mut().chain([&mut self.prev])
+        let others = self.shown.iter_mut().chain([&mut self.prev]);
+        self.spare.iter_mut().chain(others)
+    }
+
+    /// A filtered copy that is not on screen, if there is one, or a new one of `len` bytes.
+    pub(super) fn unused_shown(&mut self, len: usize) -> usize {
+        let count = self.shown.len();
+        let idx = (0..count)
+            .map(|off| (self.next_shown + off) % count)
+            .find(|&i| Arc::strong_count(&self.shown[i].pixels) == 1)
+            .unwrap_or(self.next_shown);
+        self.next_shown = (idx + 1) % count;
+        let slot = &mut self.shown[idx];
+        if slot.pixels.len() != len || Arc::get_mut(&mut slot.pixels).is_none() {
+            *slot = OldFrame {
+                pixels: Arc::new(vec![0; len]),
+                stale: Vec::new(),
+            };
+        }
+        idx
+    }
+
+    pub(super) fn shown(&self, slot: usize) -> Arc<Vec<u8>> {
+        Arc::clone(&self.shown[slot].pixels)
+    }
+
+    /// The frame before, the copy in `slot` to write to, and its tiles that may differ from the
+    /// reference.
+    pub(super) fn prev_and_shown(&mut self, slot: usize) -> (&[u8], &mut Vec<u8>, &mut Vec<bool>) {
+        let OldFrame { pixels, stale } = &mut self.shown[slot];
+        let pixels = Arc::get_mut(pixels).expect("made unique");
+        (&self.prev.pixels, pixels, stale)
     }
 
     /// Take note of a tile that changed in the reference.
