@@ -10,7 +10,7 @@ Server and client are always the same version.
 |---|---|---|
 | `shakkei-codec` | Pixels in, packets out, and back | Wayland, the network, windows, the settings file |
 | `shakkei-proto` | What server and client say to each other; file transfer, settings, tracing | the codec, Smithay |
-| `shakkei-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake, and asking which window to share. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows (more than their ids and names) |
+| `shakkei-desktop` | What a desktop's shell does for apps over D-Bus: notifications, settings, password store, app list, tray, media players, staying awake, and asking which window or screen to share. The session's end, and the end that shows them on the client's own bus | Smithay, the network (quinn), windows (more than their ids and names) |
 | `shakkei-server` | The compositor, the session around it, and sending | the client |
 | `shakkei-client` | Local windows, input, and receiving | the server, Smithay |
 
@@ -53,6 +53,10 @@ A part that cannot say in a line what it must not know is a module, not a crate.
   which has the windows, after their pictures went to the encoder, and on the GPU, which it does not
   wait for. A share ends when either side lets go of what joins them, or when the `shakkei-share`
   that shows it ends: nothing is shared that the user could not stop.
+- A shared screen is the client's, and takes the way of a camera: the client asks its desktop's own
+  portal, and sends H.264 on a stream of its own (`screen` on both sides). When it falls behind, it
+  leaves pictures out before they are encoded. The server decodes them on a thread per share, into a
+  PipeWire stream like that of a window.
 - At the end the hosted password store goes first, then the compositor with the apps' display,
   then what the session put on the user's computer, and the connections last.
 

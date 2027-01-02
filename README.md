@@ -11,7 +11,8 @@ made for desktop work (browsers, editors, terminals, CAD), not for games.
   come back when you connect again.
 - Small changes and scrolling go as exact tiles (SmartTile), large changes as H.264.
 - Clipboard, drag and drop, notifications, sound, microphone, cameras and input methods work across the two.
-- Remote apps can share a window of the session in a call. Its picture goes to them directly.
+- Remote apps can share a window of the session in a call, whose picture goes to them directly, or
+  a whole screen of the client.
 - One server per Unix user, which acts as that user's graphical session.
 
 ## Status
@@ -21,7 +22,7 @@ client with an Intel GPU, both on Arch Linux with KDE Plasma (Wayland). Other co
 and running the Nix or `aarch64` builds, are untested. The protocol changes without notice, so
 install the same version on both sides.
 
-Known gaps: sharing a whole screen from remote apps, touchpad pinch, syncing Caps Lock and Num Lock,
+Known gaps: touchpad pinch, syncing Caps Lock and Num Lock,
 input methods in X11 apps.
 
 ## Origin
@@ -156,6 +157,8 @@ max_quality = 90         # highest picture quality while something moves, 22 to 
 stream_limit_mbs = 0     # MB/s for windows (0: no limit)
 transfer_limit_mbs = 0   # MB/s for copied and dragged files, each way (0: no limit)
 camera = false           # let remote apps use the cameras of this computer
+share_screen = false     # let remote apps ask to share a screen of this computer
+max_screen_side = 2560   # longest side of a shared screen's picture in pixels, 640 to 3840
 ```
 
 With `camera`, each camera of the client appears in the session under its own name, as a PipeWire
@@ -163,7 +166,7 @@ camera. It is open only while an app there uses it. Browsers look for PipeWire c
 to: Chrome with `--enable-features=WebRtcPipeWireCamera`, Firefox with
 `media.webrtc.camera.allow-pipewire` in `about:config`.
 
-### Sharing windows
+### Sharing windows and screens
 
 `xdg-desktop-portal` has to know that Shakkei answers `ScreenCast`, with these two files in
 `~/.local/share/xdg-desktop-portal` (or `/usr/share/xdg-desktop-portal`) on the server:
@@ -183,9 +186,18 @@ org.freedesktop.impl.portal.Settings=shakkei;gtk;kde;
 org.freedesktop.impl.portal.ScreenCast=shakkei;
 ```
 
-An app that asks to share gets the one window you pick, with its menus and nothing that lies over
+An app that asks to share a window gets the one you pick, with its menus and nothing that lies over
 it. Meanwhile there is an icon in the tray; a click on it shows which window it is and a button that
-ends the share. The share goes on while the client is away, and ends with the window.
+ends the share. The share goes on while the client is away, and ends with the window. An app that
+asks for either a window or a screen in one question gets a window too.
+
+An app that asks for a whole screen gets one of the client, with everything on it, if the client has
+`share_screen`. The desktop of the client asks which one, shows that it is shared and can end that,
+so it needs a `ScreenCast` portal as KDE and GNOME have. While the client is away, the app keeps the
+last picture. The share goes on when the same client is back, and ends when another one comes, or
+none within ten minutes. Chrome asks a second time as the share begins; so that you are asked only
+once, the screen stays open for up to ten seconds after such an app is done with it. A larger
+`max_screen_side` makes small text clearer, and costs the client more CPU time.
 
 ### Security model
 
