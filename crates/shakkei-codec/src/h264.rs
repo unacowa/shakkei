@@ -84,6 +84,10 @@ impl Picture<'_> {
         })
     }
 
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
     /// Convert the pixels from `(x, y)` on to fill `out`, a row of opaque BGRA pixels. Client and
     /// server must agree on every bit: the result is the reference for later tiles.
     pub(crate) fn write_bgra_row(&self, x: usize, y: usize, out: &mut [u8]) {
@@ -272,7 +276,11 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub(crate) struct Decoder(*mut RawDecoder);
+pub(crate) struct Decoder {
+    raw: *mut RawDecoder,
+    last: RawPlanes,
+    size: (usize, usize),
+}
 
 // SAFETY: the decoder is only used through `&mut self`, and libavcodec allows moving a context
 // between threads.
@@ -285,30 +293,41 @@ impl Decoder {
         if dec.is_null() {
             bail!("libavcodec has no usable H.264 decoder");
         }
-        Ok(Self(dec))
+        Ok(Self {
+            raw: dec,
+            last: RawPlanes::EMPTY,
+            size: (0, 0),
+        })
     }
 
     pub(crate) fn decode(&mut self, data: &[u8], width: u32, height: u32) -> Result<Picture<'_>> {
-        let mut raw = RawPlanes::EMPTY;
+        self.last = RawPlanes::EMPTY;
+        self.size = (width as usize, height as usize);
         let int = |n| c_int::try_from(n).context("H.264 picture too large");
         let size = int(data.len())?;
-        let (columns, rows) = (int(width as usize)?, int(height as usize)?);
+        let (columns, rows) = (int(self.size.0)?, int(self.size.1)?);
+        let last = &mut self.last;
         // SAFETY: `data` holds `size` bytes, and the shim checks the picture's dimensions.
-        let ret = unsafe {
-            shakkei_h264_dec_decode(self.0, data.as_ptr(), size, columns, rows, &mut raw)
-        };
+        let ret =
+            unsafe { shakkei_h264_dec_decode(self.raw, data.as_ptr(), size, columns, rows, last) };
         if ret < 0 {
+            self.last = RawPlanes::EMPTY;
             bail!("H.264 picture could not be decoded ({ret})");
         }
+        self.last()
+    }
+
+    /// What the last call of `decode` returned.
+    pub(crate) fn last(&self) -> Result<Picture<'_>> {
         // SAFETY: the planes live until the next `decode`, which needs `&mut self`.
-        unsafe { Picture::from_raw(&raw, width as usize, height as usize) }
+        unsafe { Picture::from_raw(&self.last, self.size.0, self.size.1) }
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: opened in `new`, closed once.
-        unsafe { shakkei_h264_dec_close(self.0) }
+        unsafe { shakkei_h264_dec_close(self.raw) }
     }
 }
 

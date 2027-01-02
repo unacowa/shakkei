@@ -8,4 +8,5 @@ pub mod camera;
 pub mod downscale;
 mod h264;
 mod pool;
+pub mod screen;
 pub mod smart_tile;

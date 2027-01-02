@@ -59,7 +59,7 @@ fn int(n: usize) -> Result<c_int> {
 }
 
 /// The planes of an I420 picture.
-fn split_i420(picture: &mut [u8], width: usize, height: usize) -> [&mut [u8]; 3] {
+pub(crate) fn split_i420(picture: &mut [u8], width: usize, height: usize) -> [&mut [u8]; 3] {
     let (luma, chroma) = picture.split_at_mut(width * height);
     let (cb, cr) = chroma.split_at_mut(width * height / 4);
     [luma, cb, cr]
@@ -241,14 +241,15 @@ mod encoder {
     }
 
     unsafe extern "C" {
-        fn shakkei_camera_enc_open(
+        fn shakkei_stream_enc_open(
             width: c_int,
             height: c_int,
             fps: c_int,
             kbps: c_int,
+            screen: c_int,
         ) -> *mut RawEncoder;
         fn shakkei_h264_enc_close(enc: *mut RawEncoder);
-        fn shakkei_camera_enc_encode(
+        fn shakkei_stream_enc_encode(
             enc: *mut RawEncoder,
             yuv: *const u8,
             key: c_int,
@@ -256,7 +257,7 @@ mod encoder {
         ) -> c_int;
     }
 
-    /// Encodes the I420 pictures of a camera to H.264.
+    /// Encodes the I420 pictures of a camera, or of a screen, to H.264.
     pub struct Encoder {
         raw: *mut RawEncoder,
         len: usize,
@@ -269,14 +270,22 @@ mod encoder {
     impl Encoder {
         /// Both sides must be even.
         pub fn new(width: u32, height: u32, fps: u32) -> Result<Self> {
+            Self::open(width, height, fps, false)
+        }
+
+        /// For the pictures of [`crate::screen`].
+        pub(crate) fn of_screen(width: u32, height: u32, fps: u32) -> Result<Self> {
+            Self::open(width, height, fps, true)
+        }
+
+        fn open(width: u32, height: u32, fps: u32, screen: bool) -> Result<Self> {
             // At most 3.6 Mbit/s for 1280x720 at 30 pictures per second.
             let pixels = u64::from(width) * u64::from(height) * u64::from(fps);
-            let kbps = c_int::try_from(pixels * 13 / 100_000).context("camera too large")?;
+            let kbps = c_int::try_from(pixels * 13 / 100_000).context("picture too large")?;
             let (columns, rows) = (int(width as usize)?, int(height as usize)?);
+            let (fps, screen) = (int(fps as usize)?, c_int::from(screen));
             // SAFETY: plain call; the result is checked.
-            let raw = unsafe {
-                shakkei_camera_enc_open(columns, rows, int(fps as usize)?, kbps.max(300))
-            };
+            let raw = unsafe { shakkei_stream_enc_open(columns, rows, fps, kbps.max(300), screen) };
             if raw.is_null() {
                 bail!("x264 cannot encode {width}x{height}");
             }
@@ -289,16 +298,16 @@ mod encoder {
         /// Encode a picture, which decodes without the ones before it if `key`.
         pub fn encode(&mut self, i420: &[u8], key: bool) -> Result<&[u8]> {
             if i420.len() != self.len {
-                bail!("camera picture has the wrong size");
+                bail!("picture to encode has the wrong size");
             }
             let mut data = std::ptr::null();
             // SAFETY: `i420` holds the three planes, which x264 only reads.
             let size = unsafe {
-                shakkei_camera_enc_encode(self.raw, i420.as_ptr(), c_int::from(key), &mut data)
+                shakkei_stream_enc_encode(self.raw, i420.as_ptr(), c_int::from(key), &mut data)
             };
             let len = usize::try_from(size).unwrap_or(0);
             if len == 0 || data.is_null() {
-                bail!("x264 failed to encode a camera picture ({size})");
+                bail!("x264 failed to encode a picture ({size})");
             }
             // SAFETY: x264 lays out the picture's NAL units back to back, `len` bytes in all, and
             // keeps them until the next `encode`, which needs `&mut self`.

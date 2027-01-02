@@ -1,5 +1,6 @@
 // Low-latency H.264: x264 to encode, libavcodec to decode. One picture in, one picture out: no
-// lookahead, no frame threads, no B-frames. Windows are full range BT.709; cameras are BT.601.
+// lookahead, no frame threads, no B-frames. Windows and screens are full range BT.709; cameras are
+// BT.601.
 #include <libavcodec/avcodec.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -63,17 +64,21 @@ fail:
     return NULL;
 }
 
-// For a camera: 4:2:0, at an even quality below `kbps`.
-struct shakkei_h264_enc *shakkei_camera_enc_open(int width, int height, int fps, int kbps) {
+// For the pictures of a camera, or of a `screen`: 4:2:0, at an even quality below `kbps`.
+struct shakkei_h264_enc *shakkei_stream_enc_open(int width, int height, int fps, int kbps,
+                                                 int screen) {
     struct shakkei_h264_enc *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     x264_param_t *p = &e->param;
-    if (x264_param_default_preset(p, "veryfast", "zerolatency") < 0) goto fail;
+    // A screen has many times the pixels, and no noise that finer searches would find.
+    if (x264_param_default_preset(p, screen ? "superfast" : "veryfast", "zerolatency") < 0)
+        goto fail;
     p->i_log_level = X264_LOG_ERROR;
     p->i_width = width;
     p->i_height = height;
     p->i_csp = X264_CSP_I420;
-    p->i_threads = 1;
+    p->i_threads = screen ? 4 : 1;
+    p->b_sliced_threads = screen;
     p->i_fps_num = fps;
     p->i_fps_den = 1;
     p->b_vfr_input = 0;
@@ -83,9 +88,10 @@ struct shakkei_h264_enc *shakkei_camera_enc_open(int width, int height, int fps,
     p->rc.i_rc_method = X264_RC_CRF;
     p->rc.f_rf_constant = 23;
     p->rc.i_vbv_max_bitrate = kbps;
-    p->rc.i_vbv_buffer_size = kbps / 4; // a quarter of a second
-    p->vui.b_fullrange = 0;
-    p->vui.i_colmatrix = 6;
+    // A quarter of a second. A page of text on a screen takes more at once, and is then still.
+    p->rc.i_vbv_buffer_size = screen ? kbps / 4 * 3 : kbps / 4;
+    p->vui.b_fullrange = screen;
+    p->vui.i_colmatrix = screen ? 1 : 6;
     p->b_repeat_headers = 1;
     p->b_annexb = 1;
     if (x264_param_apply_profile(p, "high") < 0) goto fail;
@@ -143,7 +149,7 @@ int shakkei_h264_enc_encode(struct shakkei_h264_enc *e, const uint8_t *yuv, int 
 }
 
 // `yuv` is three planes without padding. As shakkei_h264_enc_encode otherwise.
-int shakkei_camera_enc_encode(struct shakkei_h264_enc *e, const uint8_t *yuv, int key,
+int shakkei_stream_enc_encode(struct shakkei_h264_enc *e, const uint8_t *yuv, int key,
                               const uint8_t **out) {
     x264_picture_t in, pic;
     x264_picture_init(&in);
