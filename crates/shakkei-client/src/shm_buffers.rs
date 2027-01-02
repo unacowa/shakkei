@@ -37,6 +37,9 @@ const TILE: usize = 64;
 const MAX_BUFFERS: usize = 3;
 /// Frames of one size after which it is worth preparing GPU buffers: not while resizing.
 const SETTLED_FRAMES: u32 = 8;
+/// Frames in a row on the GPU after which `wl_shm` buffers that had to help out are let go. Mesa
+/// keeps its spare buffers as long.
+const SPARE_FRAMES: u32 = 20;
 
 /// The tiles in which a buffer's pixels are older than the latest frame.
 #[derive(Clone)]
@@ -155,6 +158,8 @@ pub(crate) struct SurfaceBuffers {
     buffers: Vec<(Buffer, Stale)>,
     /// The memory of `buffers`. A pool never shrinks, so it goes when they are not needed.
     pool: Option<SlotPool>,
+    /// Keep those for as many frames on the GPU: a while ago the compositor held all of `gpu`.
+    spare_for: u32,
     gpu: OnGpu,
     /// The last frame is in the newest buffer of `gpu`, rather than of `buffers`.
     on_gpu: bool,
@@ -286,11 +291,18 @@ impl SurfaceBuffers {
             Ok(Some(buffer)) => {
                 surface.attach(Some(buffer), 0, 0);
                 self.on_gpu = true;
-                self.buffers.clear();
-                self.pool = None;
+                self.spare_for = self.spare_for.saturating_sub(1);
+                if self.spare_for == 0 {
+                    self.buffers.clear();
+                    self.pool = None;
+                }
                 return true;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if matches!(self.gpu, OnGpu::Ready(_)) {
+                    self.spare_for = SPARE_FRAMES;
+                }
+            }
             Err(err) => {
                 self.gpu = OnGpu::Unused;
                 if let Some(gpu) = gpu {
