@@ -16,6 +16,7 @@ pub mod xfer;
 pub mod xfer_fuse;
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -1258,44 +1259,38 @@ pub async fn read_bidi_stream_header<R: AsyncRead + Unpin>(
     postcard::from_bytes(&buf).context("failed to deserialize BidiStreamHeader")
 }
 
-/// Write a `VideoFrameHeader` followed by its encoded payload bytes.
-pub async fn write_video_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    header: &VideoFrameHeader,
-    payload: &[u8],
-) -> Result<()> {
-    let encoded_hdr =
-        postcard::to_allocvec(header).context("failed to serialize VideoFrameHeader")?;
-    let hdr_len = u32::try_from(encoded_hdr.len()).context("video header length overflow")?;
-    writer.write_u32(hdr_len).await?;
-    writer.write_all(&encoded_hdr).await?;
-    writer.write_all(payload).await?;
-    Ok(())
+/// What precedes a frame's payload: the length of `header`, and `header`.
+fn video_frame_head(header: &VideoFrameHeader) -> Result<Vec<u8>> {
+    let encoded = postcard::to_allocvec(header).context("failed to serialize VideoFrameHeader")?;
+    let len = u32::try_from(encoded.len()).context("video header length overflow")?;
+    Ok([&len.to_be_bytes(), &encoded[..]].concat())
 }
 
-/// Write a `VideoFrameHeader` and payload, optionally spreading large payloads into fixed-size
-/// chunks with a short pause between chunks so priority-100/datagram audio can interleave cleanly
-/// during congestion. Wire format is identical to [`write_video_frame`].
-pub async fn write_video_frame_paced<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+/// Write a `VideoFrameHeader` followed by its encoded payload bytes, which the connection keeps
+/// until they are acknowledged, rather than a copy.
+///
+/// With `pace`, a payload above that many bytes goes in pieces of that size with a pause between
+/// them, so priority-100/datagram audio can interleave cleanly during congestion. The bytes are
+/// the same.
+pub async fn write_video_frame(
+    stream: &mut quinn::SendStream,
     header: &VideoFrameHeader,
-    payload: &[u8],
+    payload: Vec<u8>,
     pace: Option<(usize, std::time::Duration)>,
 ) -> Result<()> {
-    let Some((chunk_bytes, gap)) = pace.filter(|&(c, _)| c > 0 && payload.len() > c) else {
-        return write_video_frame(writer, header, payload).await;
-    };
-    let encoded_hdr =
-        postcard::to_allocvec(header).context("failed to serialize VideoFrameHeader")?;
-    let hdr_len = u32::try_from(encoded_hdr.len()).context("video header length overflow")?;
-    writer.write_u32(hdr_len).await?;
-    writer.write_all(&encoded_hdr).await?;
-    let mut chunks = payload.chunks(chunk_bytes).peekable();
-    while let Some(chunk) = chunks.next() {
-        writer.write_all(chunk).await?;
-        if chunks.peek().is_some() && !gap.is_zero() {
+    let head = Bytes::from(video_frame_head(header)?);
+    let mut rest = Bytes::from(payload);
+    let (piece, gap) = pace
+        .filter(|&(piece, _)| piece > 0)
+        .unwrap_or((usize::MAX, std::time::Duration::ZERO));
+    let first = rest.split_to(piece.min(rest.len()));
+    stream.write_all_chunks(&mut [head, first]).await?;
+    while !rest.is_empty() {
+        if !gap.is_zero() {
             tokio::time::sleep(gap).await;
         }
+        let next = rest.split_to(piece.min(rest.len()));
+        stream.write_chunk(next).await?;
     }
     Ok(())
 }
@@ -1637,9 +1632,9 @@ mod tests {
             },
             payload_len: 4,
         };
-        write_video_frame(&mut tx, &frame_hdr, &[1, 2, 3, 4])
-            .await
-            .unwrap();
+        let head = video_frame_head(&frame_hdr).unwrap();
+        tx.write_all(&head).await.unwrap();
+        tx.write_all(&[1, 2, 3, 4]).await.unwrap();
         drop(tx);
 
         assert_eq!(read_stream_header(&mut rx).await.unwrap(), stream_hdr);

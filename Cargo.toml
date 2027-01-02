@@ -38,6 +38,7 @@ undocumented_unsafe_blocks = "warn"
 anyhow = "1.0"
 ash = "0.38"
 bytemuck = { version = "1.22", features = ["derive"] }
+bytes = "1.12"
 calloop = "0.14"
 clap = { version = "4.5", features = ["derive"] }
 fuser = { version = "0.19", default-features = false }

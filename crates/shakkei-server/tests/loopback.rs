@@ -1008,14 +1008,15 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
     let mut video = open_video(&conn).await;
     let keyframe = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &before, 95);
     let header = popup_or_window_frame(&keyframe.payload, true);
-    write_video_frame(&mut video, &header, &keyframe.payload)
+    write_video_frame(&mut video, &header, keyframe.payload.clone(), None)
         .await
         .unwrap();
     assert!(shows(before).await, "the first frame was not shown");
     write_video_frame(
         &mut video,
         &popup_or_window_frame(&garbage, false),
-        &garbage,
+        garbage.to_vec(),
+        None,
     )
     .await
     .unwrap();
@@ -1026,7 +1027,7 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
     let mut video = open_video(&conn).await;
     let keyframe = SmartTileEncoder::new().encode(WIDTH, HEIGHT, &after, 95);
     let header = popup_or_window_frame(&keyframe.payload, true);
-    write_video_frame(&mut video, &header, &keyframe.payload)
+    write_video_frame(&mut video, &header, keyframe.payload.clone(), None)
         .await
         .unwrap();
     assert!(shows(after.clone()).await, "the window did not recover");
@@ -1036,7 +1037,7 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
     loop {
         // While the client still reads the stream; it stops when it asks.
         let bad = popup_or_window_frame(&garbage, true);
-        let _ = write_video_frame(&mut video, &bad, &garbage).await;
+        let _ = write_video_frame(&mut video, &bad, garbage.to_vec(), None).await;
         if !asks_again(&mut recv, Duration::from_secs(1)).await {
             break;
         }
@@ -1047,7 +1048,7 @@ async fn the_client_asks_again_for_a_window_it_cannot_decode() {
     assert_eq!(requests, 5);
 
     // A frame that can be decoded is shown nevertheless.
-    write_video_frame(&mut video, &header, &keyframe.payload)
+    write_video_frame(&mut video, &header, keyframe.payload.clone(), None)
         .await
         .unwrap();
     assert!(shows(after).await, "the client gave up on the window");

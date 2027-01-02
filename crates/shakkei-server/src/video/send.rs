@@ -140,6 +140,7 @@ impl VideoSender {
     fn record(
         &self,
         out: &OutgoingFrame,
+        bytes: usize,
         send_start: Instant,
         limit_wait: Duration,
         paced: bool,
@@ -203,7 +204,7 @@ impl VideoSender {
             &[
                 ("window", self.window_id),
                 ("pts_ns", frame.pts_ns),
-                ("bytes", frame.data.len() as u64),
+                ("bytes", bytes as u64),
                 ("lossy", u64::from(frame.used_lossy)),
                 ("quality", u64::from(quality)),
                 ("budget", budget.unwrap_or(0.0) as u64),
@@ -216,6 +217,8 @@ impl VideoSender {
     /// Write a frame to the window's QUIC stream and adapt DCT quality dynamically.
     pub(super) async fn send(&mut self, mut out: OutgoingFrame) -> Result<(), Ended> {
         out.finish().await;
+        let payload = std::mem::take(&mut out.frame.data);
+        let bytes = payload.len();
         let frame = &out.frame;
         if out.lost {
             // The encoder follows up with a keyframe.
@@ -229,18 +232,17 @@ impl VideoSender {
         let audio_active = before.audio_active;
         let recently_congested = self.pacer.recently_congested(&before);
         let live_stats = self.conn.stats().path;
-        let Ok(payload_len) = u32::try_from(frame.data.len()) else {
+        let Ok(payload_len) = u32::try_from(bytes) else {
             warn!(
                 window_id = self.window_id,
-                bytes = frame.data.len(),
-                "encoded video frame exceeds u32::MAX; dropping"
+                bytes, "encoded video frame exceeds u32::MAX; dropping"
             );
             return Ok(());
         };
-        if frame.data.len() > MAX_VIDEO_FRAME_BYTES {
+        if bytes > MAX_VIDEO_FRAME_BYTES {
             warn!(
                 window_id = self.window_id,
-                bytes = frame.data.len(),
+                bytes,
                 max = MAX_VIDEO_FRAME_BYTES,
                 "encoded video frame exceeds MAX_VIDEO_FRAME_BYTES; dropping"
             );
@@ -271,8 +273,8 @@ impl VideoSender {
         // Tiny interactive updates (e.g. typed characters, blinking cursors) skip shared
         // bandwidth-cap debt so another window's large frame never adds up to 500ms of lag.
         const INTERACTIVE_FRAME_BYTES: usize = 8 * 1024;
-        let limit_wait = if frame.data.len() > INTERACTIVE_FRAME_BYTES {
-            self.streaming_limiter.acquire(frame.data.len()).await
+        let limit_wait = if bytes > INTERACTIVE_FRAME_BYTES {
+            self.streaming_limiter.acquire(bytes).await
         } else {
             Duration::ZERO
         };
@@ -280,7 +282,7 @@ impl VideoSender {
         // When audio is playing over a recently congested link, spread medium/large frames
         // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
         // instead of getting dropped in a single burst over weak Wi-Fi.
-        let pace = (audio_active && recently_congested && frame.data.len() > 24 * 1024)
+        let pace = (audio_active && recently_congested && bytes > 24 * 1024)
             .then_some((16 * 1024, Duration::from_millis(6)));
         let budget = self.pacer.sending(
             &Moment {
@@ -289,10 +291,10 @@ impl VideoSender {
             },
             pace.is_some(),
             frame.pts_ns,
-            frame.data.len(),
+            bytes,
         );
         if let Err(err) =
-            shakkei_proto::write_video_frame_paced(&mut self.stream, &hdr, &frame.data, pace).await
+            shakkei_proto::write_video_frame(&mut self.stream, &hdr, payload, pace).await
         {
             warn!(window_id = self.window_id, error = %err, "failed to write video frame");
             return Err(Ended);
@@ -312,7 +314,7 @@ impl VideoSender {
             &path_stats(&path),
             SentFrame {
                 pts_ns: hdr.pts_ns,
-                bytes: frame.data.len(),
+                bytes,
                 used_lossy: frame.used_lossy,
                 is_refresh: out.is_refresh,
                 ack_timed_out: out.ack_timed_out,
@@ -323,6 +325,7 @@ impl VideoSender {
         );
         self.record(
             &out,
+            bytes,
             send_start,
             limit_wait,
             pace.is_some(),
@@ -348,7 +351,7 @@ impl VideoSender {
             scroll_detail = out.is_detail,
             lossy = frame.used_lossy,
             quality,
-            bytes = frame.data.len(),
+            bytes,
             net_rtt_ms = path.rtt.as_millis() as u64,
             net_q_ms = report.net_queue_delay.as_millis() as u64,
             lost = report.delta_lost,
