@@ -82,39 +82,41 @@ impl TileRingCache {
         self.lookup_tile64(scratch)
     }
 
+    #[cfg(feature = "gpu-encoder")]
     pub(super) fn insert_tile64(&mut self, tile: &[u8], track_index: bool) {
-        debug_assert_eq!(tile.len(), 16384);
-        let slot = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % TILE_CACHE_SLOTS;
-        let off = slot * 16384;
-        if slot < self.num_slots {
-            if track_index {
-                let old_h = self.hashes[slot];
-                if self.index.get(&old_h) == Some(&(slot as u16)) {
-                    self.index.remove(&old_h);
-                }
-            }
-            self.slots_slab[off..off + 16384].copy_from_slice(tile);
-            if track_index {
-                let h = hash_tile64(tile);
-                self.hashes[slot] = h;
-                self.index.insert(h, slot as u16);
-            }
-        } else {
-            self.slots_slab.extend_from_slice(tile);
-            self.num_slots += 1;
-            if track_index {
-                let h = hash_tile64(tile);
-                self.hashes.push(h);
-                self.index.insert(h, slot as u16);
-            }
-        }
+        self.insert(track_index, |slot| slot.copy_from_slice(tile));
     }
 
     pub(super) fn insert_fb(&mut self, fb: &[u8], fb_w: u32, x0: u32, y0: u32, track_index: bool) {
-        let mut buf = [0u8; 16384];
-        Self::copy_fb_tile64(fb, fb_w, x0, y0, &mut buf);
-        self.insert_tile64(&buf, track_index);
+        self.insert(track_index, |slot| {
+            Self::copy_fb_tile64(fb, fb_w, x0, y0, slot);
+        });
+    }
+
+    /// Have `write` put a tile into the next slot.
+    fn insert(&mut self, track_index: bool, write: impl FnOnce(&mut [u8])) {
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % TILE_CACHE_SLOTS;
+        let off = slot * 16384;
+        if slot == self.num_slots {
+            self.slots_slab.resize(off + 16384, 0);
+            self.num_slots += 1;
+            if track_index {
+                self.hashes.push(0);
+            }
+        } else if track_index {
+            let old_h = self.hashes[slot];
+            if self.index.get(&old_h) == Some(&(slot as u16)) {
+                self.index.remove(&old_h);
+            }
+        }
+        let tile = &mut self.slots_slab[off..off + 16384];
+        write(tile);
+        if track_index {
+            let h = hash_tile64(tile);
+            self.hashes[slot] = h;
+            self.index.insert(h, slot as u16);
+        }
     }
 
     pub(super) fn copy_slot_to_fb(
